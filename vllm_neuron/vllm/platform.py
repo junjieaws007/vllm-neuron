@@ -346,6 +346,15 @@ def _apply_dcp_patch(ModelConfig):
     _orig_verify = ModelConfig.verify_with_parallel_config
 
     def _patched_verify(self, parallel_config):
+        # On Neuron, attention_dp_size allows TP > num_heads. Skip the
+        # head-divisibility check when TP is an exact multiple of total heads;
+        # the model handles sharding across the attention-DP group.
+        total_heads = self.model_arch_config.total_num_attention_heads
+        tp = parallel_config.tensor_parallel_size
+        if total_heads % tp != 0 and tp % total_heads == 0:
+            if parallel_config.enable_expert_parallel:
+                self._verify_with_expert_parallelism()
+            return
         dcp = parallel_config.decode_context_parallel_size
         if dcp > 1 and not self.use_mla:
             saved_dcp = parallel_config.decode_context_parallel_size

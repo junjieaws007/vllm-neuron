@@ -1,0 +1,1959 @@
+# SPDX-License-Identifier: Apache-2.0
+"""
+Qwen3.5 MoE BF16 Implementation
+======================================
+
+Differences from Qwen3 MoE:
+- 256 routed experts + 1 shared expert per layer
+- Hybrid attention (layer_types): full_attention layers use standard GQA,
+  linear_attention layers use Gated DeltaNet (TODO: implement when Neuron supports it;
+  currently falls back to full attention for all layers)
+- Larger vocabulary (248320)
+- shared_expert_intermediate_size field
+
+Supported parallelism: TP, SP, EP.
+"""
+
+import logging
+import math
+
+import nki.language as nl
+import torch
+from torch import nn
+from vllm.distributed.parallel_state import get_tp_group
+
+import vllm_neuron.functional as NF
+import vllm_neuron.nn as neuron_nn
+
+from vllm_neuron.model.interfaces import SupportsMRoPE, SupportsVisionWarmup
+from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
+from vllm_neuron.nn.sampler import Sampler
+from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.weight_loader import (
+    fused_qkv_weight_loader,
+    last_dim_padding_weight_loader,
+    set_weight_loader,
+    sharding_weight_loader,
+    sharding_weight_loader_with_padding,
+)
+
+from transformers import PretrainedConfig
+from vllm_neuron.model.neuron_config import NeuronConfig, VisionNeuronConfig
+from vllm_neuron.model.qwen3_vl.vision_encoder_bf16 import Qwen3VLVisionModel
+from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import (
+    compute_block_bounds,
+    compute_unpack_indices,
+    ffd_pack_images,
+    scatter_to_blocks,
+    select_vision_bucket,
+)
+from vllm_neuron.model.qwen3_vl.utils.vision_preprocessing import (
+    compute_position_indices_and_weights,
+    compute_rotary_pos_emb,
+)
+
+from nkilib.core.utils.common_types import (
+    ActFnType,
+    ExpertAffinityScaleMode,
+    RouterActFnType,
+)
+from nkilib.core.moe.moe_cte.moe_cte import MoECTEImplementation
+
+from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
+from vllm_neuron.parallel.neuron_parallel_state import (
+    get_neuron_ep_degree,
+    get_neuron_ep_rank,
+    get_neuron_ep_tp_group,
+)
+
+from .config import Qwen3_5MoeConfig
+from .weight_loaders_bf16 import (
+    deltanet_conv_weight_loader,
+    deltanet_qkv_weight_loader,
+    expert_gate_up_weight_loader,
+    expert_down_weight_loader,
+    shared_expert_gate_up_weight_loader,
+    shared_expert_down_weight_loader,
+)
+from vllm_neuron.functional.moe.router import RouterComputationOrder
+
+logger = logging.getLogger(__name__)
+
+
+# =============================================================================
+# Section 1: RMS Normalization
+# =============================================================================
+
+
+class Qwen3_5MoeRMSNorm(nn.Module):
+    """RMS Normalization."""
+
+    def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
+        self.variance_epsilon = eps
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        return (self.weight * hidden_states).to(input_dtype)
+
+
+# =============================================================================
+# Section 2: Rotary Position Embedding
+# =============================================================================
+
+
+def rotate_half(x: torch.Tensor) -> torch.Tensor:
+    x1 = x[..., : x.shape[-1] // 2]
+    x2 = x[..., x.shape[-1] // 2 :]
+    return torch.cat((-x2, x1), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    cos = torch.cat((cos, cos), dim=-1).unsqueeze(0)
+    sin = torch.cat((sin, sin), dim=-1).unsqueeze(0)
+    q_embed = (q * cos) + (rotate_half(q) * sin)
+    k_embed = (k * cos) + (rotate_half(k) * sin)
+    return q_embed, k_embed
+
+
+class Qwen3_5MoeRotaryEmbedding(nn.Module):
+    """Rotary Position Embedding with standard RoPE."""
+
+    def __init__(self, config: Qwen3_5MoeConfig):
+        super().__init__()
+        self.head_dim = config.head_dim
+        self.rope_theta = config.rope_theta
+
+        inv_freq = 1.0 / (
+            self.rope_theta
+            ** (
+                torch.arange(0, self.head_dim, 2, dtype=torch.float, device="cpu")
+                / self.head_dim
+            )
+        )
+        self.register_buffer("inv_freq", inv_freq, persistent=False)
+
+    def forward(
+        self, position_ids: torch.Tensor, device: torch.device, dtype: torch.dtype
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        inv_freq_expanded = self.inv_freq[None, :].float()
+        position_ids_expanded = position_ids[:, None].float()
+        freqs = position_ids_expanded @ inv_freq_expanded
+        cos = freqs.cos()
+        sin = freqs.sin()
+        return cos.to(dtype=dtype), sin.to(dtype=dtype)
+
+
+# =============================================================================
+# Section 3a: Gated DeltaNet (Linear Attention)
+# Pure PyTorch implementation — no causal_conv1d or fla kernels needed.
+# =============================================================================
+
+
+def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
+    return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
+
+
+def _torch_causal_conv1d(hidden_states: torch.Tensor, weight: torch.Tensor, seq_len: int) -> torch.Tensor:
+    """Causal conv1d: depthwise conv with SiLU, returns last seq_len outputs."""
+    out = torch.nn.functional.conv1d(
+        hidden_states, weight.unsqueeze(1), padding=weight.shape[-1] - 1, groups=hidden_states.shape[1]
+    )
+    return torch.nn.functional.silu(out[:, :, :seq_len])
+
+
+def _torch_chunk_gated_delta_rule(
+    query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
+):
+    """Chunked gated delta rule — pure PyTorch fallback from HF."""
+    B, H, T, Dk = key.shape
+    Dv = value.shape[-1]
+    query = query * (Dk ** -0.5)
+    pad = (chunk_size - T % chunk_size) % chunk_size
+    if pad > 0:
+        query = torch.nn.functional.pad(query, (0, 0, 0, pad))
+        key = torch.nn.functional.pad(key, (0, 0, 0, pad))
+        value = torch.nn.functional.pad(value, (0, 0, 0, pad))
+        beta = torch.nn.functional.pad(beta, (0, 0, 0, pad))
+        g = torch.nn.functional.pad(g, (0, 0, 0, pad))
+    T_padded = query.shape[2]
+    num_chunks = T_padded // chunk_size
+
+    query = query.reshape(B, H, num_chunks, chunk_size, Dk)
+    key = key.reshape(B, H, num_chunks, chunk_size, Dk)
+    value = value.reshape(B, H, num_chunks, chunk_size, Dv)
+    beta = beta.reshape(B, H, num_chunks, chunk_size, 1)
+    g = g.reshape(B, H, num_chunks, chunk_size, 1)
+
+    state = (
+        torch.zeros(B, H, Dk, Dv, dtype=query.dtype, device=query.device)
+        if initial_state is None else initial_state.to(query.dtype)
+    )
+    outputs = []
+    for c in range(num_chunks):
+        q_c = query[:, :, c]  # [B, H, CS, Dk]
+        k_c = key[:, :, c]
+        v_c = value[:, :, c]
+        b_c = beta[:, :, c]  # [B, H, CS, 1]
+        g_c = g[:, :, c]      # [B, H, CS, 1]
+
+        chunk_out = torch.zeros(B, H, chunk_size, Dv, dtype=query.dtype, device=query.device)
+        for t in range(chunk_size):
+            g_t = g_c[:, :, t].exp()  # [B, H, 1]
+            state = state * g_t.unsqueeze(-1)  # [B, H, Dk, Dv]
+            k_t = k_c[:, :, t]  # [B, H, Dk]
+            v_t = v_c[:, :, t]  # [B, H, Dv]
+            b_t = b_c[:, :, t]  # [B, H, 1]
+            # delta update
+            kv_mem = (state * k_t.unsqueeze(-1)).sum(dim=-2)  # [B, H, Dv]
+            delta = (v_t - kv_mem) * b_t
+            state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
+            # query
+            q_t = q_c[:, :, t]  # [B, H, Dk]
+            chunk_out[:, :, t] = (state * q_t.unsqueeze(-1)).sum(dim=-2)
+        outputs.append(chunk_out)
+
+    out = torch.cat(outputs, dim=2)[:, :, :T]  # [B, H, T, Dv]
+    out = out.transpose(1, 2).contiguous()  # [B, T, H, Dv]
+    return out, state if output_final_state else None
+
+
+class Qwen3_5MoeRMSNormGated(nn.Module):
+    """RMSNorm with output gating: norm(x) * silu(gate)."""
+
+    def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype):
+        super().__init__()
+        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
+        self.variance_epsilon = eps
+
+    def forward(self, hidden_states: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        input_dtype = hidden_states.dtype
+        hidden_states = hidden_states.to(torch.float32)
+        variance = hidden_states.pow(2).mean(-1, keepdim=True)
+        hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
+        hidden_states = (self.weight * hidden_states).to(input_dtype)
+        return hidden_states * torch.nn.functional.silu(gate.to(torch.float32)).to(input_dtype)
+
+
+class Qwen3_5MoeGatedDeltaNet(nn.Module):
+    """Gated DeltaNet linear attention — pure PyTorch implementation with decode caching."""
+
+    def __init__(self, config: Qwen3_5MoeConfig, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.hidden_size = config.hidden_size
+        self.num_k_heads = config.linear_num_key_heads
+        self.num_v_heads = config.linear_num_value_heads
+        self.head_k_dim = config.linear_key_head_dim
+        self.head_v_dim = config.linear_value_head_dim
+        self.conv_kernel_size = config.linear_conv_kernel_dim
+
+        # TP sharding
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+
+        self.key_dim = self.num_k_heads * self.head_k_dim
+        self.value_dim = self.num_v_heads * self.head_v_dim
+        self.conv_dim = self.key_dim * 2 + self.value_dim
+
+        # Per-rank dimensions
+        # V heads: evenly divided across ranks
+        self.value_dim_per_rank = self.value_dim // self.world_size
+        self.num_v_heads_per_rank = self.num_v_heads // self.world_size
+
+        # K heads: replicate when world_size > num_k_heads
+        if self.world_size <= self.num_k_heads:
+            self.num_k_heads_per_rank = self.num_k_heads // self.world_size
+            self.num_k_replicas = 1
+        else:
+            self.num_k_heads_per_rank = 1
+            self.num_k_replicas = self.world_size // self.num_k_heads
+
+        self.key_dim_per_rank = self.num_k_heads_per_rank * self.head_k_dim
+        # conv_dim_per_rank: Q and K are replicated (same size as key_dim_per_rank each), V is sharded
+        self.conv_dim_per_rank = self.key_dim_per_rank * 2 + self.value_dim_per_rank
+
+        # Projections (column-sharded)
+        dtype = config.torch_dtype
+        self.in_proj_qkv = nn.Linear(self.hidden_size, self.conv_dim_per_rank, bias=False, dtype=dtype)
+        self.in_proj_z = nn.Linear(self.hidden_size, self.value_dim_per_rank, bias=False, dtype=dtype)
+        self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads_per_rank, bias=False, dtype=dtype)
+        self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads_per_rank, bias=False, dtype=dtype)
+        # Row-sharded output projection
+        self.out_proj = nn.Linear(self.value_dim_per_rank, self.hidden_size, bias=False, dtype=dtype)
+
+        # Conv1d (depthwise, sharded)
+        self.conv1d = nn.Conv1d(
+            self.conv_dim_per_rank, self.conv_dim_per_rank, kernel_size=self.conv_kernel_size,
+            groups=self.conv_dim_per_rank, padding=self.conv_kernel_size - 1, bias=False,
+            dtype=dtype,
+        )
+
+        # DeltaNet parameters (per-rank)
+        self.dt_bias = nn.Parameter(torch.ones(self.num_v_heads_per_rank, dtype=dtype))
+        self.A_log = nn.Parameter(torch.zeros(self.num_v_heads_per_rank, dtype=dtype))
+
+        # Output norm (gated, per-rank)
+        self.norm = Qwen3_5MoeRMSNormGated(
+            self.head_v_dim, eps=config.rms_norm_eps, dtype=config.torch_dtype
+        )
+
+        # Decode cache (initialized on first use)
+        self.conv_state: torch.Tensor | None = None  # [B, conv_dim, kernel_size-1]
+        self.recurrent_state: torch.Tensor | None = None  # [B, num_v_heads, head_k_dim, head_v_dim]
+
+        self._setup_weight_loaders()
+
+    def _setup_weight_loaders(self):
+        """Register sharding weight loaders for TP-parallel checkpoint loading."""
+        tp = self.world_size
+        # Column-parallel projections: checkpoint [out, in], param [out/TP, in] → shard dim=0
+        # in_proj_qkv: Q and K replicated across ranks sharing same K head, V sharded
+        set_weight_loader(
+            self.in_proj_qkv.weight,
+            deltanet_qkv_weight_loader(
+                key_dim=self.key_dim,
+                num_k_heads=self.num_k_heads,
+                head_k_dim=self.head_k_dim,
+                value_dim_per_rank=self.value_dim_per_rank,
+            ),
+        )
+        set_weight_loader(
+            self.in_proj_z.weight,
+            sharding_weight_loader(shard_dim=0, shard_size=self.value_dim_per_rank, num_shards=tp),
+        )
+        set_weight_loader(
+            self.in_proj_b.weight,
+            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+        )
+        set_weight_loader(
+            self.in_proj_a.weight,
+            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+        )
+        # Row-parallel output: checkpoint [hidden, value_dim], param [hidden, value_dim/TP] → shard dim=1
+        set_weight_loader(
+            self.out_proj.weight,
+            sharding_weight_loader(shard_dim=1, shard_size=self.value_dim_per_rank, num_shards=tp),
+        )
+        # Conv1d weight: same replication logic as in_proj_qkv
+        set_weight_loader(
+            self.conv1d.weight,
+            deltanet_conv_weight_loader(
+                key_dim=self.key_dim,
+                num_k_heads=self.num_k_heads,
+                head_k_dim=self.head_k_dim,
+                value_dim_per_rank=self.value_dim_per_rank,
+            ),
+        )
+        # 1D parameters: checkpoint [num_v_heads], param [num_v_heads/TP] → shard dim=0
+        set_weight_loader(
+            self.dt_bias,
+            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+        )
+        set_weight_loader(
+            self.A_log,
+            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+        )
+
+    def _init_states(self, batch_size: int, device: torch.device, dtype: torch.dtype):
+        """Initialize decode states for a given batch size."""
+        self.conv_state = torch.zeros(
+            batch_size, self.conv_dim_per_rank, self.conv_kernel_size - 1, device=device, dtype=dtype
+        )
+        self.recurrent_state = torch.zeros(
+            batch_size, self.num_v_heads_per_rank, self.head_k_dim, self.head_v_dim, device=device, dtype=dtype
+        )
+
+    def forward(self, hidden_states: torch.Tensor, is_decode: bool = False) -> torch.Tensor:
+        squeeze_out = hidden_states.dim() == 2
+        if squeeze_out:
+            hidden_states = hidden_states.unsqueeze(0)
+        B, T, _ = hidden_states.shape
+
+        if is_decode:
+            out = self._forward_decode(hidden_states)
+        else:
+            out = self._forward_prefill(hidden_states)
+        return out.squeeze(0) if squeeze_out else out
+
+    def _forward_prefill(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Multi-token forward (prefill). Updates conv_state and recurrent_state."""
+        B, T, _ = hidden_states.shape
+
+        # Project
+        mixed_qkv = self.in_proj_qkv(hidden_states)
+        z = self.in_proj_z(hidden_states).reshape(B, T, self.num_v_heads_per_rank, self.head_v_dim)
+        b = self.in_proj_b(hidden_states)
+        a = self.in_proj_a(hidden_states)
+
+        # Causal conv1d (prepend conv_state if available)
+        mixed_qkv_t = mixed_qkv.transpose(1, 2)  # [B, conv_dim, T]
+        state_len = self.conv_kernel_size - 1
+        # Always init states (Dynamo can't handle None→Tensor guard changes)
+        self._init_states(B, hidden_states.device, hidden_states.dtype)
+        mixed_qkv_t = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)
+        # Update conv_state with last kernel_size-1 positions
+        self.conv_state.copy_(
+            torch.nn.functional.pad(mixed_qkv.transpose(1, 2), (state_len - T, 0))[:, :, -state_len:]
+            if T < state_len else mixed_qkv.transpose(1, 2)[:, :, -state_len:]
+        )
+        mixed_qkv_t = _torch_causal_conv1d(mixed_qkv_t, self.conv1d.weight.squeeze(1), T + state_len)
+        # Take only last T outputs
+        mixed_qkv_conv = mixed_qkv_t[:, :, -T:].transpose(1, 2)
+
+        # Split Q, K, V (per-rank sizes)
+        query, key, value = torch.split(mixed_qkv_conv, [self.key_dim_per_rank, self.key_dim_per_rank, self.value_dim_per_rank], dim=-1)
+        query = query.reshape(B, T, self.num_k_heads_per_rank, self.head_k_dim)
+        key = key.reshape(B, T, self.num_k_heads_per_rank, self.head_k_dim)
+        value = value.reshape(B, T, self.num_v_heads_per_rank, self.head_v_dim)
+
+        # Compute gate and beta
+        A = -self.A_log.float().exp()
+        g = (torch.nn.functional.softplus(a.float() + self.dt_bias) * A).to(hidden_states.dtype)
+        beta = torch.sigmoid(b)
+
+        # Expand K heads to match V heads
+        if self.num_v_heads_per_rank > self.num_k_heads_per_rank:
+            rep = self.num_v_heads_per_rank // self.num_k_heads_per_rank
+            query = query.repeat_interleave(rep, dim=2)
+            key = key.repeat_interleave(rep, dim=2)
+
+        # L2 normalize
+        query = _l2norm(query)
+        key = _l2norm(key)
+
+        # Chunked delta rule
+        query_h = query.transpose(1, 2).contiguous()
+        key_h = key.transpose(1, 2).contiguous()
+        value_h = value.transpose(1, 2).contiguous()
+        g_h = g.transpose(1, 2).unsqueeze(-1).contiguous()
+        beta_h = beta.transpose(1, 2).unsqueeze(-1).contiguous()
+
+        out, final_state = _torch_chunk_gated_delta_rule(
+            query_h, key_h, value_h, g_h, beta_h, chunk_size=64,
+            initial_state=self.recurrent_state, output_final_state=True,
+        )
+        self.recurrent_state = final_state.detach()
+
+        # Gated output norm
+        out = out.reshape(B * T, self.num_v_heads_per_rank, self.head_v_dim)
+        z_flat = z.reshape(B * T, self.num_v_heads_per_rank, self.head_v_dim)
+        normed = []
+        for h in range(self.num_v_heads_per_rank):
+            normed.append(self.norm(out[:, h], z_flat[:, h]))
+        out = torch.stack(normed, dim=1).reshape(B, T, self.value_dim_per_rank)
+
+        out = self.out_proj(out)
+        if self.world_size > 1:
+            out = self.tp_group.all_reduce(out)
+        return out
+
+    def _forward_decode(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Single-token decode using cached conv_state and recurrent_state."""
+        B, T, _ = hidden_states.shape
+        # Reshape to [B*T, 1, H] — each token is a separate sequence for recurrent state
+        N = B * T  # number of decode tokens
+        hidden_states = hidden_states.reshape(N, 1, -1)
+
+        self._init_states(N, hidden_states.device, hidden_states.dtype)
+
+        # Project
+        mixed_qkv = self.in_proj_qkv(hidden_states)  # [N, 1, conv_dim]
+        z = self.in_proj_z(hidden_states).reshape(N, self.num_v_heads_per_rank, self.head_v_dim)
+        b = self.in_proj_b(hidden_states).reshape(N, self.num_v_heads_per_rank)
+        a = self.in_proj_a(hidden_states).reshape(N, self.num_v_heads_per_rank)
+
+        # Conv1d update: prepend conv_state, take output at last position
+        mixed_qkv_t = mixed_qkv.squeeze(1).unsqueeze(-1)  # [N, conv_dim, 1]
+        conv_input = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)  # [N, conv_dim, kernel_size]
+        self.conv_state.copy_(conv_input[:, :, 1:])  # shift state
+        # Depthwise conv: weight is [conv_dim, 1, kernel_size]
+        weight = self.conv1d.weight.squeeze(1)  # [conv_dim, kernel_size]
+        conv_out = (conv_input * weight.unsqueeze(0)).sum(dim=-1)  # [N, conv_dim]
+        conv_out = torch.nn.functional.silu(conv_out)
+
+        # Split Q, K, V
+        query, key, value = torch.split(conv_out, [self.key_dim_per_rank, self.key_dim_per_rank, self.value_dim_per_rank], dim=-1)
+        query = query.reshape(N, self.num_k_heads_per_rank, self.head_k_dim)
+        key = key.reshape(N, self.num_k_heads_per_rank, self.head_k_dim)
+        value = value.reshape(N, self.num_v_heads_per_rank, self.head_v_dim)
+
+        # Compute gate and beta
+        A = -self.A_log.float().exp()
+        g = (torch.nn.functional.softplus(a.float() + self.dt_bias) * A).to(hidden_states.dtype)  # [N, num_v_heads]
+        beta = torch.sigmoid(b)  # [N, num_v_heads]
+
+        # Expand K heads
+        if self.num_v_heads_per_rank > self.num_k_heads_per_rank:
+            rep = self.num_v_heads_per_rank // self.num_k_heads_per_rank
+            query = query.repeat_interleave(rep, dim=1)
+            key = key.repeat_interleave(rep, dim=1)
+
+        # L2 normalize
+        query = _l2norm(query, dim=-1)
+        key = _l2norm(key, dim=-1)
+
+        # Recurrent delta rule step (single token)
+        # state: [N, H, Dk, Dv], key: [N, H, Dk], value: [N, H, Dv]
+        scale = self.head_k_dim ** -0.5
+        query = query * scale
+        g_exp = g.unsqueeze(-1).unsqueeze(-1).exp()  # [N, H, 1, 1]
+        self.recurrent_state = self.recurrent_state * g_exp  # decay
+        # Delta update
+        kv_mem = (self.recurrent_state * key.unsqueeze(-1)).sum(dim=-2)  # [N, H, Dv]
+        delta = (value - kv_mem) * beta.unsqueeze(-1)  # [N, H, Dv]
+        self.recurrent_state = self.recurrent_state + key.unsqueeze(-1) * delta.unsqueeze(-2)
+        # Query
+        out = (self.recurrent_state * query.unsqueeze(-1)).sum(dim=-2)  # [N, H, Dv]
+
+        # Gated output norm
+        normed = []
+        for h in range(self.num_v_heads_per_rank):
+            normed.append(self.norm(out[:, h], z[:, h]))
+        out = torch.stack(normed, dim=1).reshape(N, 1, self.value_dim_per_rank)
+
+        out = self.out_proj(out)
+        if self.world_size > 1:
+            out = self.tp_group.all_reduce(out)
+        return out.reshape(B, T, -1)
+
+
+# =============================================================================
+# Section 3b: Full Attention (Gated Attention — same as Qwen3 MoE + output gate)
+# =============================================================================
+
+
+class Qwen3_5MoeAttention(nn.Module):
+    """Multi-head attention with TP head sharding and QK-norm."""
+
+    def __init__(self, config: Qwen3_5MoeConfig, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.head_dim = config.head_dim
+        self.dtype = config.torch_dtype
+        self.rms_norm_eps = config.rms_norm_eps
+        self.hidden_size = config.hidden_size
+        self.num_attention_heads = config.num_attention_heads
+        self.num_key_value_heads = config.num_key_value_heads
+        self.scaling = config.head_dim**-0.5
+
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+
+        # When world_size > num_heads, replicate attention weights across groups
+        # (e.g., TP=64 with 32 heads → 2 groups of 32, each computing identically)
+        self.attn_tp_size = min(self.world_size, self.num_attention_heads)
+        self.rank = self.tp_group.rank_in_group
+
+        # Attention collective group: only attn_tp_size ranks participate
+        if self.world_size > self.attn_tp_size:
+            self.attn_group = self.tp_group  # TODO: create proper sub-group of size attn_tp_size
+            self.is_replica = self.rank >= self.attn_tp_size
+        else:
+            self.attn_group = self.tp_group
+            self.is_replica = False
+
+        self.num_attention_heads_per_rank = self.num_attention_heads // self.attn_tp_size
+        if self.attn_tp_size >= self.num_key_value_heads:
+            self.num_key_value_heads_per_rank = 1
+            self.num_kv_replicas = self.attn_tp_size // self.num_key_value_heads
+        else:
+            self.num_key_value_heads_per_rank = (
+                self.num_key_value_heads // self.attn_tp_size
+            )
+            self.num_kv_replicas = 1
+
+        self.num_key_value_groups = (
+            self.num_attention_heads_per_rank // self.num_key_value_heads_per_rank
+        )
+
+        q_size = self.num_attention_heads_per_rank * self.head_dim
+        kv_size = self.num_key_value_heads_per_rank * self.head_dim
+        # Q projection is doubled: first half = query, second half = output gate
+        q_gate_size = q_size * 2
+        qkv_size = q_gate_size + 2 * kv_size
+        o_proj_in_features = (
+            self.num_attention_heads * self.head_dim
+        ) // self.attn_tp_size
+
+        self.qkv_proj_weight = nn.Parameter(
+            torch.empty(self.hidden_size, qkv_size, dtype=self.dtype)
+        )
+        self.o_proj_weight = nn.Parameter(
+            torch.empty(o_proj_in_features, self.hidden_size, dtype=self.dtype)
+        )
+
+        self.q_layernorm = Qwen3_5MoeRMSNorm(
+            self.head_dim, config.rms_norm_eps, self.dtype
+        )
+        self.k_layernorm = Qwen3_5MoeRMSNorm(
+            self.head_dim, config.rms_norm_eps, self.dtype
+        )
+
+        self.q_size = q_size
+        self.q_gate_size = q_gate_size
+        self.kv_size = kv_size
+        self.qkv_split_indices = [q_gate_size, q_gate_size + kv_size]
+
+        self.k_cache = None
+        self.v_cache = None
+
+        self._setup_weight_loaders()
+
+    def _setup_weight_loaders(self):
+        set_weight_loader(
+            self.qkv_proj_weight,
+            fused_qkv_weight_loader(
+                q_size=self.q_gate_size,
+                kv_size=self.kv_size,
+                shard_dim=1,
+                num_shards=self.attn_tp_size,
+                is_storage_transposed=True,
+                num_kv_replicas=self.num_kv_replicas,
+            ),
+        )
+        set_weight_loader(
+            self.o_proj_weight,
+            sharding_weight_loader(
+                shard_dim=0,
+                shard_size=(self.num_attention_heads * self.head_dim)
+                // self.attn_tp_size,
+                num_shards=self.attn_tp_size,
+                is_storage_transposed=True,
+            ),
+        )
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.LongTensor | None,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: object | None = None,
+    ):
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        max_query_len = attn_metadata[layer_name]["max_query_len"]
+        decode_token_threshold = attn_metadata[layer_name]["decode_token_threshold"]
+
+        if max_query_len <= decode_token_threshold:
+            return self.forward_decode(
+                hidden_states, positions, position_embeddings, attn_metadata,
+            )
+        else:
+            if self.attn_tp_size > 1:
+                hidden_states = self.attn_group.all_gather(hidden_states, dim=0)
+            return self.forward_prefill(
+                hidden_states, positions, position_embeddings, attn_metadata,
+            )
+
+    def forward_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.LongTensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: object | None = None,
+    ) -> torch.Tensor:
+        if attn_metadata is None:
+            return torch.zeros_like(hidden_states)
+
+        hidden_states = hidden_states.to(self.dtype)
+        tokens, hidden = hidden_states.shape
+
+        qkv = NF.qkv_proj(
+            hidden=hidden_states.unsqueeze(0),
+            qkv_weights=self.qkv_proj_weight,
+        ).squeeze(0)
+
+        q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+
+        # Split Q into query + gate (HF stores them interleaved in q_proj)
+        q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim * 2)
+        q, gate = q[..., :self.head_dim], q[..., self.head_dim:]
+        gate = gate.reshape(tokens, -1)  # [T, num_heads_per_rank * head_dim]
+        q = q.transpose(0, 1)  # [H, T, D]
+        k = k.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(0, 1)
+        v = v.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(0, 1)
+
+        q = self.q_layernorm(q)
+        k = self.k_layernorm(k)
+
+        cos, sin = position_embeddings
+        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        slot_mapping = attn_metadata[layer_name]["slot_mapping"]
+        block_size = attn_metadata[layer_name]["block_size"]
+        block_table = attn_metadata[layer_name]["block_table_tensor"]
+        cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
+        kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
+
+        block_indices = slot_mapping // block_size
+        position_indices = slot_mapping % block_size
+
+        k_flat = k.reshape(-1, self.head_dim)
+        v_flat = v.reshape(-1, self.head_dim)
+
+        head_indices_for_put = torch.arange(
+            self.num_key_value_heads_per_rank, dtype=torch.long, device=hidden_states.device,
+        ).repeat_interleave(slot_mapping.shape[0])
+        block_indices_for_put = block_indices.repeat(self.num_key_value_heads_per_rank)
+        position_indices_for_put = position_indices.repeat(self.num_key_value_heads_per_rank)
+
+        self.k_cache.index_put_(
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put), k_flat,
+        )
+        self.v_cache.index_put_(
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put), v_flat,
+        )
+
+        if kv_segment_size:
+            attn_output = NF.segmented_attention(
+                q, k_cache=self.k_cache, v_cache=self.v_cache,
+                block_tables=block_table, prior_tokens=cached_seq_len,
+                block_size=block_size, kv_segment_size=kv_segment_size,
+                scale=self.scaling, tp_q=True, tp_out=True,
+            )
+        else:
+            k = k.repeat_interleave(self.num_key_value_groups, dim=0)
+            v = v.repeat_interleave(self.num_key_value_groups, dim=0)
+            q_flash = q.transpose(1, 2)
+            k_flash = k.transpose(1, 2)
+            v_flash = v
+            attn_output = NF.flash_attention(
+                q_flash, k_flash, v_flash, scale=self.scaling, tp_q=False, tp_out=True,
+            )
+
+        attn_output = attn_output.unsqueeze(0)
+        # Apply output gate: sigmoid(gate) * attn_output
+        # attn_output is [H, D, T] from flash_attention, reshape to [T, H*D] for gate
+        attn_output = attn_output.squeeze(0)
+        attn_output = attn_output.permute(2, 0, 1).reshape(-1, self.num_attention_heads_per_rank * self.head_dim)
+        attn_output = attn_output * torch.sigmoid(gate)
+        attn_output = attn_output.unsqueeze(0)
+        attn_output = NF.o_proj(attn_output, self.o_proj_weight)
+        attn_output = attn_output.squeeze(0)
+
+        if self.attn_tp_size > 1:
+            attn_output = self.attn_group.reduce_scatter(attn_output, dim=0)
+
+        return attn_output.contiguous()
+
+    def forward_decode(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.LongTensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: object,
+    ):
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        slot_mapping = attn_metadata[layer_name]["slot_mapping"]
+        block_size = attn_metadata[layer_name]["block_size"]
+        max_blocks_per_seq = attn_metadata[layer_name]["max_blocks_per_seq"]
+        block_table = attn_metadata[layer_name]["block_table_tensor"]
+
+        B = block_table.shape[0]
+        tokens, hidden = hidden_states.shape
+        S_decode = tokens // B
+        assert tokens == B * S_decode
+
+        hidden_states = hidden_states.to(self.dtype)
+        S_ctx = max_blocks_per_seq * block_size
+        nkh = self.num_key_value_heads_per_rank
+
+        X = hidden_states.view(B, S_decode, hidden)
+
+        cos, sin = position_embeddings
+        half_d = self.head_dim // 2
+        cos_kernel = (
+            cos[:, :half_d].view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+        )
+        sin_kernel = (
+            sin[:, :half_d].view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+        )
+
+        pos_ids = positions.view(1, B * S_decode)
+        attention_mask = NF.gen_attention_decode_mask(
+            pos_ids=pos_ids.to(torch.float32),
+            bs=B, q_head=self.num_attention_heads_per_rank,
+            s_active=S_decode, s_prior=S_ctx, start_pos=None, block_len=block_size,
+        )
+
+        k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 and nkh else self.k_cache
+        v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 and nkh else self.v_cache
+
+        W_q_norm = self.q_layernorm.weight.view(self.head_dim, 1)
+        W_k_norm = self.k_layernorm.weight.view(self.head_dim, 1)
+
+        # Split fused QKV weight into Q-only, gate, K, V for decode
+        # qkv_proj_weight shape: [H, q_gate_size + 2*kv_size]
+        # q_gate portion: [H, 2*q_size] where q_size = num_heads_per_rank * head_dim
+        q_size = self.q_size
+        kv_size = self.kv_size
+        W_full = self.qkv_proj_weight  # [H, 2*q_size + 2*kv_size]
+
+        # Extract gate weight and build Q+KV weight for kernel
+        # Layout: [Q_query | Q_gate | K | V] — interleaved per head
+        # HF stores q_proj as [num_heads, head_dim*2] so first head_dim is query, second is gate
+        # After fused_qkv_weight_loader: layout is [Q(all heads query+gate) | K | V]
+        W_q_gate = W_full[:, :q_size * 2]  # [H, 2*q_size]
+        W_kv = W_full[:, q_size * 2:]       # [H, 2*kv_size]
+
+        # Split Q into query and gate weights per head
+        W_q_gate_reshaped = W_q_gate.view(self.hidden_size, self.num_attention_heads_per_rank, self.head_dim * 2)
+        W_q_only = W_q_gate_reshaped[:, :, :self.head_dim].reshape(self.hidden_size, q_size)
+        W_gate = W_q_gate_reshaped[:, :, self.head_dim:].reshape(self.hidden_size, q_size)
+
+        # Compute gate: [B, S, H] @ [H, q_size] -> [B, S, q_size]
+        gate = torch.sigmoid((X @ W_gate).reshape(B * S_decode, -1))
+
+        # Build kernel-compatible W_qkv: [H, q_size + 2*kv_size]
+        W_qkv_no_gate = torch.cat([W_q_only, W_kv], dim=1)
+
+        # Run attention kernel without O projection
+        output, K_new, V_new = NF.attention_decode(
+            X=X, W_qkv=W_qkv_no_gate,
+            rmsnorm_X_enabled=False,
+            rmsnorm_QK_pre_rope_enabled=True,
+            rmsnorm_QK_pre_rope_W_Q=W_q_norm,
+            rmsnorm_QK_pre_rope_W_K=W_k_norm,
+            cos=cos_kernel, sin=sin_kernel,
+            rope_contiguous_layout=True,
+            K_cache_transposed=False,
+            active_blocks_table=block_table,
+            K_cache=k_cache, V_cache=v_cache,
+            attention_mask=attention_mask,
+            softmax_scale=self.scaling,
+            update_cache=False,
+            W_out=None,
+            transposed_out=False, out_in_sb=False,
+        )
+
+        # Apply gate and O projection manually
+        output = output.reshape(B * S_decode, -1)
+        output = output * gate
+        output = (output @ self.o_proj_weight).reshape(B * S_decode, self.hidden_size)
+
+        # Manual KV cache update
+        block_indices = slot_mapping // block_size
+        position_indices = slot_mapping % block_size
+        num_tokens = slot_mapping.shape[0]
+
+        k_new = (
+            K_new.permute(1, 2, 0).reshape(B, nkh, S_decode, self.head_dim)
+            .transpose(0, 1).reshape(nkh, B * S_decode, self.head_dim)
+        )
+        k_new_flat = k_new.reshape(-1, self.head_dim)
+        v_new_flat = V_new.transpose(0, 1).reshape(-1, self.head_dim)
+
+        head_indices_for_put = torch.arange(
+            nkh, dtype=torch.long, device=hidden_states.device
+        ).repeat_interleave(num_tokens)
+        block_indices_for_put = block_indices.repeat(nkh)
+        position_indices_for_put = position_indices.repeat(nkh)
+
+        self.k_cache.index_put_(
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+            k_new_flat.to(self.k_cache.dtype),
+        )
+        self.v_cache.index_put_(
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+            v_new_flat.to(self.v_cache.dtype),
+        )
+
+        if self.attn_tp_size > 1:
+            self.attn_group.all_reduce(output)
+
+        return output
+
+
+# =============================================================================
+# Section 4: MoE Experts with Shared Expert
+# =============================================================================
+
+
+class Qwen3_5MoeExperts(nn.Module):
+    """Expert feed-forward layers with TP, EP, and shared expert.
+
+    Qwen3.5 MoE has 256 routed experts (8 active per token) + 1 shared expert
+    that is always active for every token.
+    """
+
+    def __init__(self, config: Qwen3_5MoeConfig):
+        super().__init__()
+
+        self.tp_group = get_tp_group()
+
+        from vllm.config import get_current_vllm_config
+
+        vllm_config = get_current_vllm_config()
+        self.ep_enabled = vllm_config.parallel_config.enable_expert_parallel
+
+        self.ep_degree = get_neuron_ep_degree() if self.ep_enabled else 1
+        self.ep_rank = get_neuron_ep_rank() if self.ep_enabled else 0
+        self.tp_degree = self.tp_group.world_size // self.ep_degree
+        self.ep_tp_group = (
+            get_neuron_ep_tp_group() if self.ep_enabled else self.tp_group
+        )
+        self.moe_group = self.tp_group
+
+        self.total_num_experts = config.num_experts
+        self.num_local_experts = config.num_experts // self.ep_degree
+        self.num_experts_per_token = config.num_experts_per_tok
+        self.hidden_size = config.hidden_size
+        self.rms_norm_eps = config.rms_norm_eps
+        self.norm_topk_prob = config.norm_topk_prob
+
+        # Routed experts: intermediate sharded across TP
+        self.intermediate_size_per_rank = config.moe_intermediate_size // self.tp_degree
+        self.block_size = 256
+
+        # Shared expert: intermediate sharded across full world_size (not EP-local TP)
+        self.shared_intermediate_size_per_rank = (
+            config.shared_expert_intermediate_size // self.tp_group.world_size
+        )
+
+        # Pre-MLP RMSNorm
+        self.post_attention_layernorm = Qwen3_5MoeRMSNorm(
+            config.hidden_size, config.rms_norm_eps, config.torch_dtype
+        )
+
+        # Router (replicated on all ranks)
+        self.router_weight = nn.Parameter(
+            torch.empty(self.total_num_experts, self.hidden_size, dtype=torch.bfloat16)
+        )
+
+        # Routed expert weights
+        self.gate_up_proj_weight = nn.Parameter(
+            torch.empty(
+                self.num_local_experts,
+                self.hidden_size,
+                self.intermediate_size_per_rank * 2,
+                dtype=config.torch_dtype,
+            )
+        )
+        self.down_proj_weight = nn.Parameter(
+            torch.empty(
+                self.num_local_experts,
+                self.intermediate_size_per_rank,
+                self.hidden_size,
+                dtype=config.torch_dtype,
+            )
+        )
+
+        # Shared expert weights (TP-sharded on full world_size)
+        self.shared_gate_up_proj_weight = nn.Parameter(
+            torch.empty(
+                self.hidden_size,
+                self.shared_intermediate_size_per_rank * 2,
+                dtype=config.torch_dtype,
+            )
+        )
+        self.shared_down_proj_weight = nn.Parameter(
+            torch.empty(
+                self.shared_intermediate_size_per_rank,
+                self.hidden_size,
+                dtype=config.torch_dtype,
+            )
+        )
+
+        # Shared expert gate: sigmoid(linear(x)) scales shared expert output
+        self.shared_expert_gate = nn.Linear(self.hidden_size, 1, bias=False, dtype=config.torch_dtype)
+
+        self._setup_weight_loaders()
+
+    def _setup_weight_loaders(self):
+        from vllm_neuron.utils.weight_loader import expert_parallel_weight_loader
+
+        set_weight_loader(
+            self.router_weight, last_dim_padding_weight_loader(self.hidden_size)
+        )
+        set_weight_loader(
+            self.post_attention_layernorm.weight,
+            last_dim_padding_weight_loader(self.hidden_size),
+        )
+
+        local_expert_indices = list(
+            range(
+                self.ep_rank * self.num_local_experts,
+                (self.ep_rank + 1) * self.num_local_experts,
+            )
+        )
+
+        ep_start = self.ep_rank * self.num_local_experts if self.ep_degree > 1 else None
+        ep_end = (self.ep_rank + 1) * self.num_local_experts if self.ep_degree > 1 else None
+
+        def _maybe_ep_wrap(loader):
+            if self.ep_degree > 1:
+                return expert_parallel_weight_loader(local_expert_indices, loader)
+            return loader
+
+        set_weight_loader(
+            self.gate_up_proj_weight,
+            expert_gate_up_weight_loader(
+                num_experts=self.num_local_experts,
+                shard_size=self.intermediate_size_per_rank * 2,
+                num_shards=self.tp_degree,
+                fused=True,
+                ep_start=ep_start,
+                ep_end=ep_end,
+            ),
+        )
+        set_weight_loader(
+            self.down_proj_weight,
+            expert_down_weight_loader(
+                num_experts=self.num_local_experts,
+                shard_size=self.intermediate_size_per_rank,
+                num_shards=self.tp_degree,
+                fused=True,
+                ep_start=ep_start,
+                ep_end=ep_end,
+            ),
+        )
+
+        # Shared expert: sharded on full world_size (not EP-local)
+        set_weight_loader(
+            self.shared_gate_up_proj_weight,
+            shared_expert_gate_up_weight_loader(
+                shard_size=self.shared_intermediate_size_per_rank * 2,
+                num_shards=self.tp_group.world_size,
+            ),
+        )
+        set_weight_loader(
+            self.shared_down_proj_weight,
+            shared_expert_down_weight_loader(
+                shard_size=self.shared_intermediate_size_per_rank,
+                num_shards=self.tp_group.world_size,
+            ),
+        )
+
+    def _shared_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Shared expert: always-on SiLU-gated MLP with TP all-reduce + output gate."""
+        # gate_up: [T, H] @ [H, I*2/TP] -> [T, I*2/TP]
+        gate_up = hidden_states @ self.shared_gate_up_proj_weight
+        i_size = self.shared_intermediate_size_per_rank
+        gate = gate_up[..., :i_size]
+        up = gate_up[..., i_size:]
+        activated = torch.nn.functional.silu(gate) * up
+        # down: [T, I/TP] @ [I/TP, H] -> [T, H]
+        output = activated @ self.shared_down_proj_weight
+        # All-reduce across full TP group
+        if self.tp_group.world_size > 1:
+            output = self.tp_group.all_reduce(output)
+        # Apply shared expert gate: sigmoid(linear(x)) * output
+        output = torch.sigmoid(self.shared_expert_gate(hidden_states)) * output
+        return output
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        is_decode: bool,
+        rank: torch.Tensor,
+    ) -> torch.Tensor:
+        if is_decode:
+            return self.forward_decode(hidden_states, rank)
+        else:
+            return self.forward_prefill(hidden_states, positions, rank)
+
+    def forward_decode(self, hidden_states: torch.Tensor, rank: torch.Tensor):
+        if self.ep_degree > 1:
+            ep_rank = (rank % (self.ep_degree * self.tp_degree)) // self.tp_degree
+        else:
+            ep_rank = torch.zeros_like(rank)
+        rank_id = ep_rank.view(1, 1).to(torch.int32)
+
+        # Routed experts via TKG kernel (top_k capped at 8 for decode due to NKI limit)
+        routed_output = NF.moe_block_tkg(
+            inp=hidden_states.unsqueeze(0),
+            gamma=self.post_attention_layernorm.weight.unsqueeze(0).to(torch.float32),
+            router_weights=self.router_weight.T,
+            expert_gate_up_weights=self.gate_up_proj_weight.reshape(
+                self.num_local_experts,
+                self.hidden_size,
+                2,
+                self.intermediate_size_per_rank,
+            ),
+            expert_down_weights=self.down_proj_weight,
+            rank_id=rank_id,
+            top_k=8,
+            eps=self.rms_norm_eps,
+            router_act_fn=RouterActFnType.SOFTMAX,
+            router_pre_norm=True,
+            norm_topk_prob=self.norm_topk_prob,
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+            hidden_act_fn=ActFnType.SiLU,
+            router_mm_dtype=nl.bfloat16,
+            is_all_expert=True,
+            skip_router_logits=True,
+        )
+
+        if self.moe_group.world_size > 1:
+            routed_output = self.moe_group.all_reduce(routed_output)
+
+        # Shared expert
+        normed_hidden = self.post_attention_layernorm(
+            hidden_states.squeeze(0) if hidden_states.dim() == 3 else hidden_states
+        )
+        shared_output = self._shared_expert_forward(normed_hidden)
+
+        routed_out_squeezed = routed_output.squeeze(0) if routed_output.dim() == 3 else routed_output
+        return routed_out_squeezed + shared_output
+
+    def forward_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        rank: torch.Tensor,
+    ):
+        # Pre-MLP RMSNorm
+        hidden_states = self.post_attention_layernorm(hidden_states)
+
+        # Shared expert
+        shared_output = self._shared_expert_forward(hidden_states)
+
+        # Routed experts
+        expert_affinities = NF.router(
+            hidden_states=hidden_states,
+            router_weights=self.router_weight.T,
+            top_k=self.num_experts_per_token,
+            activation="softmax",
+            computation_dtype=torch.float32,
+            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
+        )
+
+        if self.tp_group.world_size > 1:
+            expert_affinities = self.tp_group.all_gather(expert_affinities, dim=0)
+            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+
+        if self.ep_degree > 1:
+            ep_rank = (rank % (self.ep_degree * self.tp_degree)) // self.tp_degree
+            local_expert_indices = (
+                torch.arange(
+                    self.num_local_experts, device=hidden_states.device, dtype=torch.int32,
+                )
+                + ep_rank.to(torch.int32) * self.num_local_experts
+            )
+            expert_affinities = NF.get_local_expert_affinities(
+                expert_affinities, local_expert_indices
+            )
+
+        (
+            expert_affinities_masked,
+            token_position_to_id,
+            block_to_expert,
+            conditions,
+        ) = NF.build_blockwise_mapping(
+            expert_affinities=expert_affinities,
+            num_local_experts=self.num_local_experts,
+            num_experts_per_token=self.num_experts_per_token,
+            block_size=self.block_size,
+            moe_group=self.ep_tp_group,
+            tp_degree=self.tp_degree,
+            padding_mask=None,
+        )
+
+        num_tokens = hidden_states.shape[0]
+        num_static_block = math.ceil(
+            num_tokens * self.num_experts_per_token / self.ep_degree / self.block_size
+        )
+
+        routed_output = NF.moe_cte(
+            implementation=MoECTEImplementation.shard_on_block,
+            conditions=conditions,
+            hidden_states=hidden_states,
+            expert_affinities_masked=expert_affinities_masked,
+            gate_up_proj_weight=self.gate_up_proj_weight.reshape(
+                self.num_local_experts,
+                self.hidden_size,
+                2,
+                self.intermediate_size_per_rank,
+            ),
+            down_proj_weight=self.down_proj_weight,
+            activation_function=ActFnType.SiLU,
+            block_size=self.block_size,
+            token_position_to_id=token_position_to_id.to(dtype=torch.int32),
+            block_to_expert=block_to_expert.to(dtype=torch.int32),
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+            skip_token=True,
+            is_tensor_update_accumulating=True,
+            compute_dtype=nl.bfloat16,
+            num_static_block=num_static_block,
+        )
+
+        # Reduce-scatter routed output
+        if self.moe_group.world_size > 1:
+            routed_output = self.moe_group.reduce_scatter(routed_output, dim=0)
+
+        # Combine routed + shared (shared_output is already in SP layout)
+        return routed_output + shared_output
+
+
+# =============================================================================
+# Section 5: MLP Wrapper
+# =============================================================================
+
+
+class Qwen3_5MoeMLP(nn.Module):
+    """MLP layer with MoE + shared expert."""
+
+    def __init__(self, config: Qwen3_5MoeConfig):
+        super().__init__()
+        self.experts = Qwen3_5MoeExperts(config)
+        self.dtype = config.torch_dtype
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        is_decode: bool,
+        rank: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden_states = hidden_states.to(self.dtype)
+        return self.experts(
+            hidden_states, positions=positions, is_decode=is_decode, rank=rank
+        )
+
+
+# =============================================================================
+# Section 6: Decoder Layer
+# =============================================================================
+
+
+class Qwen3_5MoeDecoderLayer(nn.Module):
+    """Single transformer decoder layer.
+
+    Architecture: hidden_states -> RMSNorm -> Attention -> residual -> MoE -> residual
+    Dispatches between full attention and Gated DeltaNet based on layer_types.
+    """
+
+    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int, layer_idx: int):
+        super().__init__()
+        self.input_layernorm = Qwen3_5MoeRMSNorm(
+            config.hidden_size, config.rms_norm_eps, config.torch_dtype
+        )
+        self.layer_type = config.layer_types[layer_idx]
+        if self.layer_type == "linear_attention":
+            self.linear_attn = Qwen3_5MoeGatedDeltaNet(config, layer_idx=layer_idx)
+            self.self_attn = None
+        else:
+            self.self_attn = Qwen3_5MoeAttention(config, layer_idx=layer_idx)
+            self.linear_attn = None
+        self.mlp = Qwen3_5MoeMLP(config)
+        self.layer_idx = layer_idx
+
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        positions: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor],
+        attn_metadata: object | None = None,
+        rank: torch.Tensor | None = None,
+        is_decode: bool = False,
+    ) -> torch.Tensor:
+        # Self Attention / Linear Attention
+        residual = hidden_states
+        hidden_states = self.input_layernorm(hidden_states)
+        if self.layer_type == "linear_attention":
+            hidden_states = self.linear_attn(hidden_states, is_decode=is_decode)
+        else:
+            hidden_states = self.self_attn(
+                hidden_states=hidden_states,
+                positions=positions,
+                position_embeddings=position_embeddings,
+                attn_metadata=attn_metadata,
+            )
+        hidden_states = residual + hidden_states
+
+        # MoE Feed-Forward
+        residual = hidden_states
+        hidden_states = self.mlp(
+            hidden_states, positions=positions, is_decode=is_decode, rank=rank,
+        )
+        hidden_states = residual + hidden_states
+
+        return hidden_states
+
+
+# =============================================================================
+# Section 7: Model Backbone
+# =============================================================================
+
+
+class Qwen3_5MoeModel(nn.Module):
+    """Qwen3.5 MoE transformer backbone with SP."""
+
+    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int):
+        super().__init__()
+        self.config = config
+
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+
+        self.embed_tokens = VocabDimShardedEmbedding(
+            vocab_size=config.vocab_size,
+            embed_dim=config.hidden_size,
+            dtype=config.torch_dtype,
+            tp_group=self.tp_group.device_group,
+        )
+
+        self.layers = nn.ModuleList(
+            [
+                Qwen3_5MoeDecoderLayer(config, batch_size, layer_idx)
+                for layer_idx in range(config.num_hidden_layers)
+            ]
+        )
+
+        self.norm = Qwen3_5MoeRMSNorm(
+            config.hidden_size, config.rms_norm_eps, config.torch_dtype
+        )
+        self.rotary_emb = Qwen3_5MoeRotaryEmbedding(config)
+
+        set_weight_loader(
+            self.embed_tokens.weight,
+            sharding_weight_loader_with_padding(
+                shard_dim=0,
+                shard_size=self.embed_tokens.vocab_size_per_rank,
+                num_shards=self.world_size,
+                pad_dim=1,
+                padded_size=config.hidden_size,
+                unpadded_size=config.hidden_size,
+            ),
+        )
+        set_weight_loader(
+            self.norm.weight, last_dim_padding_weight_loader(config.hidden_size)
+        )
+
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        positions: torch.Tensor,
+        attn_metadata: object | None = None,
+        rank: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        first_layer_name = next(iter(attn_metadata))
+        max_query_len = attn_metadata[first_layer_name]["max_query_len"]
+        decode_token_threshold = attn_metadata[first_layer_name]["decode_token_threshold"]
+        is_prefill = max_query_len > decode_token_threshold
+
+        hidden_states = self.embed_tokens(
+            input_ids, scatter_tokens=is_prefill, rank=rank
+        )
+
+        # For multimodal: replace text embeddings with vision embeddings at image positions
+        if inputs_embeds is not None:
+            mask = (inputs_embeds != 0).any(dim=-1)
+            hidden_states[mask] = inputs_embeds[mask].to(hidden_states.dtype)
+
+        position_embeddings = self.rotary_emb(
+            positions, device=hidden_states.device, dtype=hidden_states.dtype
+        )
+
+        for decoder_layer in self.layers:
+            hidden_states = decoder_layer(
+                hidden_states,
+                positions=positions,
+                position_embeddings=position_embeddings,
+                attn_metadata=attn_metadata,
+                rank=rank,
+                is_decode=not is_prefill,
+            )
+
+        hidden_states = self.norm(hidden_states)
+
+        if is_prefill and self.world_size > 1:
+            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
+
+        return hidden_states
+
+
+# =============================================================================
+# Section 8: Language Model Head
+# =============================================================================
+
+
+class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
+    """Qwen3.5 MoE model with language modeling head (text-only)."""
+
+    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int):
+        super().__init__()
+        self.config = config
+        self.model = Qwen3_5MoeModel(config, batch_size)
+
+        self.tp_group = get_tp_group()
+        self.world_size = self.tp_group.world_size
+
+        self.on_device_sampling_config = (
+            config.neuron_config.on_device_sampling_config
+            if config.neuron_config
+            else None
+        )
+        debug_logits_enabled = (
+            config.neuron_config is not None
+            and config.neuron_config.debug_logits_dir is not None
+        )
+        self._gather_logits = (
+            config.neuron_config is not None and config.neuron_config.max_logprobs != 0
+        ) or debug_logits_enabled
+
+        self.lm_head = neuron_nn.ColumnParallelLinear(
+            config.hidden_size,
+            config.vocab_size,
+            bias=False,
+            dtype=config.torch_dtype,
+            gather_output=not self.on_device_sampling_config,
+            tp_group=self.tp_group.device_group,
+        )
+
+        if self.on_device_sampling_config is not None:
+            self.sampler = Sampler(
+                self.on_device_sampling_config,
+                process_group=self.tp_group.device_group,
+            )
+
+        set_weight_loader(
+            self.lm_head.weight,
+            sharding_weight_loader_with_padding(
+                shard_dim=0,
+                shard_size=config.vocab_size // self.world_size,
+                num_shards=self.world_size,
+                pad_dim=1,
+                padded_size=config.hidden_size,
+                unpadded_size=config.hidden_size,
+            ),
+        )
+
+    def get_mrope_input_positions(
+        self,
+        input_tokens: list[int],
+        mm_features: list,
+    ) -> tuple[torch.Tensor, int]:
+        """Compute 3D M-RoPE positions for the given prompt.
+
+        Delegates to the shared qwen3_vl mrope utility which handles both
+        text-only (T=H=W=sequential) and multimodal (spatial grid) cases.
+        """
+        from vllm_neuron.model.qwen3_vl.utils.mrope import compute_mrope_positions
+
+        # Build a lightweight config namespace with the fields compute_mrope_positions needs
+        class _MRoPEConfig:
+            video_token_id = self.config.video_token_id
+            vision_start_token_id = self.config.vision_start_token_id
+            vision_end_token_id = self.config.vision_end_token_id
+            class vision_config:
+                spatial_merge_size = self.config.spatial_merge_size
+
+        return compute_mrope_positions(input_tokens, mm_features, _MRoPEConfig)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        positions: torch.Tensor,
+        attn_metadata: object | None = None,
+        sampling_positions: torch.Tensor | None = None,
+        sampling_params: torch.Tensor | None = None,
+        spec_decode_metadata=None,
+        logit_mask: torch.Tensor | None = None,
+        rank: torch.Tensor | None = None,
+        **kwargs,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        positions = positions.to(torch.int32)
+
+        first_layer_name = next(iter(attn_metadata))
+        max_query_len = attn_metadata[first_layer_name]["max_query_len"]
+        decode_token_threshold = attn_metadata[first_layer_name]["decode_token_threshold"]
+        is_prefill = max_query_len > decode_token_threshold
+
+        T = input_ids.shape[0]
+        if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
+            raise ValueError(
+                f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
+            )
+
+        hidden_states = self.model(
+            input_ids, positions, attn_metadata=attn_metadata, rank=rank,
+        )
+
+        hidden_states_for_logits = torch.index_select(
+            hidden_states, dim=0, index=sampling_positions
+        )
+        hidden_states_for_logits = hidden_states_for_logits.to(self.config.torch_dtype)
+
+        logits = self.lm_head(hidden_states_for_logits)
+
+        if self.on_device_sampling_config is None:
+            return logits
+
+        sampled_tokens = self.sampler(
+            logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
+        )
+
+        gathered_logits = None
+        if self._gather_logits:
+            if self.tp_group is not None:
+                gathered_logits = self.tp_group.all_gather(logits, dim=1)
+            else:
+                gathered_logits = logits
+
+        if spec_decode_metadata is not None:
+            from vllm_neuron.nn.rejection_sampler import rejection_sampler
+
+            rejection_sampled_tokens = rejection_sampler(
+                spec_decode_metadata, sampled_tokens
+            )
+            return rejection_sampled_tokens
+
+        return sampled_tokens, gathered_logits
+
+    @classmethod
+    def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        return cls(config, batch_size=1)
+
+    def get_kv_spec(self):
+        layers = []
+        for i, layer in enumerate(self.model.layers):
+            if layer.self_attn is None:
+                continue
+            layer_name = f"layers.{i}.self_attn"
+            layers.append(
+                LayerSpec(
+                    name=layer_name,
+                    num_kv_heads=layer.self_attn.num_key_value_heads_per_rank,
+                    head_size=layer.self_attn.head_dim,
+                    dtype=layer.self_attn.dtype,
+                    sliding_window_size=None,
+                    chunk_size=None,
+                )
+            )
+        return KVSpec(layers=layers)
+
+    def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]):
+        for i, layer in enumerate(self.model.layers):
+            if layer.self_attn is None:
+                continue
+            layer_name = f"layers.{i}.self_attn"
+            if layer_name not in kv_caches:
+                raise Exception(f"KV cache for layer {layer_name} not initialized")
+            layer.self_attn.k_cache = kv_caches[layer_name][0]
+            layer.self_attn.v_cache = kv_caches[layer_name][1]
+
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
+    ) -> None:
+        tp_rank = self.tp_group.rank_in_group
+        tp_size = self.world_size
+
+        mappings = dict()
+
+        for layer_id in range(len(self.model.layers)):
+            layer_prefix = f"model.layers.{layer_id}"
+            ckpt_prefix = f"model.language_model.layers.{layer_id}"
+            layer_type = self.config.layer_types[layer_id]
+
+            mappings[f"{layer_prefix}.input_layernorm.weight"] = (
+                f"{ckpt_prefix}.input_layernorm.weight"
+            )
+
+            if layer_type == "linear_attention":
+                # DeltaNet layer weights
+                mappings[f"{layer_prefix}.linear_attn.in_proj_qkv.weight"] = (
+                    f"{ckpt_prefix}.linear_attn.in_proj_qkv.weight"
+                )
+                mappings[f"{layer_prefix}.linear_attn.in_proj_z.weight"] = (
+                    f"{ckpt_prefix}.linear_attn.in_proj_z.weight"
+                )
+                mappings[f"{layer_prefix}.linear_attn.in_proj_b.weight"] = (
+                    f"{ckpt_prefix}.linear_attn.in_proj_b.weight"
+                )
+                mappings[f"{layer_prefix}.linear_attn.in_proj_a.weight"] = (
+                    f"{ckpt_prefix}.linear_attn.in_proj_a.weight"
+                )
+                mappings[f"{layer_prefix}.linear_attn.conv1d.weight"] = (
+                    f"{ckpt_prefix}.linear_attn.conv1d.weight"
+                )
+                mappings[f"{layer_prefix}.linear_attn.out_proj.weight"] = (
+                    f"{ckpt_prefix}.linear_attn.out_proj.weight"
+                )
+                mappings[f"{layer_prefix}.linear_attn.dt_bias"] = (
+                    f"{ckpt_prefix}.linear_attn.dt_bias"
+                )
+                mappings[f"{layer_prefix}.linear_attn.A_log"] = (
+                    f"{ckpt_prefix}.linear_attn.A_log"
+                )
+                mappings[f"{layer_prefix}.linear_attn.norm.weight"] = (
+                    f"{ckpt_prefix}.linear_attn.norm.weight"
+                )
+            else:
+                # Full attention layer weights
+                attn_tp_size = min(tp_size, self.config.num_attention_heads)
+                is_attn_replica = tp_rank >= attn_tp_size
+                if not is_attn_replica:
+                    mappings[f"{layer_prefix}.self_attn.qkv_proj_weight"] = [
+                        f"{ckpt_prefix}.self_attn.q_proj.weight",
+                        f"{ckpt_prefix}.self_attn.k_proj.weight",
+                        f"{ckpt_prefix}.self_attn.v_proj.weight",
+                    ]
+                    mappings[f"{layer_prefix}.self_attn.o_proj_weight"] = (
+                        f"{ckpt_prefix}.self_attn.o_proj.weight"
+                    )
+                    mappings[f"{layer_prefix}.self_attn.q_layernorm.weight"] = (
+                        f"{ckpt_prefix}.self_attn.q_norm.weight"
+                    )
+                    mappings[f"{layer_prefix}.self_attn.k_layernorm.weight"] = (
+                        f"{ckpt_prefix}.self_attn.k_norm.weight"
+                    )
+
+            # MoE weight mappings
+            mappings[f"{layer_prefix}.mlp.experts.post_attention_layernorm.weight"] = (
+                f"{ckpt_prefix}.post_attention_layernorm.weight"
+            )
+            mappings[f"{layer_prefix}.mlp.experts.router_weight"] = (
+                f"{ckpt_prefix}.mlp.gate.weight"
+            )
+
+            # Routed expert weights (checkpoint stores as fused tensors)
+            mappings[f"{layer_prefix}.mlp.experts.gate_up_proj_weight"] = (
+                f"{ckpt_prefix}.mlp.experts.gate_up_proj"
+            )
+            mappings[f"{layer_prefix}.mlp.experts.down_proj_weight"] = (
+                f"{ckpt_prefix}.mlp.experts.down_proj"
+            )
+
+            # Shared expert weights
+            mappings[f"{layer_prefix}.mlp.experts.shared_gate_up_proj_weight"] = [
+                f"{ckpt_prefix}.mlp.shared_expert.gate_proj.weight",
+                f"{ckpt_prefix}.mlp.shared_expert.up_proj.weight",
+            ]
+            mappings[f"{layer_prefix}.mlp.experts.shared_down_proj_weight"] = [
+                f"{ckpt_prefix}.mlp.shared_expert.down_proj.weight",
+            ]
+            mappings[f"{layer_prefix}.mlp.experts.shared_expert_gate.weight"] = (
+                f"{ckpt_prefix}.mlp.shared_expert_gate.weight"
+            )
+
+        # Embedding and final norm
+        # Embedding and final norm
+        mappings["model.embed_tokens.weight"] = "model.language_model.embed_tokens.weight"
+        mappings["model.norm.weight"] = "model.language_model.norm.weight"
+        mappings["lm_head.weight"] = "lm_head.weight"
+
+        checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
+        import time as _time
+        import torch.distributed as dist
+
+        # Load in 4 batches of 16 to avoid OOM
+        # Use TCPStore wait (no hidden timeout) instead of monitored_barrier
+        num_batches = 4
+        batch_size = (tp_size + num_batches - 1) // num_batches
+        my_batch = tp_rank // batch_size
+        store = dist.distributed_c10d._get_default_store()
+        _t_total = _time.perf_counter()
+
+        for batch in range(num_batches):
+            if batch == my_batch:
+                logger.info("TP%d: [batch %d/%d] Starting load_sharded_pipelined (%d mappings)",
+                            tp_rank, batch + 1, num_batches, len(mappings))
+                _t0 = _time.perf_counter()
+                rank_sharded_checkpoint = checkpoint.load_sharded_pipelined(
+                    tp_rank, tp_size, self, mappings, device,
+                    page_cache_world_size=batch_size,
+                    strict=False,
+                ).state_dict
+                logger.info("TP%d: [batch %d/%d] load_sharded_pipelined done in %.1fs, state_dict keys=%d",
+                            tp_rank, batch + 1, num_batches, _time.perf_counter() - _t0,
+                            len(rank_sharded_checkpoint))
+
+                _t1 = _time.perf_counter()
+                self.load_state_dict(rank_sharded_checkpoint, strict=False, assign=True)
+                _t2 = _time.perf_counter()
+                logger.info("TP%d: [batch %d/%d] load_state_dict done in %.1fs",
+                            tp_rank, batch + 1, num_batches, _t2 - _t1)
+
+                # Zero out unloaded attention params on replica ranks
+                attn_tp_size = min(tp_size, self.config.num_attention_heads)
+                if tp_rank >= attn_tp_size:
+                    for layer in self.model.layers:
+                        if layer.self_attn is not None:
+                            for name, p in list(layer.self_attn.named_parameters()):
+                                if p.device.type == 'meta':
+                                    # Split dotted name for nested modules
+                                    parts = name.split('.')
+                                    mod = layer.self_attn
+                                    for part in parts[:-1]:
+                                        mod = getattr(mod, part)
+                                    setattr(mod, parts[-1], torch.nn.Parameter(
+                                        torch.zeros(p.shape, dtype=p.dtype, device='cpu'),
+                                        requires_grad=False,
+                                    ))
+
+                del rank_sharded_checkpoint
+            else:
+                logger.info("TP%d: [batch %d/%d] Waiting (my_batch=%d)",
+                            tp_rank, batch + 1, num_batches, my_batch + 1)
+            # Store-based barrier with explicit long timeout
+            import datetime
+            _wait_timeout = datetime.timedelta(hours=2)
+            store.set(f"load_b{batch}_r{tp_rank}", "1")
+            if tp_rank == 0:
+                for r in range(tp_size):
+                    store.wait([f"load_b{batch}_r{r}"], _wait_timeout)
+                store.set(f"load_b{batch}_done", "1")
+                logger.info("TP0: [batch %d/%d] All ranks done, elapsed %.1fs",
+                            batch + 1, num_batches, _time.perf_counter() - _t_total)
+            else:
+                store.wait([f"load_b{batch}_done"], _wait_timeout)
+
+        logger.info("TP%d: All batches complete, total weight loading %.1fs",
+                    tp_rank, _time.perf_counter() - _t_total)
+
+
+# =============================================================================
+# Section 9: Multimodal Model (Vision + Text)
+# =============================================================================
+
+
+class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWarmup):
+    """Qwen3.5 MoE multimodal model with vision encoder + text decoder."""
+
+    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int, vision_config):
+        super().__init__(config, batch_size)
+        self.vision_config = vision_config
+        self.visual = Qwen3VLVisionModel(vision_config, dtype=torch.bfloat16)
+
+    @torch.no_grad()
+    def forward(
+        self,
+        input_ids: torch.LongTensor,
+        positions: torch.Tensor,
+        inputs_embeds: torch.Tensor | None = None,
+        attn_metadata: object | None = None,
+        sampling_positions: torch.Tensor | None = None,
+        sampling_params: torch.Tensor | None = None,
+        spec_decode_metadata=None,
+        logit_mask: torch.Tensor | None = None,
+        rank: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        # Split fat tensor into main vision embeddings
+        if inputs_embeds is not None:
+            vc = self.vision_config
+            visual_dim = vc.out_hidden_size
+            vision_embeds = inputs_embeds[:, :visual_dim]
+        else:
+            vision_embeds = None
+
+        positions = positions.to(torch.int32)
+
+        first_layer_name = next(iter(attn_metadata))
+        max_query_len = attn_metadata[first_layer_name]["max_query_len"]
+        decode_token_threshold = attn_metadata[first_layer_name]["decode_token_threshold"]
+        is_prefill = max_query_len > decode_token_threshold
+
+        T = input_ids.shape[0]
+        if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
+            raise ValueError(
+                f"Prompt Length ({T}) must be > world_size ({self.world_size}) for SP."
+            )
+
+        hidden_states = self.model(
+            input_ids, positions, attn_metadata=attn_metadata, rank=rank,
+            inputs_embeds=vision_embeds,
+        )
+
+        hidden_states_for_logits = torch.index_select(
+            hidden_states, dim=0, index=sampling_positions
+        )
+        hidden_states_for_logits = hidden_states_for_logits.to(self.config.torch_dtype)
+
+        logits = self.lm_head(hidden_states_for_logits)
+
+        if self.on_device_sampling_config is None:
+            return logits
+
+        sampled_tokens = self.sampler(
+            logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
+        )
+
+        gathered_logits = None
+        if self._gather_logits:
+            gathered_logits = self.tp_group.all_gather(logits, dim=1)
+
+        if spec_decode_metadata is not None:
+            from vllm_neuron.nn.rejection_sampler import rejection_sampler
+            return rejection_sampler(spec_decode_metadata, sampled_tokens)
+
+        return sampled_tokens, gathered_logits
+
+    @classmethod
+    def from_configs(
+        cls,
+        hf_config: PretrainedConfig,
+        neuron_config: NeuronConfig,
+        vision_neuron_config: VisionNeuronConfig,
+    ):
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        from vllm_neuron.model.qwen3_vl.config import Qwen3VLVisionConfig
+        hf_vision = getattr(hf_config, "vision_config", None)
+        if hf_vision is None and hasattr(hf_config, "text_config"):
+            hf_vision = hf_config.vision_config
+        vision_config = Qwen3VLVisionConfig.from_hf_config(hf_vision, vision_neuron_config)
+        return cls(config, batch_size=1, vision_config=vision_config)
+
+    def load_weights(
+        self, checkpoint_path: str, device: torch.device, cache_dir: str | None
+    ) -> None:
+        super().load_weights(checkpoint_path, device, cache_dir)
+        # Load vision encoder weights
+        self.visual.load_weights(checkpoint_path, device="cpu", cpu_mode=True)
+
+    # ── Vision Encoder ──────────────────────────────────────────────────
+
+    def embed_multimodal(
+        self,
+        pixel_values: torch.Tensor,
+        image_grid_thw: torch.Tensor,
+        **kwargs,
+    ) -> tuple[torch.Tensor, ...]:
+        """Encode images and return per-image fat tensors.
+
+        Args:
+            pixel_values: [total_tokens, patch_dim] — flat across all images.
+            image_grid_thw: [num_images, 3] — (T, H, W) per image.
+
+        Returns:
+            Tuple of per-image tensors, each [merged_tokens_i, D*(1+N)]
+            where D = out_hidden_size and N = number of deepstack levels.
+        """
+        vc = self.vision_config
+        vnc = vc.neuron_config
+
+        pixel_values = pixel_values.cpu()
+        image_grid_thw = image_grid_thw.cpu()
+
+        tokens_per_image = image_grid_thw.prod(dim=1).tolist()
+        total_tokens = sum(tokens_per_image)
+        head_dim = vc.hidden_size // vc.num_heads
+        num_grid_per_side = int(vc.num_position_embeddings**0.5)
+
+        # 1. Bucket selection
+        configured_block_size = vnc.vision_attention_block_size
+        max_bucket = max(vnc.num_vision_tokens_buckets)
+        if total_tokens > max_bucket:
+            raise ValueError(
+                f"Vision token count ({total_tokens}) exceeds largest bucket ({max_bucket})."
+            )
+        _bucket, num_blocks = select_vision_bucket(
+            total_tokens, vnc.num_vision_tokens_buckets, configured_block_size
+        )
+        block_size = min(configured_block_size, _bucket)
+
+        # 2. FFD packing
+        assignment = ffd_pack_images(tokens_per_image, block_size, num_blocks)
+
+        # 3. CPU preprocessing
+        cos, sin = compute_rotary_pos_emb(
+            image_grid_thw, head_dim, vc.spatial_merge_size
+        )
+        pos_emb_idx, pos_emb_weight = compute_position_indices_and_weights(
+            image_grid_thw, num_grid_per_side, vc.spatial_merge_size
+        )
+        bound_min, bound_max = compute_block_bounds(
+            tokens_per_image, assignment, image_grid_thw
+        )
+        unpack_indices, total_merged = compute_unpack_indices(
+            tokens_per_image, assignment, vc.spatial_merge_size
+        )
+
+        # 4. Scatter into block layout
+        packed_pixels = scatter_to_blocks(pixel_values, tokens_per_image, assignment)
+        packed_cos = scatter_to_blocks(cos, tokens_per_image, assignment)
+        packed_sin = scatter_to_blocks(sin, tokens_per_image, assignment)
+        packed_idx = (
+            scatter_to_blocks(pos_emb_idx.T, tokens_per_image, assignment)
+            .permute(2, 0, 1)
+            .contiguous()
+        )
+        packed_weight = (
+            scatter_to_blocks(pos_emb_weight.T, tokens_per_image, assignment)
+            .permute(2, 0, 1)
+            .contiguous()
+        )
+
+        # 5. Dispatch to vision NEFF
+        device = next(self.visual.parameters()).device
+        fat_tensor = self.visual(
+            packed_pixels.to(device),
+            packed_idx.to(device),
+            packed_weight.to(device),
+            packed_cos.to(device),
+            packed_sin.to(device),
+            bound_min.to(device),
+            bound_max.to(device),
+            unpack_indices.to(device),
+        )
+
+        # 6. Split per-image
+        fat_tensor = fat_tensor.cpu()
+        merge_factor = vc.spatial_merge_size**2
+        merged_per_image = [t // merge_factor for t in tokens_per_image]
+        valid = fat_tensor[:total_merged]
+        return tuple(valid.split(merged_per_image, dim=0))
+
+    def create_warmup_vision_inputs(
+        self,
+        bucket: int,
+        vision_neuron_config: VisionNeuronConfig,
+    ) -> dict[str, torch.Tensor]:
+        """Construct synthetic inputs for embed_multimodal that exercise the given bucket."""
+        vc = self.vision_config
+        block_size = vision_neuron_config.vision_attention_block_size
+        patch_dim = (
+            vc.in_channels * vc.temporal_patch_size * vc.patch_size * vc.patch_size
+        )
+        spatial_merge_size = vc.spatial_merge_size
+        merge_factor = spatial_merge_size**2
+
+        target_tokens = (bucket // merge_factor) * merge_factor
+        max_per_image = (block_size // merge_factor) * merge_factor
+        if target_tokens <= max_per_image:
+            per_image_targets = [target_tokens]
+        else:
+            num_images = math.ceil(target_tokens / max_per_image)
+            per_image = (target_tokens // num_images // merge_factor) * merge_factor
+            if per_image < merge_factor:
+                per_image = merge_factor
+            per_image_targets = [per_image] * num_images
+
+        all_pixel_values = []
+        grid_thw_rows = []
+        for img_target in per_image_targets:
+            side = int(math.sqrt(img_target))
+            side = (side // spatial_merge_size) * spatial_merge_size
+            if side < spatial_merge_size:
+                side = spatial_merge_size
+            h_tokens = side
+            w_tokens = img_target // h_tokens
+            w_tokens = (w_tokens // spatial_merge_size) * spatial_merge_size
+            if w_tokens < spatial_merge_size:
+                w_tokens = spatial_merge_size
+            actual = h_tokens * w_tokens
+            all_pixel_values.append(
+                torch.zeros(actual, patch_dim, dtype=torch.bfloat16)
+            )
+            grid_thw_rows.append([1, h_tokens, w_tokens])
+
+        pixel_values = torch.cat(all_pixel_values, dim=0)
+        image_grid_thw = torch.tensor(grid_thw_rows, dtype=torch.int64)
+        return {"pixel_values": pixel_values, "image_grid_thw": image_grid_thw}

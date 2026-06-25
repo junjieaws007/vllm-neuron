@@ -211,8 +211,18 @@ def topk(
         local_index = local_index + offset
 
     # Step 2: Gather from all ranks
-    global_values = all_gather_tensor(local_value, gather_dim, group=process_group)
-    global_indices = all_gather_tensor(local_index, gather_dim, group=process_group)
+    # Gather on dim 0 and manually rearrange to target gather_dim.
+    # This avoids _maybe_view_chunk_cat which has Dynamo tracing issues
+    # when gather_dim != 0 and shape[0] == group_size.
+    if gather_dim == 0:
+        global_values = all_gather_tensor(local_value, 0, group=process_group)
+        global_indices = all_gather_tensor(local_index, 0, group=process_group)
+    else:
+        gathered_values = all_gather_tensor(local_value, 0, group=process_group)
+        gathered_indices = all_gather_tensor(local_index, 0, group=process_group)
+        batch = local_value.shape[0]
+        global_values = gathered_values.reshape(tp_degree, batch, -1).transpose(0, 1).reshape(batch, -1)
+        global_indices = gathered_indices.reshape(tp_degree, batch, -1).transpose(0, 1).reshape(batch, -1)
 
     # Step 3: Global topk on gathered results
     values, global_max_local_index = _topk_dim(global_values, k, dim)

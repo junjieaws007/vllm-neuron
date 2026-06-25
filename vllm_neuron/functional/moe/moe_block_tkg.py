@@ -52,6 +52,7 @@ def _can_use_kernel(
         B, S, H = inp.shape
         T = B * S
     else:
+        assert inp.dim() == 2, f"_can_use_kernel: inp.dim()={inp.dim()}, inp.shape={inp.shape}"
         T, H = inp.shape
 
     # H must be divisible by 256 for LNC-2 sharding
