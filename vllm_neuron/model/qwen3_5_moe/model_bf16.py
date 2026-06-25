@@ -59,6 +59,26 @@ from nkilib.core.utils.common_types import (
 )
 from nkilib.core.moe.moe_cte.moe_cte import MoECTEImplementation
 
+import os
+_DEBUG_DELTANET = os.environ.get("DEBUG_DELTANET", "")
+_DEBUG_DIR = "/home/hnchn/debug_tensors"
+
+
+def _dbg(label, tensor, rank=None):
+    """Save tensor stats and dump rank 0 tensors to disk for comparison."""
+    if not _DEBUG_DELTANET:
+        return
+    t = tensor.float()
+    prefix = f"[rank={rank}] " if rank is not None else ""
+    print(f"  {prefix}{label}: shape={list(tensor.shape)} mean={t.mean():.6f} std={t.std():.6f} max={t.abs().max():.6f}")
+    if rank == 0:
+        os.makedirs(_DEBUG_DIR, exist_ok=True)
+        torch.save(tensor.detach().cpu().clone(), os.path.join(_DEBUG_DIR, f"rank0_{label}.pt"))
+    # Save all ranks' out_proj for all_reduce verification
+    if "out_proj" in label or "norm" in label or "delta_rule" in label:
+        os.makedirs(_DEBUG_DIR, exist_ok=True)
+        torch.save(tensor.detach().cpu().clone(), os.path.join(_DEBUG_DIR, f"rank{rank}_{label}.pt"))
+
 from vllm_neuron.nn.embedding import VocabDimShardedEmbedding
 from vllm_neuron.parallel.neuron_parallel_state import (
     get_neuron_ep_degree,
@@ -175,6 +195,8 @@ def _torch_chunk_gated_delta_rule(
     query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
 ):
     """Chunked gated delta rule — pure PyTorch fallback from HF."""
+    initial_dtype = query.dtype
+    query, key, value, g, beta = [x.float() for x in (query, key, value, g, beta)]
     B, H, T, Dk = key.shape
     Dv = value.shape[-1]
     query = query * (Dk ** -0.5)
@@ -223,7 +245,7 @@ def _torch_chunk_gated_delta_rule(
         outputs.append(chunk_out)
 
     out = torch.cat(outputs, dim=2)[:, :, :T]  # [B, H, T, Dv]
-    out = out.transpose(1, 2).contiguous()  # [B, T, H, Dv]
+    out = out.transpose(1, 2).contiguous().to(initial_dtype)  # [B, T, H, Dv]
     return out, state if output_final_state else None
 
 
@@ -388,12 +410,18 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
     def _forward_prefill(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Multi-token forward (prefill). Updates conv_state and recurrent_state."""
         B, T, _ = hidden_states.shape
+        _rank = getattr(self.tp_group, 'rank', None) if hasattr(self, 'tp_group') and self.tp_group else None
+
+        _dbg("input", hidden_states, _rank)
 
         # Project
         mixed_qkv = self.in_proj_qkv(hidden_states)
         z = self.in_proj_z(hidden_states).reshape(B, T, self.num_v_heads_per_rank, self.head_v_dim)
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
+
+        _dbg("after_proj_qkv", mixed_qkv, _rank)
+        _dbg("after_proj_z", z, _rank)
 
         # Causal conv1d (prepend conv_state if available)
         mixed_qkv_t = mixed_qkv.transpose(1, 2)  # [B, conv_dim, T]
@@ -410,8 +438,12 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # Take only last T outputs
         mixed_qkv_conv = mixed_qkv_t[:, :, -T:].transpose(1, 2)
 
+        _dbg("after_conv", mixed_qkv_conv, _rank)
+
         # Split Q, K, V (per-rank sizes)
-        query, key, value = torch.split(mixed_qkv_conv, [self.key_dim_per_rank, self.key_dim_per_rank, self.value_dim_per_rank], dim=-1)
+        query = mixed_qkv_conv[:, :, :self.key_dim_per_rank]
+        key = mixed_qkv_conv[:, :, self.key_dim_per_rank:self.key_dim_per_rank * 2]
+        value = mixed_qkv_conv[:, :, self.key_dim_per_rank * 2:]
         query = query.reshape(B, T, self.num_k_heads_per_rank, self.head_k_dim)
         key = key.reshape(B, T, self.num_k_heads_per_rank, self.head_k_dim)
         value = value.reshape(B, T, self.num_v_heads_per_rank, self.head_v_dim)
@@ -427,11 +459,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             query = query.repeat_interleave(rep, dim=2)
             key = key.repeat_interleave(rep, dim=2)
 
-        # L2 normalize
-        query = _l2norm(query)
-        key = _l2norm(key)
+        # L2 normalize (in float32 for precision, cast back to model dtype)
+        query = _l2norm(query.float()).to(hidden_states.dtype)
+        key = _l2norm(key.float()).to(hidden_states.dtype)
 
-        # Chunked delta rule
+        # Chunked delta rule (internally upcasts to float32, returns bf16)
         query_h = query.transpose(1, 2).contiguous()
         key_h = key.transpose(1, 2).contiguous()
         value_h = value.transpose(1, 2).contiguous()
@@ -444,6 +476,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         )
         self.recurrent_state = final_state.detach()
 
+        _dbg("after_delta_rule", out, _rank)
+
         # Gated output norm
         out = out.reshape(B * T, self.num_v_heads_per_rank, self.head_v_dim)
         z_flat = z.reshape(B * T, self.num_v_heads_per_rank, self.head_v_dim)
@@ -452,9 +486,12 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             normed.append(self.norm(out[:, h], z_flat[:, h]))
         out = torch.stack(normed, dim=1).reshape(B, T, self.value_dim_per_rank)
 
+        _dbg("after_norm", out, _rank)
         out = self.out_proj(out)
+        _dbg("after_out_proj", out, _rank)
         if self.world_size > 1:
             out = self.tp_group.all_reduce(out)
+        _dbg("after_all_reduce", out, _rank)
         return out
 
     def _forward_decode(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -482,15 +519,17 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         conv_out = torch.nn.functional.silu(conv_out)
 
         # Split Q, K, V
-        query, key, value = torch.split(conv_out, [self.key_dim_per_rank, self.key_dim_per_rank, self.value_dim_per_rank], dim=-1)
+        query = conv_out[:, :self.key_dim_per_rank]
+        key = conv_out[:, self.key_dim_per_rank:self.key_dim_per_rank * 2]
+        value = conv_out[:, self.key_dim_per_rank * 2:]
         query = query.reshape(N, self.num_k_heads_per_rank, self.head_k_dim)
         key = key.reshape(N, self.num_k_heads_per_rank, self.head_k_dim)
         value = value.reshape(N, self.num_v_heads_per_rank, self.head_v_dim)
 
         # Compute gate and beta
         A = -self.A_log.float().exp()
-        g = (torch.nn.functional.softplus(a.float() + self.dt_bias) * A).to(hidden_states.dtype)  # [N, num_v_heads]
-        beta = torch.sigmoid(b)  # [N, num_v_heads]
+        g = (torch.nn.functional.softplus(a.float() + self.dt_bias) * A).to(hidden_states.dtype)
+        beta = torch.sigmoid(b)
 
         # Expand K heads
         if self.num_v_heads_per_rank > self.num_k_heads_per_rank:
@@ -498,22 +537,24 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             query = query.repeat_interleave(rep, dim=1)
             key = key.repeat_interleave(rep, dim=1)
 
-        # L2 normalize
-        query = _l2norm(query, dim=-1)
-        key = _l2norm(key, dim=-1)
+        # L2 normalize (in float32 for precision, cast back to model dtype)
+        query = _l2norm(query.float(), dim=-1).to(hidden_states.dtype)
+        key = _l2norm(key.float(), dim=-1).to(hidden_states.dtype)
 
-        # Recurrent delta rule step (single token)
-        # state: [N, H, Dk, Dv], key: [N, H, Dk], value: [N, H, Dv]
+        # Recurrent delta rule step (single token) — float32 internally
         scale = self.head_k_dim ** -0.5
-        query = query * scale
-        g_exp = g.unsqueeze(-1).unsqueeze(-1).exp()  # [N, H, 1, 1]
-        self.recurrent_state = self.recurrent_state * g_exp  # decay
-        # Delta update
-        kv_mem = (self.recurrent_state * key.unsqueeze(-1)).sum(dim=-2)  # [N, H, Dv]
-        delta = (value - kv_mem) * beta.unsqueeze(-1)  # [N, H, Dv]
-        self.recurrent_state = self.recurrent_state + key.unsqueeze(-1) * delta.unsqueeze(-2)
-        # Query
-        out = (self.recurrent_state * query.unsqueeze(-1)).sum(dim=-2)  # [N, H, Dv]
+        q_f = query.float() * scale
+        k_f = key.float()
+        v_f = value.float()
+        g_f = g.float()
+        b_f = beta.float()
+        g_exp = g_f.unsqueeze(-1).unsqueeze(-1).exp()
+        self.recurrent_state = self.recurrent_state * g_exp
+        kv_mem = (self.recurrent_state * k_f.unsqueeze(-1)).sum(dim=-2)
+        delta = (v_f - kv_mem) * b_f.unsqueeze(-1)
+        self.recurrent_state = self.recurrent_state + k_f.unsqueeze(-1) * delta.unsqueeze(-2)
+        out = (self.recurrent_state * q_f.unsqueeze(-1)).sum(dim=-2)
+        out = out.to(hidden_states.dtype)
 
         # Gated output norm
         normed = []

@@ -190,7 +190,8 @@ def deltanet_qkv_weight_loader(
         k_full = full[key_dim:key_dim * 2, :]
         v_full = full[key_dim * 2:, :]
 
-        k_head_idx = rank % num_k_heads
+        num_v_heads = len(v_full) // value_dim_per_rank
+        k_head_idx = rank * num_k_heads // num_v_heads
         q_shard = q_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :]
         k_shard = k_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :]
 
@@ -220,7 +221,8 @@ def deltanet_conv_weight_loader(
         k_full = full[key_dim:key_dim * 2, :, :]
         v_full = full[key_dim * 2:, :, :]
 
-        k_head_idx = rank % num_k_heads
+        num_v_heads = len(v_full) // value_dim_per_rank
+        k_head_idx = rank * num_k_heads // num_v_heads
         q_shard = q_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :, :]
         k_shard = k_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :, :]
 
