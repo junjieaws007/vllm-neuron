@@ -110,7 +110,7 @@ class Qwen3_5MoeRMSNorm(nn.Module):
 
     def __init__(self, hidden_size: int, eps: float, dtype: torch.dtype):
         super().__init__()
-        self.weight = nn.Parameter(torch.ones(hidden_size, dtype=dtype))
+        self.weight = nn.Parameter(torch.zeros(hidden_size, dtype=dtype))
         self.variance_epsilon = eps
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -118,7 +118,7 @@ class Qwen3_5MoeRMSNorm(nn.Module):
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return (self.weight * hidden_states).to(input_dtype)
+        return ((1.0 + self.weight.float()) * hidden_states).to(input_dtype)
 
 
 # =============================================================================
