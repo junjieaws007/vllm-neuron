@@ -35,6 +35,8 @@ class Qwen3_5MoeConfig:
     rms_norm_eps: float = 1e-6
     rope_theta: float = 1000000.0
     rope_scaling: dict | None = None
+    partial_rotary_factor: float = 1.0
+    mrope_section: list = None
     max_position_embeddings: int = 32768
     norm_topk_prob: bool = True
     torch_dtype: torch.dtype = torch.bfloat16
@@ -111,6 +113,14 @@ class Qwen3_5MoeConfig:
 
         field_names = {f.name for f in cls.__dataclass_fields__.values()}
         filtered_dict = {k: v for k, v in config_dict.items() if k in field_names}
+        # Extract partial_rotary_factor from rope_parameters if present
+        rope_params = config_dict.get("rope_parameters", {})
+        if rope_params and "partial_rotary_factor" in rope_params:
+            filtered_dict.setdefault("partial_rotary_factor", rope_params["partial_rotary_factor"])
+        if rope_params and "rope_theta" in rope_params:
+            filtered_dict.setdefault("rope_theta", rope_params["rope_theta"])
+        if rope_params and "mrope_section" in rope_params:
+            filtered_dict.setdefault("mrope_section", rope_params["mrope_section"])
         # Merge top-level multimodal fields (not in text_config)
         for k, v in top_level_fields.items():
             if k in field_names:

@@ -138,26 +138,34 @@ def apply_rotary_pos_emb(
     cos: torch.Tensor,
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    cos = torch.cat((cos, cos), dim=-1).unsqueeze(0)
-    sin = torch.cat((sin, sin), dim=-1).unsqueeze(0)
-    q_embed = (q * cos) + (rotate_half(q) * sin)
-    k_embed = (k * cos) + (rotate_half(k) * sin)
+    cos = cos.unsqueeze(0)
+    sin = sin.unsqueeze(0)
+    rotary_dim = cos.shape[-1]
+    q_rot, q_pass = q[..., :rotary_dim], q[..., rotary_dim:]
+    k_rot, k_pass = k[..., :rotary_dim], k[..., rotary_dim:]
+    q_rot = (q_rot * cos) + (rotate_half(q_rot) * sin)
+    k_rot = (k_rot * cos) + (rotate_half(k_rot) * sin)
+    q_embed = torch.cat([q_rot, q_pass], dim=-1)
+    k_embed = torch.cat([k_rot, k_pass], dim=-1)
     return q_embed, k_embed
 
 
 class Qwen3_5MoeRotaryEmbedding(nn.Module):
-    """Rotary Position Embedding with standard RoPE."""
+    """Rotary Position Embedding with MRoPE (multimodal) and partial rotary factor."""
 
     def __init__(self, config: Qwen3_5MoeConfig):
         super().__init__()
         self.head_dim = config.head_dim
         self.rope_theta = config.rope_theta
+        partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
+        dim = int(self.head_dim * partial_rotary_factor)
+        self.mrope_section = getattr(config, "mrope_section", [11, 11, 10])
 
         inv_freq = 1.0 / (
             self.rope_theta
             ** (
-                torch.arange(0, self.head_dim, 2, dtype=torch.float, device="cpu")
-                / self.head_dim
+                torch.arange(0, dim, 2, dtype=torch.float, device="cpu")
+                / dim
             )
         )
         self.register_buffer("inv_freq", inv_freq, persistent=False)
@@ -165,12 +173,39 @@ class Qwen3_5MoeRotaryEmbedding(nn.Module):
     def forward(
         self, position_ids: torch.Tensor, device: torch.device, dtype: torch.dtype
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        inv_freq_expanded = self.inv_freq[None, :].float()
-        position_ids_expanded = position_ids[:, None].float()
-        freqs = position_ids_expanded @ inv_freq_expanded
-        cos = freqs.cos()
-        sin = freqs.sin()
-        return cos.to(dtype=dtype), sin.to(dtype=dtype)
+        # For text-only: position_ids is [T] — expand to (3, 1, T) for MRoPE
+        if position_ids.ndim == 1:
+            position_ids = position_ids[None, :].expand(3, -1)  # [3, T]
+        if position_ids.ndim == 2:
+            position_ids = position_ids[:, None, :]  # [3, 1, T]
+
+        # inv_freq: [dim/2] → [3, 1, dim/2, 1]
+        inv_freq_expanded = self.inv_freq[None, None, :, None].float().expand(
+            3, position_ids.shape[1], -1, 1
+        )
+        # position_ids: [3, bs, T] → [3, bs, 1, T]
+        position_ids_expanded = position_ids[:, :, None, :].float()
+
+        # freqs: [3, bs, T, dim/2]
+        freqs = (inv_freq_expanded.float() @ position_ids_expanded.float()).transpose(2, 3)
+
+        # Apply interleaved MRoPE
+        freqs = self._apply_interleaved_mrope(freqs, self.mrope_section)
+
+        emb = torch.cat((freqs, freqs), dim=-1)
+        cos = emb.cos()
+        sin = emb.sin()
+        return cos.squeeze(0).to(dtype=dtype), sin.squeeze(0).to(dtype=dtype)
+
+    @staticmethod
+    def _apply_interleaved_mrope(freqs, mrope_section):
+        """Interleave 3D frequencies: [TTT...HHH...WWW] → [THWTHW...TT]."""
+        freqs_t = freqs[0].clone()
+        for dim_idx, offset in enumerate((1, 2), start=1):
+            length = mrope_section[dim_idx] * 3
+            idx = slice(offset, length, 3)
+            freqs_t[..., idx] = freqs[dim_idx, ..., idx]
+        return freqs_t
 
 
 # =============================================================================
@@ -812,12 +847,17 @@ class Qwen3_5MoeAttention(nn.Module):
         X = hidden_states.view(B, S_decode, hidden)
 
         cos, sin = position_embeddings
+        rotary_dim = cos.shape[-1]
         half_d = self.head_dim // 2
+        # Pad cos/sin to head_dim//2 for NKI kernel (non-rotated dims get cos=1, sin=0)
+        if rotary_dim < half_d:
+            cos = torch.cat([cos, torch.ones_like(cos[:, :1]).expand(-1, half_d - rotary_dim)], dim=-1)
+            sin = torch.cat([sin, torch.zeros_like(sin[:, :1]).expand(-1, half_d - rotary_dim)], dim=-1)
         cos_kernel = (
-            cos[:, :half_d].view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+            cos.view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
         )
         sin_kernel = (
-            sin[:, :half_d].view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+            sin.view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
         )
 
         pos_ids = positions.view(1, B * S_decode)
