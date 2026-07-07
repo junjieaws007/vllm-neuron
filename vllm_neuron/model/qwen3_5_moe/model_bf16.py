@@ -229,59 +229,15 @@ def _torch_causal_conv1d(hidden_states: torch.Tensor, weight: torch.Tensor, seq_
 def _torch_chunk_gated_delta_rule(
     query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
 ):
-    """Chunked gated delta rule — pure PyTorch fallback from HF."""
-    initial_dtype = query.dtype
-    query, key, value, g, beta = [x.float() for x in (query, key, value, g, beta)]
-    B, H, T, Dk = key.shape
-    Dv = value.shape[-1]
-    query = query * (Dk ** -0.5)
-    pad = (chunk_size - T % chunk_size) % chunk_size
-    if pad > 0:
-        query = torch.nn.functional.pad(query, (0, 0, 0, pad))
-        key = torch.nn.functional.pad(key, (0, 0, 0, pad))
-        value = torch.nn.functional.pad(value, (0, 0, 0, pad))
-        beta = torch.nn.functional.pad(beta, (0, 0, 0, pad))
-        g = torch.nn.functional.pad(g, (0, 0, 0, pad))
-    T_padded = query.shape[2]
-    num_chunks = T_padded // chunk_size
-
-    query = query.reshape(B, H, num_chunks, chunk_size, Dk)
-    key = key.reshape(B, H, num_chunks, chunk_size, Dk)
-    value = value.reshape(B, H, num_chunks, chunk_size, Dv)
-    beta = beta.reshape(B, H, num_chunks, chunk_size, 1)
-    g = g.reshape(B, H, num_chunks, chunk_size, 1)
-
-    state = (
-        torch.zeros(B, H, Dk, Dv, dtype=query.dtype, device=query.device)
-        if initial_state is None else initial_state.to(query.dtype)
+    """Chunked gated delta rule — masked approach (matches HF exactly, Neuron-compilable)."""
+    from .delta_rule_chunked import torch_chunk_gated_delta_rule_masked
+    return torch_chunk_gated_delta_rule_masked(
+        query, key, value, g, beta,
+        chunk_size=chunk_size,
+        initial_state=initial_state,
+        output_final_state=output_final_state,
+        use_qk_l2norm_in_kernel=True,
     )
-    outputs = []
-    for c in range(num_chunks):
-        q_c = query[:, :, c]  # [B, H, CS, Dk]
-        k_c = key[:, :, c]
-        v_c = value[:, :, c]
-        b_c = beta[:, :, c]  # [B, H, CS, 1]
-        g_c = g[:, :, c]      # [B, H, CS, 1]
-
-        chunk_out = torch.zeros(B, H, chunk_size, Dv, dtype=query.dtype, device=query.device)
-        for t in range(chunk_size):
-            g_t = g_c[:, :, t].exp()  # [B, H, 1]
-            state = state * g_t.unsqueeze(-1)  # [B, H, Dk, Dv]
-            k_t = k_c[:, :, t]  # [B, H, Dk]
-            v_t = v_c[:, :, t]  # [B, H, Dv]
-            b_t = b_c[:, :, t]  # [B, H, 1]
-            # delta update
-            kv_mem = (state * k_t.unsqueeze(-1)).sum(dim=-2)  # [B, H, Dv]
-            delta = (v_t - kv_mem) * b_t
-            state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-            # query
-            q_t = q_c[:, :, t]  # [B, H, Dk]
-            chunk_out[:, :, t] = (state * q_t.unsqueeze(-1)).sum(dim=-2)
-        outputs.append(chunk_out)
-
-    out = torch.cat(outputs, dim=2)[:, :, :T]  # [B, H, T, Dv]
-    out = out.transpose(1, 2).contiguous().to(initial_dtype)  # [B, T, H, Dv]
-    return out, state if output_final_state else None
 
 
 class Qwen3_5MoeRMSNormGated(nn.Module):
@@ -297,8 +253,9 @@ class Qwen3_5MoeRMSNormGated(nn.Module):
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        hidden_states = (self.weight * hidden_states).to(input_dtype)
-        return hidden_states * torch.nn.functional.silu(gate.to(torch.float32)).to(input_dtype)
+        hidden_states = self.weight * hidden_states.to(input_dtype)  # bf16 (matches HF)
+        hidden_states = hidden_states.float() * torch.nn.functional.silu(gate.float())  # f32
+        return hidden_states.to(input_dtype)
 
 
 class Qwen3_5MoeGatedDeltaNet(nn.Module):
@@ -346,7 +303,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads_per_rank, bias=False, dtype=dtype)
         self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads_per_rank, bias=False, dtype=dtype)
         # Row-sharded output projection
-        self.out_proj = nn.Linear(self.value_dim_per_rank, self.hidden_size, bias=False, dtype=dtype)
+        self.out_proj = nn.Linear(self.value_dim_per_rank, self.hidden_size, bias=False, dtype=torch.float32)
 
         # Conv1d (depthwise, sharded)
         self.conv1d = nn.Conv1d(
@@ -485,7 +442,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
         # Compute gate and beta
         A = -self.A_log.float().exp()
-        g = (torch.nn.functional.softplus(a.float() + self.dt_bias) * A).to(hidden_states.dtype)
+        g = A * torch.nn.functional.softplus(a.float() + self.dt_bias)
         beta = torch.sigmoid(b)
 
         # Expand K heads to match V heads
@@ -494,19 +451,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             query = query.repeat_interleave(rep, dim=2)
             key = key.repeat_interleave(rep, dim=2)
 
-        # L2 normalize (in float32 for precision, cast back to model dtype)
-        query = _l2norm(query.float()).to(hidden_states.dtype)
-        key = _l2norm(key.float()).to(hidden_states.dtype)
-
-        # Chunked delta rule (internally upcasts to float32, returns bf16)
-        query_h = query.transpose(1, 2).contiguous()
-        key_h = key.transpose(1, 2).contiguous()
-        value_h = value.transpose(1, 2).contiguous()
-        g_h = g.transpose(1, 2).unsqueeze(-1).contiguous()
-        beta_h = beta.transpose(1, 2).unsqueeze(-1).contiguous()
-
+        # Pass bf16 to delta rule (L2 norm applied inside in float32, matching HF)
+        # Pass [B, T, H, D] — HF's function transposes internally
         out, final_state = _torch_chunk_gated_delta_rule(
-            query_h, key_h, value_h, g_h, beta_h, chunk_size=64,
+            query, key, value, g, beta, chunk_size=64,
             initial_state=self.recurrent_state, output_final_state=True,
         )
         self.recurrent_state = final_state.detach()
@@ -516,16 +464,28 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # Gated output norm
         out = out.reshape(B * T, self.num_v_heads_per_rank, self.head_v_dim)
         z_flat = z.reshape(B * T, self.num_v_heads_per_rank, self.head_v_dim)
+        # Inject HF's delta rule output for verification
+        if _DEBUG_DELTANET and os.environ.get("INJECT_HF_DELTA") and torch.distributed.is_initialized():
+            rank = torch.distributed.get_rank()
+            inject_path = os.path.join(_DEBUG_DIR, f"hf_delta_h{rank}.pt")
+            if os.path.exists(inject_path):
+                hf_delta = torch.load(inject_path)  # [8, 128] bf16
+                out[:, 0] = hf_delta
+        if _DEBUG_DELTANET and torch.distributed.is_initialized() and torch.distributed.get_rank() == 0:
+            torch.save(out[:, 0].clone(), os.path.join(_DEBUG_DIR, "norm_input_hidden.pt"))
+            torch.save(z_flat[:, 0].clone(), os.path.join(_DEBUG_DIR, "norm_input_gate.pt"))
         normed = []
         for h in range(self.num_v_heads_per_rank):
             normed.append(self.norm(out[:, h], z_flat[:, h]))
         out = torch.stack(normed, dim=1).reshape(B, T, self.value_dim_per_rank)
 
         _dbg("after_norm", out, _rank)
-        out = self.out_proj(out)
+        out = self.out_proj(out.float())
         _dbg("after_out_proj", out, _rank)
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(out)
+            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
+        else:
+            out = out.to(torch.bfloat16)
         _dbg("after_all_reduce", out, _rank)
         return out
 
@@ -563,7 +523,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
         # Compute gate and beta
         A = -self.A_log.float().exp()
-        g = (torch.nn.functional.softplus(a.float() + self.dt_bias) * A).to(hidden_states.dtype)
+        g = A * torch.nn.functional.softplus(a.float() + self.dt_bias)
         beta = torch.sigmoid(b)
 
         # Expand K heads
@@ -597,9 +557,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             normed.append(self.norm(out[:, h], z[:, h]))
         out = torch.stack(normed, dim=1).reshape(N, 1, self.value_dim_per_rank)
 
-        out = self.out_proj(out)
+        out = self.out_proj(out.float())
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(out)
+            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
+        else:
+            out = out.to(torch.bfloat16)
         return out.reshape(B, T, -1)
 
 
@@ -724,8 +686,7 @@ class Qwen3_5MoeAttention(nn.Module):
                 hidden_states, positions, position_embeddings, attn_metadata,
             )
         else:
-            if self.attn_tp_size > 1:
-                hidden_states = self.attn_group.all_gather(hidden_states, dim=0)
+            # No all_gather needed — all ranks have full T (no SP)
             return self.forward_prefill(
                 hidden_states, positions, position_embeddings, attn_metadata,
             )
@@ -818,7 +779,7 @@ class Qwen3_5MoeAttention(nn.Module):
         attn_output = attn_output.squeeze(0)
 
         if self.attn_tp_size > 1:
-            attn_output = self.attn_group.reduce_scatter(attn_output, dim=0)
+            attn_output = self.attn_group.all_reduce(attn_output)
 
         return attn_output.contiguous()
 
@@ -870,8 +831,8 @@ class Qwen3_5MoeAttention(nn.Module):
         k_cache = self.k_cache.squeeze(1) if self.k_cache.dim() == 4 and nkh else self.k_cache
         v_cache = self.v_cache.squeeze(1) if self.v_cache.dim() == 4 and nkh else self.v_cache
 
-        W_q_norm = self.q_layernorm.weight.view(self.head_dim, 1)
-        W_k_norm = self.k_layernorm.weight.view(self.head_dim, 1)
+        W_q_norm = (1.0 + self.q_layernorm.weight).view(self.head_dim, 1)
+        W_k_norm = (1.0 + self.k_layernorm.weight).view(self.head_dim, 1)
 
         # Split fused QKV weight into Q-only, gate, K, V for decode
         # qkv_proj_weight shape: [H, q_gate_size + 2*kv_size]
@@ -1118,16 +1079,17 @@ class Qwen3_5MoeExperts(nn.Module):
     def _shared_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Shared expert: always-on SiLU-gated MLP with TP all-reduce + output gate."""
         # gate_up: [T, H] @ [H, I*2/TP] -> [T, I*2/TP]
-        gate_up = hidden_states @ self.shared_gate_up_proj_weight
+        gate_up = hidden_states.float() @ self.shared_gate_up_proj_weight.float()
         i_size = self.shared_intermediate_size_per_rank
         gate = gate_up[..., :i_size]
         up = gate_up[..., i_size:]
         activated = torch.nn.functional.silu(gate) * up
         # down: [T, I/TP] @ [I/TP, H] -> [T, H]
-        output = activated @ self.shared_down_proj_weight
+        output = activated @ self.shared_down_proj_weight.float()
         # All-reduce across full TP group
         if self.tp_group.world_size > 1:
             output = self.tp_group.all_reduce(output)
+        output = output.to(hidden_states.dtype)
         # Apply shared expert gate: sigmoid(linear(x)) * output
         output = torch.sigmoid(self.shared_expert_gate(hidden_states)) * output
         return output
@@ -1154,7 +1116,7 @@ class Qwen3_5MoeExperts(nn.Module):
         # Routed experts via TKG kernel (top_k capped at 8 for decode due to NKI limit)
         routed_output = NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0),
-            gamma=self.post_attention_layernorm.weight.unsqueeze(0).to(torch.float32),
+            gamma=(1.0 + self.post_attention_layernorm.weight).unsqueeze(0).to(torch.float32),
             router_weights=self.router_weight.T,
             expert_gate_up_weights=self.gate_up_proj_weight.reshape(
                 self.num_local_experts,
@@ -1210,10 +1172,7 @@ class Qwen3_5MoeExperts(nn.Module):
             router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
         )
 
-        if self.tp_group.world_size > 1:
-            expert_affinities = self.tp_group.all_gather(expert_affinities, dim=0)
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-
+        # No all_gather needed: all ranks have full T tokens (no SP for DeltaNet)
         if self.ep_degree > 1:
             ep_rank = (rank % (self.ep_degree * self.tp_degree)) // self.tp_degree
             local_expert_indices = (
@@ -1269,9 +1228,9 @@ class Qwen3_5MoeExperts(nn.Module):
             num_static_block=num_static_block,
         )
 
-        # Reduce-scatter routed output
+        # All-reduce routed output (each rank computed its local experts, sum to get full result)
         if self.moe_group.world_size > 1:
-            routed_output = self.moe_group.reduce_scatter(routed_output, dim=0)
+            routed_output = self.moe_group.all_reduce(routed_output)
 
         # Combine routed + shared (shared_output is already in SP layout)
         return routed_output + shared_output
@@ -1342,7 +1301,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         rank: torch.Tensor | None = None,
         is_decode: bool = False,
     ) -> torch.Tensor:
-        # Self Attention / Linear Attention
+        # Self Attention / Linear Attention (all ranks have full T, no SP)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         if self.layer_type == "linear_attention":
@@ -1356,7 +1315,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             )
         hidden_states = residual + hidden_states
 
-        # MoE Feed-Forward
+        # MoE Feed-Forward (all ranks have full T, no SP)
         residual = hidden_states
         hidden_states = self.mlp(
             hidden_states, positions=positions, is_decode=is_decode, rank=rank,
@@ -1429,7 +1388,7 @@ class Qwen3_5MoeModel(nn.Module):
         is_prefill = max_query_len > decode_token_threshold
 
         hidden_states = self.embed_tokens(
-            input_ids, scatter_tokens=is_prefill, rank=rank
+            input_ids, scatter_tokens=False, rank=rank
         )
 
         # For multimodal: replace text embeddings with vision embeddings at image positions
@@ -1453,9 +1412,7 @@ class Qwen3_5MoeModel(nn.Module):
 
         hidden_states = self.norm(hidden_states)
 
-        if is_prefill and self.world_size > 1:
-            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
-
+        # No all_gather needed: all ranks already have full T tokens
         return hidden_states
 
 

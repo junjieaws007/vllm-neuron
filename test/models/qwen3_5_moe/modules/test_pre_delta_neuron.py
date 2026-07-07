@@ -9,14 +9,15 @@ from vllm_neuron.model.qwen3_5_moe.model_bf16 import _torch_causal_conv1d, _l2no
 
 
 class PreDeltaModule(nn.Module):
-    """Everything before delta rule: proj + conv + split + L2norm + transpose."""
+    """Exact replica of model_bf16.py _forward_prefill up to delta rule inputs."""
     def __init__(self, hidden_size=4096, key_dim=128, value_dim=128, num_k_heads=1, num_v_heads=1, kernel_size=4):
         super().__init__()
         conv_dim = key_dim * 2 + value_dim
         self.in_proj_qkv = nn.Linear(hidden_size, conv_dim, bias=False)
+        self.in_proj_z = nn.Linear(hidden_size, value_dim, bias=False)
         self.in_proj_a = nn.Linear(hidden_size, num_v_heads, bias=False)
         self.in_proj_b = nn.Linear(hidden_size, num_v_heads, bias=False)
-        self.conv1d_weight = nn.Parameter(torch.randn(conv_dim, kernel_size) * 0.1)
+        self.conv1d = nn.Conv1d(conv_dim, conv_dim, kernel_size, groups=conv_dim, bias=False)
         self.A_log = nn.Parameter(torch.zeros(num_v_heads))
         self.dt_bias = nn.Parameter(torch.ones(num_v_heads))
         self.key_dim = key_dim
@@ -26,19 +27,36 @@ class PreDeltaModule(nn.Module):
         self.head_k_dim = key_dim // num_k_heads
         self.head_v_dim = value_dim // num_v_heads
         self.kernel_size = kernel_size
+        self.conv_state = None
+
+    def _init_states(self, B, device, dtype):
+        if self.conv_state is None:
+            self.conv_state = torch.zeros(B, self.key_dim * 2 + self.value_dim, self.kernel_size - 1, device=device, dtype=dtype)
 
     def forward(self, hidden_states):
         B, T, _ = hidden_states.shape
+
+        # Project
         mixed_qkv = self.in_proj_qkv(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        z = self.in_proj_z(hidden_states).reshape(B, T, self.num_v_heads, self.head_v_dim)
         b = self.in_proj_b(hidden_states)
+        a = self.in_proj_a(hidden_states)
 
-        # Conv
-        mixed_qkv_t = mixed_qkv.transpose(1, 2)
-        mixed_qkv_t = _torch_causal_conv1d(mixed_qkv_t, self.conv1d_weight, T)
-        mixed_qkv_conv = mixed_qkv_t.transpose(1, 2)
+        # Causal conv1d (prepend conv_state)
+        mixed_qkv_t = mixed_qkv.transpose(1, 2)  # [B, conv_dim, T]
+        state_len = self.kernel_size - 1
+        self._init_states(B, hidden_states.device, hidden_states.dtype)
+        mixed_qkv_t = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)
+        # Update conv_state
+        self.conv_state = (
+            torch.nn.functional.pad(mixed_qkv.transpose(1, 2), (state_len - T, 0))[:, :, -state_len:]
+            if T < state_len else mixed_qkv.transpose(1, 2)[:, :, -state_len:]
+        )
+        mixed_qkv_t = _torch_causal_conv1d(mixed_qkv_t, self.conv1d.weight.squeeze(1), T + state_len)
+        # Take only last T outputs
+        mixed_qkv_conv = mixed_qkv_t[:, :, -T:].transpose(1, 2)
 
-        # Split
+        # Split Q, K, V
         query = mixed_qkv_conv[:, :, :self.key_dim]
         key = mixed_qkv_conv[:, :, self.key_dim:self.key_dim * 2]
         value = mixed_qkv_conv[:, :, self.key_dim * 2:]
@@ -46,12 +64,18 @@ class PreDeltaModule(nn.Module):
         key = key.reshape(B, T, self.num_k_heads, self.head_k_dim)
         value = value.reshape(B, T, self.num_v_heads, self.head_v_dim)
 
-        # Gate and beta
+        # Compute gate and beta
         A = -self.A_log.float().exp()
         g = (torch.nn.functional.softplus(a.float() + self.dt_bias) * A).to(hidden_states.dtype)
         beta = torch.sigmoid(b)
 
-        # L2 norm
+        # Expand K heads to match V heads
+        if self.num_v_heads > self.num_k_heads:
+            rep = self.num_v_heads // self.num_k_heads
+            query = query.repeat_interleave(rep, dim=2)
+            key = key.repeat_interleave(rep, dim=2)
+
+        # L2 normalize
         query = _l2norm(query.float()).to(hidden_states.dtype)
         key = _l2norm(key.float()).to(hidden_states.dtype)
 

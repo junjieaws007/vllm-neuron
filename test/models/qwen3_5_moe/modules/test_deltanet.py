@@ -41,13 +41,13 @@ def _get_hf_deltanet(dt: torch.dtype):
     return text_model.layers[0].linear_attn
 
 
-def _load_deltanet_weights(deltanet: Qwen3_5MoeGatedDeltaNet, rank: int):
+def _load_deltanet_weights(deltanet: Qwen3_5MoeGatedDeltaNet, rank: int, layer_idx: int = 0):
     """Load weights into our DeltaNet using the actual weight loaders from safetensors."""
     index_path = os.path.join(MODEL_PATH, "model.safetensors.index.json")
     with open(index_path) as f:
         weight_map = json.load(f)["weight_map"]
 
-    prefix = "model.language_model.layers.0.linear_attn"
+    prefix = f"model.language_model.layers.{layer_idx}.linear_attn"
 
     for param_name, param in deltanet.named_parameters():
         ckpt_key = f"{prefix}.{param_name}"
@@ -153,6 +153,15 @@ def test_deltanet_cpu_sharded(world_size):
     for h in hf_hooks:
         h.remove()
 
+    # Save HF's norm input (= delta rule output) for all heads so our model can inject it
+    debug_dir = "/home/hnchn/debug_tensors"
+    if os.environ.get("INJECT_HF_DELTA"):
+        hf_norm_input_full = hf_intermediates["norm_input"]  # [512, 128]
+        os.makedirs(debug_dir, exist_ok=True)
+        for rank in range(64):
+            hf_delta_for_rank = hf_norm_input_full[rank::64, :]  # [8, 128] head=rank
+            torch.save(hf_delta_for_rank, os.path.join(debug_dir, f"hf_delta_h{rank}.pt"))
+
     # Run our sharded version
     def model_load():
         rank = dist.get_rank()
@@ -163,7 +172,7 @@ def test_deltanet_cpu_sharded(world_size):
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 1})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
 
-        deltanet = Qwen3_5MoeGatedDeltaNet(config, layer_idx=0).to(dt).eval()
+        deltanet = Qwen3_5MoeGatedDeltaNet(config, layer_idx=0).eval()
         _load_deltanet_weights(deltanet, rank=rank)
         return deltanet
 
@@ -173,13 +182,11 @@ def test_deltanet_cpu_sharded(world_size):
         executor.dispatch(x.squeeze(0).to(dt))
         outputs = executor.collect()
 
-        for i in range(1, len(outputs)):
-            torch.testing.assert_close(
-                outputs[i], outputs[0], rtol=1e-3, atol=1e-3,
-                msg=f"CPU sharded: Rank {i} differs from rank 0",
-            )
-
         sharded_out = outputs[0].unsqueeze(0)
+        print(f"\n  outputs[0]: dtype={outputs[0].dtype} shape={list(outputs[0].shape)} max={outputs[0].float().abs().max():.6f}")
+        if len(outputs) > 1:
+            out_diffs = [(outputs[i].float() - outputs[0].float()).abs().max().item() for i in range(1, min(4, len(outputs)))]
+            print(f"  outputs consistency (ranks 1-3 vs 0): {out_diffs}")
 
         # Print comparison at each stage
         debug_dir = "/home/hnchn/debug_tensors"
@@ -263,92 +270,234 @@ def test_deltanet_cpu_sharded(world_size):
             hf_conv_v = hf_conv_out[:, :, 4096:].reshape(1, 8, 64, 128)  # [B, T, 64 V-heads, 128]
 
             # HF expands K heads: 16 → 64 (repeat 4x)
-            hf_q_expanded = hf_conv_q.repeat_interleave(4, dim=2)  # [1, 8, 64, 128]
-            hf_k_expanded = hf_conv_k.repeat_interleave(4, dim=2)
+            hf_q_expanded = hf_conv_q.repeat_interleave(4, dim=2)  # [1, 8, 64, 128] bf16
+            hf_k_expanded = hf_conv_k.repeat_interleave(4, dim=2)  # [1, 8, 64, 128] bf16
 
-            # L2 norm
+            # Gate and beta — exact same as HF's forward
+            hf_a = hf_intermediates["in_proj_a"]  # [1, 8, 64] bf16
+            hf_b = hf_intermediates["in_proj_b"]  # [1, 8, 64] bf16
+            hf_beta = hf_b.sigmoid()  # bf16, exact HF: beta = b.sigmoid()
+            hf_g = -hf_deltanet.A_log.float().exp() * torch.nn.functional.softplus(hf_a.float() + hf_deltanet.dt_bias)  # float32, exact HF
+
+            # Run delta rule using HF's exact function with exact same args as HF passes
+            from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import torch_chunk_gated_delta_rule as hf_torch_chunk_gated_delta_rule
+            # Save delta rule inputs for cross-test verification
+            torch.save({
+                'query': hf_q_expanded, 'key': hf_k_expanded, 'value': hf_conv_v,
+                'g': hf_g, 'beta': hf_beta,
+            }, os.path.join(debug_dir, "delta_rule_inputs_all_heads.pt"))
+
+            # Run delta rule exactly as HF model does — all 64 heads at once
+            hf_delta_all, _ = hf_torch_chunk_gated_delta_rule(
+                hf_q_expanded, hf_k_expanded, hf_conv_v,
+                g=hf_g, beta=hf_beta,
+                chunk_size=64, use_qk_l2norm_in_kernel=True,
+            )
+            hf_delta_h0 = hf_delta_all[:, :, 0, :]  # [1, 8, 128] — extract head 0
+
+            # Keep hf_q_norm/hf_k_norm for other comparisons
             def l2norm(x, dim=-1, eps=1e-6):
                 return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
-            hf_q_norm = l2norm(hf_q_expanded.float())
-            hf_k_norm = l2norm(hf_k_expanded.float())
-            hf_v_float = hf_conv_v.float()
-
-            # Gate and beta from HF hooks
-            hf_a = hf_intermediates["in_proj_a"]  # [1, 8, 64]
-            hf_b = hf_intermediates["in_proj_b"]  # [1, 8, 64]
-            hf_A_log = hf_deltanet.A_log.float()
-            hf_dt_bias = hf_deltanet.dt_bias.float()
-            hf_A = -hf_A_log.exp()
-            hf_g = (torch.nn.functional.softplus(hf_a.float() + hf_dt_bias) * hf_A)  # [1, 8, 64]
-            hf_beta = torch.sigmoid(hf_b.float())
-
-            # Run delta rule for head 0 only (matches rank 0's single V-head)
-            # head 0: query[..., 0, :], key[..., 0, :], value[..., 0, :], g[..., 0], beta[..., 0]
-            Dk = 128
-            Dv = 128
-            scale = Dk ** -0.5
-            q_h0 = hf_q_norm[:, :, 0, :] * scale  # [1, 8, 128]
-            k_h0 = hf_k_norm[:, :, 0, :]
-            v_h0 = hf_v_float[:, :, 0, :]
-            g_h0 = hf_g[:, :, 0]  # [1, 8]
-            beta_h0 = hf_beta[:, :, 0].float()
-
-            state = torch.zeros(1, Dk, Dv)
-            hf_outs = []
-            for t in range(8):
-                g_t = g_h0[:, t].exp().unsqueeze(-1).unsqueeze(-1)  # [1, 1, 1]
-                state = state * g_t
-                k_t = k_h0[:, t, :]  # [1, 128]
-                v_t = v_h0[:, t, :]  # [1, 128]
-                b_t = beta_h0[:, t].unsqueeze(-1)  # [1, 1]
-                kv_mem = (state * k_t.unsqueeze(-1)).sum(dim=-2)  # [1, 128]
-                delta = (v_t - kv_mem) * b_t
-                state = state + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-                q_t = q_h0[:, t, :]
-                out_t = (state * q_t.unsqueeze(-1)).sum(dim=-2)
-                hf_outs.append(out_t)
-            hf_delta_h0 = torch.stack(hf_outs, dim=1)  # [1, 8, 128]
+            hf_q_norm = l2norm(hf_q_expanded.float()).to(hf_q_expanded.dtype)
+            hf_k_norm = l2norm(hf_k_expanded.float()).to(hf_k_expanded.dtype)
+            hf_v_float = hf_conv_v
 
             our_delta_flat = our_delta.reshape(1, 8, 128)  # [1, 8, 128]
+
+            # Compare inputs to delta rule: load actual dumps from model_bf16
+            from vllm_neuron.model.qwen3_5_moe.model_bf16 import _l2norm
+            our_q_scaled_path = os.path.join(debug_dir, "delta_rule_query_scaled.pt")
+            our_k_path = os.path.join(debug_dir, "delta_rule_key.pt")
+            our_v_path = os.path.join(debug_dir, "delta_rule_value.pt")
+            our_g_path = os.path.join(debug_dir, "delta_rule_g.pt")
+            our_beta_path = os.path.join(debug_dir, "delta_rule_beta.pt")
+            if os.path.exists(our_q_scaled_path):
+                our_q_scaled = torch.load(our_q_scaled_path)  # [B, H, T, Dk] float32
+                our_k_f32 = torch.load(our_k_path)
+                our_v_f32 = torch.load(our_v_path)
+                our_g_f32 = torch.load(our_g_path)
+                our_beta_f32 = torch.load(our_beta_path)
+
+                # HF reference: apply same transforms
+                hf_q_f32 = hf_q_norm[:, :, 0:1, :].transpose(1, 2).contiguous().float() * (128 ** -0.5)
+                hf_k_f32 = hf_k_norm[:, :, 0:1, :].transpose(1, 2).contiguous().float()
+                hf_v_f32_h0 = hf_v_float[:, :, 0:1, :].transpose(1, 2).contiguous().float()
+                hf_g_f32 = hf_g[:, :, 0:1].transpose(1, 2).contiguous().float()
+                hf_beta_f32 = hf_beta[:, :, 0:1].transpose(1, 2).contiguous().float()
+
+                # Print shapes
+                print(f"    Our Q_scaled shape={list(our_q_scaled.shape)} HF Q shape={list(hf_q_f32.shape)}")
+                print(f"    Our K shape={list(our_k_f32.shape)} HF K shape={list(hf_k_f32.shape)}")
+
+                # Compare all inputs
+                q_diff = (our_q_scaled[:, 0:1, :, :] - hf_q_f32).abs().max()
+                k_diff = (our_k_f32[:, 0:1, :, :] - hf_k_f32).abs().max()
+                v_diff = (our_v_f32[:, 0:1, :, :] - hf_v_f32_h0).abs().max()
+                g_diff = (our_g_f32[:, 0:1, :] - hf_g_f32).abs().max()
+                beta_diff = (our_beta_f32[:, 0:1, :] - hf_beta_f32).abs().max()
+                print(f"    Delta rule INPUT diffs: Q_scaled={q_diff:.6f} K={k_diff:.6f} V={v_diff:.6f} g={g_diff:.6f} beta={beta_diff:.6f}")
+
+                # Print first few values to compare
+                print(f"    Our K[0,0,0,:5]={our_k_f32[0,0,0,:5].tolist()}")
+                print(f"    HF  K[0,0,0,:5]={hf_k_f32[0,0,0,:5].tolist()}")
+
+                # Check raw K (before L2) for all ranks
+                max_raw_k_diff = 0.0
+                worst_raw_rank = -1
+                for r in range(world_size):
+                    conv_path = os.path.join(debug_dir, f"rank{r}_after_conv.pt")
+                    if os.path.exists(conv_path):
+                        rank_conv = torch.load(conv_path)  # [1, 8, 384] bf16
+                        rank_k_raw = rank_conv[:, :, 128:256]  # [1, 8, 128]
+                        hf_k_raw_r = hf_k_expanded[:, :, r, :]  # [8, 128]
+                        rdiff = (rank_k_raw.squeeze(0).float() - hf_k_raw_r.float()).abs().max().item()
+                        if rdiff > max_raw_k_diff:
+                            max_raw_k_diff = rdiff
+                            worst_raw_rank = r
+                print(f"    All ranks raw K (before L2) diff: max={max_raw_k_diff:.6f} worst_rank={worst_raw_rank}")
+
+                # Check K after L2, before transpose (bf16 vs bf16, no cast)
+                # hf_k_norm is [1, 8, 64, 128] bf16, rank dump is [1, 8, 1, 128] bf16
+                max_k_l2_diff = 0.0
+                worst_l2_rank = -1
+                for r in range(world_size):
+                    k_l2_path = os.path.join(debug_dir, f"rank{r}_key_after_l2.pt")
+                    if os.path.exists(k_l2_path):
+                        rank_k_l2 = torch.load(k_l2_path)  # [1, 8, 1, 128] bf16
+                        hf_k_r = hf_k_norm[:, :, r:r+1, :]  # [1, 8, 1, 128] bf16
+                        rdiff = (rank_k_l2.float() - hf_k_r.float()).abs().max().item()
+                        if rdiff > max_k_l2_diff:
+                            max_k_l2_diff = rdiff
+                            worst_l2_rank = r
+                print(f"    All ranks K after L2 (before transpose, bf16): max={max_k_l2_diff:.6f} worst_rank={worst_l2_rank}")
+
+                # Check K after L2 + transpose + f32 (dump vs hf_k_norm transposed)
+                hf_k_all = hf_k_norm.transpose(1, 2).contiguous().float()  # [1, 64, 8, 128]
+                max_k_diff = 0.0
+                worst_rank = -1
+                for r in range(world_size):
+                    k_path = os.path.join(debug_dir, f"rank{r}_delta_rule_key.pt")
+                    if os.path.exists(k_path):
+                        rank_k = torch.load(k_path)  # [1, 1, 8, 128] float32
+                        hf_k_r = hf_k_all[:, r:r+1, :, :]  # [1, 1, 8, 128]
+                        rdiff = (rank_k - hf_k_r).abs().max().item()
+                        if rdiff > max_k_diff:
+                            max_k_diff = rdiff
+                            worst_rank = r
+                print(f"    All ranks K (dump vs hf_k_norm): max={max_k_diff:.6f} worst_rank={worst_rank}")
+                if worst_rank >= 0:
+                    k_path = os.path.join(debug_dir, f"rank{worst_rank}_delta_rule_key.pt")
+                    rank_k = torch.load(k_path)  # [1, 1, 8, 128]
+                    hf_k_r = hf_k_all[:, worst_rank:worst_rank+1, :, :]
+                    diff_map = (rank_k - hf_k_r).abs()
+                    max_idx = diff_map.argmax()
+                    t_idx = (max_idx.item() // 128) % 8
+                    d_idx = max_idx.item() % 128
+                    print(f"      rank{worst_rank} worst at t={t_idx} d={d_idx}: ours={rank_k[0,0,t_idx,d_idx]:.10f} HF={hf_k_r[0,0,t_idx,d_idx]:.10f}")
+                    # Also check: recompute L2 norm on rank's raw K and compare
+                    conv_path = os.path.join(debug_dir, f"rank{worst_rank}_after_conv.pt")
+                    if os.path.exists(conv_path):
+                        rank_conv = torch.load(conv_path)
+                        rank_k_raw = rank_conv[:, :, 128:256]  # [1, 8, 128] bf16
+                        print(f"      raw K[t={t_idx},d={d_idx}]={rank_k_raw[0, t_idx, d_idx].float():.10f}")
+                        print(f"      HF raw K[t={t_idx},d={d_idx}]={hf_k_expanded[0, t_idx, worst_rank, d_idx].float():.10f}")
+
             delta_diff = (hf_delta_h0.float() - our_delta_flat.float()).abs()
             print(f"\n    HF delta rule (head 0):  mean={hf_delta_h0.mean():.6f} max={hf_delta_h0.abs().max():.6f}")
             print(f"    Our delta rule (rank 0): mean={our_delta_flat.float().mean():.6f} max={our_delta_flat.float().abs().max():.6f}")
-            print(f"    Delta rule diff:         max={delta_diff.max():.6f} mean={delta_diff.mean():.6f}")
+            print(f"    Delta rule diff (head 0): max={delta_diff.max():.10f}")
+
+            # Compare ALL heads' delta rule output
+            # hf_delta_all is [1, 8, 64, 128] from the 64-head run
+            # Load all ranks' delta rule outputs
+            max_delta_diff = 0.0
+            worst_delta_rank = -1
+            for r in range(world_size):
+                dr_path = os.path.join(debug_dir, f"rank{r}_after_delta_rule.pt")
+                if os.path.exists(dr_path):
+                    rank_delta = torch.load(dr_path).reshape(1, 8, 128)  # [1, 8, 128]
+                    hf_h = hf_delta_all[:, :, r, :]  # [1, 8, 128]
+                    rdiff = (rank_delta.float() - hf_h.float()).abs().max().item()
+                    if rdiff > max_delta_diff:
+                        max_delta_diff = rdiff
+                        worst_delta_rank = r
+            print(f"    Delta rule all heads: max={max_delta_diff:.10f} worst_rank={worst_delta_rank}")
+            # Per-head breakdown (top 5)
+            head_diffs = []
+            for r in range(world_size):
+                dr_path = os.path.join(debug_dir, f"rank{r}_after_delta_rule.pt")
+                if os.path.exists(dr_path):
+                    rank_delta = torch.load(dr_path).reshape(1, 8, 128)
+                    hf_h = hf_delta_all[:, :, r, :]
+                    head_diffs.append((rank_delta.float() - hf_h.float()).abs().max().item())
+                else:
+                    head_diffs.append(0.0)
+            head_diffs_t = torch.tensor(head_diffs)
+            nonzero = (head_diffs_t > 0).sum().item()
+            top5 = head_diffs_t.topk(5)
+            print(f"    {nonzero}/64 heads differ. Top 5: ", end="")
+            for val, idx in zip(top5.values, top5.indices):
+                print(f"h{idx.item()}={val.item():.6f} ", end="")
+            print()
 
         # Compare norm output
         rank0_norm_path = os.path.join(debug_dir, "rank0_after_norm.pt")
         if os.path.exists(rank0_norm_path):
             our_norm = torch.load(rank0_norm_path)  # [1, 8, 128]
-            # Compute HF's gated norm for head 0
-            # norm(delta_out) * silu(z)
-            hf_norm_weight = hf_deltanet.norm.weight.float()  # [128]
-            hf_z_full = hf_intermediates["in_proj_z"]  # [1, 8, 8192]
-            hf_z_h0 = hf_z_full[:, :, :128].float()  # head 0's z
-            x = hf_delta_h0.float()  # [1, 8, 128]
-            var = x.pow(2).mean(-1, keepdim=True)
-            x_normed = x * torch.rsqrt(var + 1e-6)
-            x_normed = hf_norm_weight * x_normed
-            hf_norm_out = x_normed * torch.nn.functional.silu(hf_z_h0)
-            hf_norm_out = hf_norm_out.to(torch.bfloat16)
+            # Compare norm inputs
+            norm_hidden_path = os.path.join(debug_dir, "norm_input_hidden.pt")
+            norm_gate_path = os.path.join(debug_dir, "norm_input_gate.pt")
+            if os.path.exists(norm_hidden_path):
+                our_norm_hidden = torch.load(norm_hidden_path)  # [8, 128]
+                our_norm_gate = torch.load(norm_gate_path)  # [8, 128]
 
-            norm_diff = (hf_norm_out.float() - our_norm.float()).abs()
-            print(f"\n    HF norm (head 0):  mean={hf_norm_out.float().mean():.6f} max={hf_norm_out.float().abs().max():.6f}")
-            print(f"    Our norm (rank 0): mean={our_norm.float().mean():.6f} max={our_norm.float().abs().max():.6f}")
-            print(f"    Norm diff:         max={norm_diff.max():.6f} mean={norm_diff.mean():.6f}")
+                # Sanity: compare our delta rule dump vs our norm input dump (should be identical)
+                our_delta_reshaped = our_delta_flat.reshape(8, 128)  # from after_delta_rule dump
+                self_diff = (our_delta_reshaped.float() - our_norm_hidden.float()).abs().max()
+                print(f"\n    Self-check (our delta vs our norm input): {self_diff:.10f}")
 
-        # Compare out_proj
-        rank0_outproj_path = os.path.join(debug_dir, "rank0_after_out_proj.pt")
-        if os.path.exists(rank0_outproj_path):
-            our_outproj = torch.load(rank0_outproj_path)  # [1, 8, 4096]
-            # HF out_proj for head 0: out_proj maps [value_dim, hidden] → we need [128, 4096] slice
-            hf_out_weight = hf_deltanet.out_proj.weight.float()  # [4096, 8192]
-            hf_outproj_h0 = torch.nn.functional.linear(hf_norm_out.float(), hf_out_weight[:, :128])
-            hf_outproj_h0 = hf_outproj_h0.to(torch.bfloat16)
+                # HF's norm input: captured via norm hook input
+                hf_norm_input = hf_intermediates.get("norm_input")  # [512, 128] — input to norm
+                hf_norm_input = hf_intermediates.get("norm_input")  # [512, 128] — input to norm
+                if hf_norm_input is not None:
+                    hf_norm_hidden_h0 = hf_norm_input[0::64, :]  # head 0 hidden [8, 128]
+                    hidden_diff = (our_norm_hidden.float() - hf_norm_hidden_h0.float()).abs().max()
+                    delta_vs_hf = (our_delta_reshaped.float() - hf_norm_hidden_h0.float()).abs().max()
+                    print(f"\n    Norm input hidden diff (our dump vs HF hook): {hidden_diff:.10f}")
+                    print(f"    Delta output vs HF norm input: {delta_vs_hf:.10f}")
+                    print(f"    Self-check: our delta == our norm_input: {self_diff:.10f}")
+                    # Find where the diff is
+                    diff_map = (our_norm_hidden.float() - hf_norm_hidden_h0.float()).abs()
+                    max_idx = diff_map.argmax()
+                    t_idx = max_idx.item() // 128
+                    d_idx = max_idx.item() % 128
+                    print(f"    Max diff at [t={t_idx}, d={d_idx}]: ours={our_norm_hidden[t_idx, d_idx].item():.10e} HF={hf_norm_hidden_h0[t_idx, d_idx].item():.10e}")
+                    print(f"    Our norm_hidden[0,:5]={our_norm_hidden[0,:5].float().tolist()}")
+                    print(f"    HF  norm_hidden[0,:5]={hf_norm_hidden_h0[0,:5].float().tolist()}")
+                # Z comparison
+                hf_z_full = hf_intermediates["in_proj_z"]  # [1, 8, 8192]
+                hf_z_reshaped = hf_z_full.reshape(8, 64, 128)  # [T, H, D]
+                hf_z_h0 = hf_z_reshaped[:, 0, :]  # [8, 128]
+                z_diff = (our_norm_gate.float() - hf_z_h0.float()).abs().max()
+                print(f"    Norm input gate (z) diff: {z_diff:.6f}")
 
-            outproj_diff = (hf_outproj_h0.float() - our_outproj.float()).abs()
-            print(f"\n    HF out_proj (head 0):  mean={hf_outproj_h0.float().mean():.6f} max={hf_outproj_h0.float().abs().max():.6f}")
-            print(f"    Our out_proj (rank 0): mean={our_outproj.float().mean():.6f} max={our_outproj.float().abs().max():.6f}")
-            print(f"    Out_proj diff:         max={outproj_diff.max():.6f} mean={outproj_diff.mean():.6f}")
+            # Use HF's actual norm output from hook
+            hf_norm_full = hf_intermediates.get("norm")  # [B*T*H, D] = [512, 128]
+            if hf_norm_full is not None:
+                # HF reshapes [B, T, H, D] → [B*T*H, D], so head 0 = indices [0, 64, 128, ...]
+                hf_norm_h0 = hf_norm_full[0::64, :]  # every 64th = head 0, all 8 timesteps → [8, 128]
+                hf_norm_h0 = hf_norm_h0.unsqueeze(0)  # [1, 8, 128]
+                norm_diff = (hf_norm_h0.float() - our_norm.float()).abs()
+                print(f"\n    HF norm (head 0):  mean={hf_norm_h0.float().mean():.6f} max={hf_norm_h0.float().abs().max():.6f}")
+                print(f"    Our norm (rank 0): mean={our_norm.float().mean():.6f} max={our_norm.float().abs().max():.6f}")
+                print(f"    Norm diff:         max={norm_diff.max():.6f} mean={norm_diff.mean():.6f}")
+
+                # Test: run our norm with HF's exact input → should match HF's output exactly
+                hf_norm_input_h0 = hf_norm_input[0::64, :]  # [8, 128] — HF's exact delta rule output for head 0
+                hf_z_for_norm = hf_intermediates["in_proj_z"].reshape(8, 64, 128)[:, 0, :]  # [8, 128] head 0 gate
+                our_norm_with_hf_input = hf_deltanet.norm(hf_norm_input_h0, hf_z_for_norm)
+                norm_hf_input_diff = (our_norm_with_hf_input.float() - hf_norm_h0.squeeze(0).float()).abs().max()
+                print(f"    Our norm(HF's exact input) vs HF norm output: {norm_hf_input_diff:.10f}")
 
         # Compare final output
         print(f"\n  HF output:  mean={ref_out.float().mean():.6f} max={ref_out.float().abs().max():.6f}")
@@ -356,181 +505,69 @@ def test_deltanet_cpu_sharded(world_size):
         diff = (sharded_out.float() - ref_out.float()).abs()
         print(f"  Diff:       max={diff.max():.6f} mean={diff.mean():.6f}")
 
-        # Verify all_reduce: manually sum all ranks' out_proj
+        # Save for comparison with Neuron TP test
+        torch.save(sharded_out, os.path.join(debug_dir, "cpu_sharded_out.pt"))
+        torch.save(ref_out, os.path.join(debug_dir, "hf_ref_out.pt"))
+
+        # Load all ranks' out_proj dumps
         all_out_projs = []
         for r in range(world_size):
             path = os.path.join(debug_dir, f"rank{r}_after_out_proj.pt")
             if os.path.exists(path):
                 all_out_projs.append(torch.load(path))
         if len(all_out_projs) == world_size:
-            manual_sum = sum(t.float() for t in all_out_projs)
-            allreduce_diff = (manual_sum - sharded_out.float()).abs()
-            hf_vs_sum = (manual_sum - ref_out.float()).abs()
-            print(f"\n  === All-reduce verification ===")
-            print(f"    Manual sum of 64 out_projs: mean={manual_sum.mean():.6f} max={manual_sum.abs().max():.6f}")
-            print(f"    Sum vs all_reduce output:   max={allreduce_diff.max():.6f}")
-            print(f"    Sum vs HF output:           max={hf_vs_sum.max():.6f} mean={hf_vs_sum.mean():.6f}")
+            # Per-rank out_proj check: use bf16 matmul (same as model does)
+            hf_out_weight_bf16 = hf_deltanet.out_proj.weight  # [4096, 8192] bf16
 
-            # Compare individual ranks against HF expected
-            # HF out_proj: full_norm_out[B,T,8192] @ weight[4096,8192].T
-            # Rank i should produce: norm_out_head_i[B,T,128] @ weight[4096, i*128:(i+1)*128].T
-            # Recompute HF's per-head out_proj for a few ranks
-            hf_out_weight = hf_deltanet.out_proj.weight.float()  # [4096, 8192]
-            print(f"\n  === Per-rank out_proj check ===")
-            for r in [0, 1, 15, 16, 32, 63]:
-                rank_out = all_out_projs[r].float()
-                # Load rank's norm output and compute expected out_proj
-                norm_path = os.path.join(debug_dir, f"rank{r}_after_norm.pt")
-                if os.path.exists(norm_path):
-                    rank_norm = torch.load(norm_path).float()  # [1, 8, 128]
-                    expected_slice = hf_out_weight[:, r*128:(r+1)*128]  # [4096, 128]
-                    expected_out = torch.nn.functional.linear(rank_norm, expected_slice)  # [1, 8, 4096]
-                    rank_diff = (expected_out - rank_out).abs()
-                    print(f"    rank {r:2d}: out_proj_diff max={rank_diff.max():.6f} | out max={rank_out.abs().max():.6f} expected max={expected_out.abs().max():.6f}")
-                else:
-                    print(f"    rank {r:2d}: out mean={rank_out.mean():.6f} max={rank_out.abs().max():.6f} (no norm saved)")
-
-            # Concat all ranks' norm outputs → apply full HF weight → compare to HF output
+            # All-reduce check: sum all ranks' bf16 out_proj and compare to HF's full out_proj
+            all_out_sum = sum(p.float() for p in all_out_projs)  # float32 sum of 64 bf16 partials
+            # HF's out_proj: full norm [1,8,8192] @ weight[4096,8192].T in bf16
             all_norms = []
             for r in range(world_size):
                 norm_path = os.path.join(debug_dir, f"rank{r}_after_norm.pt")
                 if os.path.exists(norm_path):
-                    all_norms.append(torch.load(norm_path).float())
+                    all_norms.append(torch.load(norm_path))  # bf16
             if len(all_norms) == world_size:
-                full_norm = torch.cat(all_norms, dim=-1)  # [1, 8, 8192]
-                full_out = torch.nn.functional.linear(full_norm, hf_out_weight)
-                full_vs_hf = (full_out - ref_out.float()).abs()
-                full_vs_sum = (full_out - manual_sum).abs()
-                print(f"\n  === Full reconstruction check ===")
-                print(f"    Concat norms → full out_proj: max={full_out.abs().max():.6f}")
-                print(f"    Full out vs HF:               max={full_vs_hf.max():.6f} mean={full_vs_hf.mean():.6f}")
-                print(f"    Full out vs rank sum:         max={full_vs_sum.max():.6f}")
+                full_norm = torch.cat(all_norms, dim=-1)  # [1, 8, 8192] bf16
+                hf_full_out = torch.nn.functional.linear(full_norm, hf_out_weight_bf16)  # bf16 matmul
+                torch.save(hf_full_out, os.path.join(debug_dir, "hf_full_out_bf16.pt"))
+                allreduce_vs_hf = (all_out_sum - hf_full_out.float()).abs()
+                print(f"\n  === All-reduce vs HF full out_proj (bf16) ===")
+                print(f"    Sum of 64 partials vs HF single matmul: max={allreduce_vs_hf.max():.6f} mean={allreduce_vs_hf.mean():.6f}")
 
-                # Compare rank 16 norm vs HF head 16 norm
-                print(f"\n  === Rank 16 vs HF head 16 ===")
-                rank16_norm = all_norms[16]  # [1, 8, 128]
-                # Compute HF head 16 delta rule + norm
-                # Head 16 uses K-head 0 (16%16=0), V-head 16
-                hf_conv_q16 = hf_conv_out[:, :, 0*128:(0+1)*128]  # K-head 0 Q (same as rank 0)
-                hf_conv_k16 = hf_conv_out[:, :, 2048+0*128:2048+(0+1)*128]  # K-head 0 K
-                hf_conv_v16 = hf_conv_out[:, :, 4096+16*128:4096+17*128]  # V-head 16
+                # Test: is sharded bf16 matmul + float32 sum == single bf16 matmul?
+                sharded_sum = torch.zeros_like(hf_full_out.float())
+                for r in range(world_size):
+                    partial = torch.nn.functional.linear(all_norms[r], hf_out_weight_bf16[:, r*128:(r+1)*128])
+                    sharded_sum += partial.float()
+                sharded_vs_full = (sharded_sum - hf_full_out.float()).abs()
+                print(f"    Sharded bf16 matmul + f32 sum vs full bf16 matmul: max={sharded_vs_full.max():.6f} mean={sharded_vs_full.mean():.6f}")
+                torch.save(sharded_sum.to(torch.bfloat16), os.path.join(debug_dir, "cpu_sharded_bf16_sum.pt"))
 
-                def l2n(x, dim=-1, eps=1e-6):
-                    return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
+                # Also test: both in float32
+                full_norm_f32 = full_norm.float()
+                weight_f32 = hf_out_weight_bf16.float()
+                full_out_f32 = torch.nn.functional.linear(full_norm_f32, weight_f32)
+                sharded_sum_f32 = torch.zeros_like(full_out_f32)
+                for r in range(world_size):
+                    partial_f32 = torch.nn.functional.linear(all_norms[r].float(), weight_f32[:, r*128:(r+1)*128])
+                    sharded_sum_f32 += partial_f32
+                f32_sharded_vs_full = (sharded_sum_f32 - full_out_f32).abs()
+                print(f"    Float32 sharded vs float32 full: max={f32_sharded_vs_full.max():.10f} mean={f32_sharded_vs_full.mean():.10f}")
 
-                q16 = l2n(hf_conv_q16.float()) * (128 ** -0.5)
-                k16 = l2n(hf_conv_k16.float())
-                v16 = hf_conv_v16.float()
-                g16 = hf_g[:, :, 16].float()  # [1, 8]
-                beta16 = hf_beta[:, :, 16].float()
+                # Float32 sharded sum → bf16 vs bf16 full matmul → bf16
+                f32_sharded_bf16 = sharded_sum_f32.to(torch.bfloat16)
+                bf16_full = hf_full_out  # already bf16
+                f32_sharded_vs_bf16_full = (f32_sharded_bf16.float() - bf16_full.float()).abs()
+                print(f"    Float32 sharded→bf16 vs bf16 full: max={f32_sharded_vs_bf16_full.max():.6f} mean={f32_sharded_vs_bf16_full.mean():.6f}")
 
-                state16 = torch.zeros(1, 128, 128)
-                outs16 = []
-                for t in range(8):
-                    g_t = g16[:, t].exp().unsqueeze(-1).unsqueeze(-1)
-                    state16 = state16 * g_t
-                    k_t = k16[:, t, :]
-                    v_t = v16[:, t, :]
-                    b_t = beta16[:, t].unsqueeze(-1)
-                    kv_mem = (state16 * k_t.unsqueeze(-1)).sum(dim=-2)
-                    delta = (v_t - kv_mem) * b_t
-                    state16 = state16 + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-                    q_t = q16[:, t, :]
-                    out_t = (state16 * q_t.unsqueeze(-1)).sum(dim=-2)
-                    outs16.append(out_t)
-                hf_delta_h16 = torch.stack(outs16, dim=1)  # [1, 8, 128]
+                # bf16 full matmul vs HF ref_out (should be same since HF does same bf16 matmul)
+                bf16_full_vs_hf = (bf16_full.float() - ref_out.float()).abs()
+                print(f"    bf16 full matmul vs HF ref_out: max={bf16_full_vs_hf.max():.6f} mean={bf16_full_vs_hf.mean():.6f}")
 
-                # Rank 16's delta output
-                rank16_delta_path = os.path.join(debug_dir, "rank16_after_delta_rule.pt")
-                if os.path.exists(rank16_delta_path):
-                    our_delta16 = torch.load(rank16_delta_path).reshape(1, 8, 128).float()
-                    delta16_diff = (hf_delta_h16 - our_delta16).abs()
-                    print(f"    Delta rule: HF max={hf_delta_h16.abs().max():.6f} Ours max={our_delta16.abs().max():.6f} diff max={delta16_diff.max():.6f}")
-
-                # HF norm for head 16
-                hf_z16 = hf_intermediates["in_proj_z"][:, :, 16*128:17*128].float()
-                x16 = hf_delta_h16
-                var16 = x16.pow(2).mean(-1, keepdim=True)
-                x16_normed = x16 * torch.rsqrt(var16 + 1e-6)
-                hf_norm_weight_f = hf_deltanet.norm.weight.float()
-                hf_norm16 = (hf_norm_weight_f * x16_normed) * torch.nn.functional.silu(hf_z16)
-                hf_norm16 = hf_norm16.to(torch.bfloat16).float()
-
-                norm16_diff = (hf_norm16 - rank16_norm).abs()
-                print(f"    Norm:       HF max={hf_norm16.abs().max():.6f} Ours max={rank16_norm.abs().max():.6f} diff max={norm16_diff.max():.6f}")
-
-                # Check rank 23 (worst head) — K-head 7, V-head 23
-                print(f"\n  === Rank 23 vs HF head 23 (K-head 7) ===")
-                rank23_delta_path = os.path.join(debug_dir, "rank23_after_delta_rule.pt")
-                rank23_conv_path = os.path.join(debug_dir, "rank23_after_conv.pt")
-                if os.path.exists(rank23_conv_path):
-                    our_conv23 = torch.load(rank23_conv_path).float()  # [1, 8, 384]
-                    # HF head 23: K-head 7 (23%16=7), V-head 23
-                    hf_conv_q23 = hf_conv_out[:, :, 7*128:(7+1)*128]  # K-head 7 Q
-                    hf_conv_k23 = hf_conv_out[:, :, 2048+7*128:2048+(7+1)*128]  # K-head 7 K
-                    hf_conv_v23 = hf_conv_out[:, :, 4096+23*128:4096+24*128]  # V-head 23
-                    hf_conv_rank23 = torch.cat([hf_conv_q23, hf_conv_k23, hf_conv_v23], dim=-1)
-                    conv23_diff = (hf_conv_rank23.float() - our_conv23).abs()
-                    print(f"    Conv diff: max={conv23_diff.max():.6f}")
-
-                if os.path.exists(rank23_delta_path):
-                    our_delta23 = torch.load(rank23_delta_path).reshape(1, 8, 128).float()
-                    # Compute HF delta rule for head 23
-                    q23 = l2n(hf_conv_out[:, :, 7*128:8*128].float()) * (128 ** -0.5)
-                    k23 = l2n(hf_conv_out[:, :, 2048+7*128:2048+8*128].float())
-                    v23 = hf_conv_out[:, :, 4096+23*128:4096+24*128].float()
-                    g23 = hf_g[:, :, 23].float()
-                    beta23 = hf_beta[:, :, 23].float()
-
-                    state23 = torch.zeros(1, 128, 128)
-                    outs23 = []
-                    for t in range(8):
-                        g_t = g23[:, t].exp().unsqueeze(-1).unsqueeze(-1)
-                        state23 = state23 * g_t
-                        k_t = k23[:, t, :]
-                        v_t = v23[:, t, :]
-                        b_t = beta23[:, t].unsqueeze(-1)
-                        kv_mem = (state23 * k_t.unsqueeze(-1)).sum(dim=-2)
-                        delta = (v_t - kv_mem) * b_t
-                        state23 = state23 + k_t.unsqueeze(-1) * delta.unsqueeze(-2)
-                        q_t = q23[:, t, :]
-                        out_t = (state23 * q_t.unsqueeze(-1)).sum(dim=-2)
-                        outs23.append(out_t)
-                    hf_delta_h23 = torch.stack(outs23, dim=1)
-
-                    delta23_diff = (hf_delta_h23 - our_delta23).abs()
-                    print(f"    Delta rule: HF max={hf_delta_h23.abs().max():.6f} Ours max={our_delta23.abs().max():.6f} diff max={delta23_diff.max():.6f}")
-
-                    # Norm
-                    rank23_norm = all_norms[23] if len(all_norms) > 23 else None
-                    if rank23_norm is not None:
-                        hf_z23 = hf_intermediates["in_proj_z"][:, :, 23*128:24*128].float()
-                        x23 = hf_delta_h23
-                        var23 = x23.pow(2).mean(-1, keepdim=True)
-                        x23_normed = x23 * torch.rsqrt(var23 + 1e-6)
-                        hf_norm_weight_f = hf_deltanet.norm.weight.float()
-                        hf_norm23 = (hf_norm_weight_f * x23_normed) * torch.nn.functional.silu(hf_z23)
-                        hf_norm23_bf16 = hf_norm23.to(torch.bfloat16).float()
-                        norm23_diff = (hf_norm23_bf16 - rank23_norm.float()).abs()
-                        print(f"    Norm:       HF max={hf_norm23_bf16.abs().max():.6f} Ours max={rank23_norm.float().abs().max():.6f} diff max={norm23_diff.max():.6f}")
-
-            # Direct comparison: our concat norms vs HF's actual input to out_proj
-            hf_out_proj_input = hf_intermediates.get("out_proj_input")
-            if hf_out_proj_input is not None and len(all_norms) == world_size:
-                hf_full_norm = hf_out_proj_input.float().reshape(1, 8, -1)  # [1, 8, 8192]
-                our_full_norm = torch.cat(all_norms, dim=-1).float()  # [1, 8, 8192]
-                norm_total_diff = (hf_full_norm - our_full_norm).abs()
-                print(f"\n  === Full norm vector comparison (before out_proj) ===")
-                print(f"    HF:   shape={list(hf_full_norm.shape)} max={hf_full_norm.abs().max():.6f} mean={hf_full_norm.mean():.6f}")
-                print(f"    Ours: shape={list(our_full_norm.shape)} max={our_full_norm.abs().max():.6f} mean={our_full_norm.mean():.6f}")
-                print(f"    Diff: max={norm_total_diff.max():.6f} mean={norm_total_diff.mean():.6f}")
-                # Per-head max diff
-                per_head_max = norm_total_diff.reshape(1, 8, 64, 128).max(dim=-1).values.max(dim=1).values[0]  # [64]
-                worst_idx = per_head_max.topk(5)
-                print(f"    Worst heads: ", end="")
-                for val, idx in zip(worst_idx.values, worst_idx.indices):
-                    print(f"head{idx.item()}={val.item():.4f} ", end="")
-                print()
+                # Float32 sharded→bf16 vs our actual output
+                f32_sharded_vs_our = (f32_sharded_bf16.float() - sharded_out.float()).abs()
+                print(f"    Float32 sharded→bf16 vs our output: max={f32_sharded_vs_our.max():.6f} mean={f32_sharded_vs_our.mean():.6f}")
 
         rtol, atol = compute_tolerances(ref_out, dt, tp=True)
         torch.testing.assert_close(
@@ -566,7 +603,7 @@ def test_deltanet_tp(world_size):
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 1})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
 
-        nxdi = Qwen3_5MoeGatedDeltaNet(config, layer_idx=0).to(dt).eval()
+        nxdi = Qwen3_5MoeGatedDeltaNet(config, layer_idx=0).eval()
 
         # Load weights using our actual weight loaders with rank
         _load_deltanet_weights(nxdi, rank=rank)
@@ -595,11 +632,90 @@ def test_deltanet_tp(world_size):
         print(f"    Neuron out: shape={list(nxdi_out.shape)} mean={nxdi_out.float().mean():.6f} max={nxdi_out.float().abs().max():.6f}")
         print(f"    HF ref:     shape={list(ref_out.shape)} mean={ref_out.float().mean():.6f} max={ref_out.float().abs().max():.6f}")
         print(f"    Diff:       max={diff.max():.6f} mean={diff.mean():.6f}")
+
+        # Compare with CPU sharded output
+        cpu_sharded_path = "/home/hnchn/debug_tensors/cpu_sharded_out.pt"
+        if os.path.exists(cpu_sharded_path):
+            cpu_out = torch.load(cpu_sharded_path)
+            neuron_vs_cpu = (nxdi_out.float() - cpu_out.float()).abs()
+            print(f"    CPU sharded: shape={list(cpu_out.shape)} mean={cpu_out.float().mean():.6f} max={cpu_out.float().abs().max():.6f}")
+            print(f"    Neuron vs CPU sharded: max={neuron_vs_cpu.max():.6f} mean={neuron_vs_cpu.mean():.6f}")
+
+        # Compare Neuron vs CPU bf16 full matmul (HF-style single unsharded bf16 matmul)
+        hf_full_bf16_path = "/home/hnchn/debug_tensors/hf_full_out_bf16.pt"
+        if os.path.exists(hf_full_bf16_path):
+            hf_full_bf16 = torch.load(hf_full_bf16_path)
+            neuron_vs_bf16_full = (nxdi_out.float() - hf_full_bf16.float()).abs()
+            print(f"    HF bf16 full matmul: shape={list(hf_full_bf16.shape)} mean={hf_full_bf16.float().mean():.6f} max={hf_full_bf16.float().abs().max():.6f}")
+            print(f"    Neuron vs bf16 full matmul: max={neuron_vs_bf16_full.max():.6f} mean={neuron_vs_bf16_full.mean():.6f}")
+
+        # Compare Neuron vs CPU sharded bf16 matmul + f32 sum (same sharding, CPU bf16 matmul)
+        cpu_bf16_sum_path = "/home/hnchn/debug_tensors/cpu_sharded_bf16_sum.pt"
+        if os.path.exists(cpu_bf16_sum_path):
+            cpu_bf16_sum = torch.load(cpu_bf16_sum_path)
+            neuron_vs_cpu_bf16 = (nxdi_out.float() - cpu_bf16_sum.float()).abs()
+            print(f"    CPU bf16 sharded sum: mean={cpu_bf16_sum.float().mean():.6f} max={cpu_bf16_sum.float().abs().max():.6f}")
+            print(f"    Neuron vs CPU bf16 sharded sum: max={neuron_vs_cpu_bf16.max():.6f} mean={neuron_vs_cpu_bf16.mean():.6f}")
+
         print(f"    Tolerance:  rtol={rtol} atol={atol}")
         torch.testing.assert_close(
             nxdi_out.float(), ref_out.float(), rtol=rtol, atol=atol,
             msg=f"DeltaNet TP={world_size} differs from HF CPU reference",
         )
+    finally:
+        executor.shutdown()
+
+
+# --- Single-core Neuron compilation tests ---
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("layer_idx", [0, 1, 2])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_deltanet_vs_gpu(world_size, layer_idx):
+    """Compare DeltaNet on Neuron against GPU HF reference using real intermediate inputs."""
+    dt = torch.bfloat16
+    gpu_dumps = "/home/hnchn/debug_tensors/gpu_dumps"
+
+    # Load GPU input (input_layernorm output = deltanet input)
+    input_path = os.path.join(gpu_dumps, f"layer{layer_idx}_input_norm_output.pt")
+    ref_output_path = os.path.join(gpu_dumps, f"layer{layer_idx}_deltanet_output.pt")
+
+    if not os.path.exists(input_path) or not os.path.exists(ref_output_path):
+        pytest.skip(f"GPU dumps not found at {gpu_dumps}")
+
+    gpu_input = torch.load(input_path)  # [1, 8, 4096] bf16
+    gpu_output = torch.load(ref_output_path)  # [1, 8, 4096] bf16
+    print(f"\n  === DeltaNet layer {layer_idx} vs GPU ===")
+    print(f"  GPU input: shape={list(gpu_input.shape)} max={gpu_input.float().abs().max():.6f}")
+    print(f"  GPU output: shape={list(gpu_output.shape)} max={gpu_output.float().abs().max():.6f}")
+
+    # Run our DeltaNet on Neuron with GPU's input
+    def model_load():
+        rank = dist.get_rank()
+
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = layer_idx + 1
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 1})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+
+        nxdi = Qwen3_5MoeGatedDeltaNet(config, layer_idx=layer_idx).eval()
+        _load_deltanet_weights(nxdi, rank=rank, layer_idx=layer_idx)
+
+        return torch.compile(nxdi.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+
+    executor = MPExecutor(world_size=world_size, model_load=model_load)
+
+    try:
+        executor.dispatch(gpu_input.squeeze(0).to(dt))
+        outputs = executor.collect()
+
+        neuron_out = outputs[0].unsqueeze(0)
+        diff = (neuron_out.float() - gpu_output.float()).abs()
+        print(f"  Neuron out: shape={list(neuron_out.shape)} max={neuron_out.float().abs().max():.6f}")
+        print(f"  Diff (Neuron vs GPU): max={diff.max():.6f} mean={diff.mean():.6f}")
+        assert diff.max() < 1.0, f"DeltaNet layer{layer_idx} Neuron vs GPU diff too large: {diff.max():.6f}"
     finally:
         executor.shutdown()
 

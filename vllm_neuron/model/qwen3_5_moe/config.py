@@ -15,7 +15,7 @@ class Qwen3_5MoeConfig:
     """Configuration for Qwen3.5 MoE model.
 
     Key differences from Qwen3 MoE:
-    - 256 routed experts + 1 shared expert per layer
+    - 512 routed experts (10 active) + 1 shared expert per layer
     - Hybrid attention: 3:1 linear_attention (Gated DeltaNet) / full_attention
     - Larger vocab (248320 vs 151936)
     - shared_expert_intermediate_size field
@@ -23,19 +23,19 @@ class Qwen3_5MoeConfig:
     """
 
     vocab_size: int = 248320
-    hidden_size: int = 2048
-    num_hidden_layers: int = 40
-    num_attention_heads: int = 16
-    num_key_value_heads: int | None = None
+    hidden_size: int = 4096
+    num_hidden_layers: int = 60
+    num_attention_heads: int = 32
+    num_key_value_heads: int | None = 2
     head_dim: int | None = None
-    num_experts: int = 256
-    num_experts_per_tok: int = 8
-    moe_intermediate_size: int = 512
-    shared_expert_intermediate_size: int = 512
+    num_experts: int = 512
+    num_experts_per_tok: int = 10
+    moe_intermediate_size: int = 1024
+    shared_expert_intermediate_size: int = 1024
     rms_norm_eps: float = 1e-6
-    rope_theta: float = 1000000.0
+    rope_theta: float = 10000000.0
     rope_scaling: dict | None = None
-    partial_rotary_factor: float = 1.0
+    partial_rotary_factor: float = 0.25
     mrope_section: list = None
     max_position_embeddings: int = 32768
     norm_topk_prob: bool = True
@@ -47,7 +47,7 @@ class Qwen3_5MoeConfig:
     linear_key_head_dim: int = 128
     linear_value_head_dim: int = 128
     linear_num_key_heads: int = 16
-    linear_num_value_heads: int = 32
+    linear_num_value_heads: int = 64
 
     pad_token_id: int | None = None
     bos_token_id: int | None = None
