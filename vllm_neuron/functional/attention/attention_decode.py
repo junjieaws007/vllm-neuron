@@ -552,37 +552,58 @@ def _torch_apply_rope(
     rope_contiguous_layout: bool,
 ) -> Tuple[Tensor, Tensor]:
     """
-    Apply Rotary Position Embedding to Q and K.
+    Apply Rotary Position Embedding to Q and K, with partial rotation support.
 
     Args:
         q: [B, q_heads, S_tkg, d_head]
         k: [B, kv_heads, S_tkg, d_head]
-        cos: [d_head//2, B, S_tkg]  RoPE cosine values.
-        sin: [d_head//2, B, S_tkg]  RoPE sine values.
+        cos: [rotary_dim, B, S_tkg]  RoPE cosine values (may be < d_head//2).
+        sin: [rotary_dim, B, S_tkg]  RoPE sine values.
         rope_contiguous_layout: True = first-half/second-half split,
                                 False = interleaved pairs.
 
     Returns:
         (q_rotated, k_rotated) with the same shapes and dtype as inputs.
     """
-    # cos, sin: [d_head//2, B, S_tkg] -> [B, 1, S_tkg, d_head//2]
-    cos_r = cos.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, d_head//2]
-    sin_r = sin.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, d_head//2]
+    d_head = q.shape[-1]
+    rotary_dim = cos.shape[0]  # actual number of cos/sin values
+
+    # cos, sin: [rotary_dim, B, S_tkg] -> [B, 1, S_tkg, rotary_dim]
+    cos_r = cos.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, rotary_dim]
+    sin_r = sin.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, rotary_dim]
 
     if rope_contiguous_layout:
-        cos_full = torch.cat([cos_r, cos_r], dim=-1)  # [B, 1, S_tkg, d_head]
-        sin_full = torch.cat([sin_r, sin_r], dim=-1)
-        rotate_fn = _torch_rotate_half
+        # HF convention: cos/sin have rotary_dim values, covering rotary_dim dims total.
+        # rotate_half splits rotary_dim in half, pairing dim i with dim i+rotary_dim//2.
+        rot_size = rotary_dim
+        q_rot = q[..., :rot_size]
+        q_pass = q[..., rot_size:]
+        k_rot = k[..., :rot_size]
+        k_pass = k[..., rot_size:]
+
+        cos_full = cos_r.to(q.dtype)  # [B, 1, S, rotary_dim]
+        sin_full = sin_r.to(q.dtype)
+
+        q_rot = (q_rot * cos_full) + (_torch_rotate_half(q_rot) * sin_full)
+        k_rot = (k_rot * cos_full) + (_torch_rotate_half(k_rot) * sin_full)
+
+        q_rotated = torch.cat([q_rot, q_pass], dim=-1)
+        k_rotated = torch.cat([k_rot, k_pass], dim=-1)
     else:
-        cos_full = torch.stack([cos_r, cos_r], dim=-1).flatten(-2)
-        sin_full = torch.stack([sin_r, sin_r], dim=-1).flatten(-2)
-        rotate_fn = _torch_rotate_half_interleaved
+        rot_size = rotary_dim
+        q_rot = q[..., :rot_size]
+        q_pass = q[..., rot_size:]
+        k_rot = k[..., :rot_size]
+        k_pass = k[..., rot_size:]
 
-    cos_full = cos_full.to(q.dtype)
-    sin_full = sin_full.to(q.dtype)
+        cos_full = cos_r.to(q.dtype)
+        sin_full = sin_r.to(q.dtype)
 
-    q_rotated = (q * cos_full) + (rotate_fn(q) * sin_full)
-    k_rotated = (k * cos_full) + (rotate_fn(k) * sin_full)
+        q_rot = (q_rot * cos_full) + (_torch_rotate_half_interleaved(q_rot) * sin_full)
+        k_rot = (k_rot * cos_full) + (_torch_rotate_half_interleaved(k_rot) * sin_full)
+
+        q_rotated = torch.cat([q_rot, q_pass], dim=-1)
+        k_rotated = torch.cat([k_rot, k_pass], dim=-1)
 
     return q_rotated, k_rotated
 

@@ -61,6 +61,7 @@ from nkilib.core.moe.moe_cte.moe_cte import MoECTEImplementation
 
 import os
 _DEBUG_DELTANET = os.environ.get("DEBUG_DELTANET", "")
+_DEBUG_DECODE = os.environ.get("DEBUG_DECODE", "")
 _DEBUG_DIR = "/home/hnchn/debug_tensors"
 
 
@@ -159,7 +160,7 @@ class Qwen3_5MoeRotaryEmbedding(nn.Module):
         self.rope_theta = config.rope_theta
         partial_rotary_factor = getattr(config, "partial_rotary_factor", 1.0)
         dim = int(self.head_dim * partial_rotary_factor)
-        self.mrope_section = getattr(config, "mrope_section", [11, 11, 10])
+        self.mrope_section = getattr(config, "mrope_section", None) or [11, 11, 10]
 
         inv_freq = 1.0 / (
             self.rope_theta
@@ -322,8 +323,13 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         )
 
         # Decode cache (initialized on first use)
-        self.conv_state: torch.Tensor | None = None  # [B, conv_dim, kernel_size-1]
-        self.recurrent_state: torch.Tensor | None = None  # [B, num_v_heads, head_k_dim, head_v_dim]
+        if _DEBUG_DECODE:
+            # Register as buffers for torch.compile compatibility in decode tests
+            self.register_buffer("conv_state", None, persistent=False)
+            self.register_buffer("recurrent_state", None, persistent=False)
+        else:
+            self.conv_state: torch.Tensor | None = None  # [B, conv_dim, kernel_size-1]
+            self.recurrent_state: torch.Tensor | None = None  # [B, num_v_heads, head_k_dim, head_v_dim]
 
         self._setup_weight_loaders()
 
@@ -379,7 +385,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         )
 
     def _init_states(self, batch_size: int, device: torch.device, dtype: torch.dtype):
-        """Initialize decode states for a given batch size."""
+        """Initialize decode states if not already set for this batch size."""
+        if _DEBUG_DECODE and self.conv_state is not None and self.conv_state.shape[0] == batch_size:
+            return  # Already initialized (e.g., from loaded prefill states)
         self.conv_state = torch.zeros(
             batch_size, self.conv_dim_per_rank, self.conv_kernel_size - 1, device=device, dtype=dtype
         )
@@ -810,15 +818,12 @@ class Qwen3_5MoeAttention(nn.Module):
         cos, sin = position_embeddings
         rotary_dim = cos.shape[-1]
         half_d = self.head_dim // 2
-        # Pad cos/sin to head_dim//2 for NKI kernel (non-rotated dims get cos=1, sin=0)
-        if rotary_dim < half_d:
-            cos = torch.cat([cos, torch.ones_like(cos[:, :1]).expand(-1, half_d - rotary_dim)], dim=-1)
-            sin = torch.cat([sin, torch.zeros_like(sin[:, :1]).expand(-1, half_d - rotary_dim)], dim=-1)
+        # Don't pad cos/sin — pass actual rotary_dim and let the kernel handle partial rotation
         cos_kernel = (
-            cos.view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+            cos.view(B, S_decode, rotary_dim).permute(2, 0, 1).contiguous().to(self.dtype)
         )
         sin_kernel = (
-            sin.view(B, S_decode, half_d).permute(2, 0, 1).contiguous().to(self.dtype)
+            sin.view(B, S_decode, rotary_dim).permute(2, 0, 1).contiguous().to(self.dtype)
         )
 
         pos_ids = positions.view(1, B * S_decode)
@@ -911,7 +916,7 @@ class Qwen3_5MoeAttention(nn.Module):
         )
 
         if self.attn_tp_size > 1:
-            self.attn_group.all_reduce(output)
+            output = self.attn_group.all_reduce(output.float()).to(self.dtype)
 
         return output
 
@@ -1126,7 +1131,7 @@ class Qwen3_5MoeExperts(nn.Module):
             ),
             expert_down_weights=self.down_proj_weight,
             rank_id=rank_id,
-            top_k=8,
+            top_k=self.num_experts_per_token,
             eps=self.rms_norm_eps,
             router_act_fn=RouterActFnType.SOFTMAX,
             router_pre_norm=True,
@@ -1653,6 +1658,14 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                     mappings[f"{layer_prefix}.self_attn.k_layernorm.weight"] = (
                         f"{ckpt_prefix}.self_attn.k_norm.weight"
                     )
+                else:
+                    # Replica ranks: zero out attention weights to avoid NaN from uninitialized memory
+                    layer_obj = self.model.layers[layer_id]
+                    with torch.no_grad():
+                        layer_obj.self_attn.qkv_proj_weight.zero_()
+                        layer_obj.self_attn.o_proj_weight.zero_()
+                        layer_obj.self_attn.q_layernorm.weight.zero_()
+                        layer_obj.self_attn.k_layernorm.weight.zero_()
 
             # MoE weight mappings
             mappings[f"{layer_prefix}.mlp.experts.post_attention_layernorm.weight"] = (
