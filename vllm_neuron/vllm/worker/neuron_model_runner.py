@@ -5708,6 +5708,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
 
+        # DeltaNet (linear-attention) state-cache slots. Each request's recurrent + conv
+        # state lives at a fixed slot keyed by its persistent batch index (mirrors how vLLM
+        # keys per-request state; the single-slot analog of the attention block table).
+        # Padding rows point at slot 0 and their outputs are discarded downstream.
+        mgr = getattr(self, "_deltanet_state_mgr", None)
+        if mgr is not None:
+            num_reqs = self.input_batch.num_reqs
+            req_ids = self.input_batch.req_ids[:num_reqs]
+            slot_list = [self.input_batch.req_id_to_index[r] for r in req_ids]
+            slot_list = slot_list + [0] * (padded_num_reqs - len(slot_list))
+            state_slots = torch.tensor(
+                slot_list, dtype=torch.int32, device=self.device
+            )
+            for dn_layer in mgr.spec.layers:
+                attn_metadata[dn_layer.name] = {"state_slots": state_slots}
+
         return attn_metadata
 
     def _build_warmup_attention_metadata(
@@ -5886,6 +5902,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
+
+        # DeltaNet state-cache slots (warmup). Values are irrelevant; only the shape must
+        # match runtime (``[num_reqs]``) so the compiled graph input signature is identical
+        # and no recompile is triggered when real inputs arrive.
+        mgr = getattr(self, "_deltanet_state_mgr", None)
+        if mgr is not None:
+            state_slots = torch.arange(num_reqs, dtype=torch.int32, device=self.device)
+            for dn_layer in mgr.spec.layers:
+                attn_metadata[dn_layer.name] = {"state_slots": state_slots}
 
         return attn_metadata
 
@@ -11266,6 +11291,20 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # This binds the cache tensors to the model
         self.model.bind_kv_cache(kv_caches)
+
+        # Bind the DeltaNet (linear-attention) state cache. This is a separate, dedicated
+        # cache manager (not vLLM's block KV cache) that holds the recurrent + conv-window
+        # state per sequence so it persists across the prefill and decode graphs.
+        if hasattr(self.model, "get_deltanet_state_spec"):
+            from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import (
+                DeltaNetStateCacheManager,
+            )
+            dn_spec = self.model.get_deltanet_state_spec()
+            if dn_spec.layers:
+                self._deltanet_state_mgr = DeltaNetStateCacheManager(
+                    dn_spec, num_slots=self.max_num_reqs, device=self.device
+                )
+                self._deltanet_state_mgr.bind(self.model)
 
         if self.speculative_config and self.speculative_config.use_eagle():
             assert isinstance(self.drafter, (EagleProposer, DFlashProposer))

@@ -27,6 +27,7 @@ import vllm_neuron.nn as neuron_nn
 
 from vllm_neuron.model.interfaces import SupportsMRoPE, SupportsVisionWarmup
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
+from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import DeltaNetStateSpec, DeltaNetStateLayerSpec
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.weight_loader import (
@@ -125,6 +126,23 @@ class Qwen3_5MoeRMSNorm(nn.Module):
 # =============================================================================
 # Section 2: Rotary Position Embedding
 # =============================================================================
+
+
+def apply_mask_to_padding_states(hidden_states, attention_mask):
+    """Zero out hidden states at padding positions.
+
+    Prevents padding tokens from corrupting DeltaNet conv/recurrent state during prefill.
+    attention_mask: [batch, seq] with 1 for real tokens, 0 for padding.
+
+    NOTE: HF guards this with `attention_mask.shape[0] > 1` because on GPU only
+    multi-sequence batches are padded (a single sequence runs at its exact length).
+    Neuron pads a *single* sequence to a static-shape bucket (batch=1), so we drop the
+    batch>1 guard to also mask batch=1 padding — a deliberate, Neuron-specific deviation.
+    """
+    if attention_mask is not None and attention_mask.shape[1] > 1:
+        dtype = hidden_states.dtype
+        hidden_states = hidden_states * attention_mask[:, :, None].to(dtype)
+    return hidden_states
 
 
 def rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -395,20 +413,22 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             batch_size, self.num_v_heads_per_rank, self.head_k_dim, self.head_v_dim, device=device, dtype=dtype
         )
 
-    def forward(self, hidden_states: torch.Tensor, is_decode: bool = False) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, is_decode: bool = False, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None) -> torch.Tensor:
         squeeze_out = hidden_states.dim() == 2
         if squeeze_out:
             hidden_states = hidden_states.unsqueeze(0)
         B, T, _ = hidden_states.shape
 
         if is_decode:
-            out = self._forward_decode(hidden_states)
+            out = self._forward_decode(hidden_states, state_slots=state_slots)
         else:
-            out = self._forward_prefill(hidden_states)
+            out = self._forward_prefill(hidden_states, attention_mask=attention_mask, state_slots=state_slots)
         return out.squeeze(0) if squeeze_out else out
 
-    def _forward_prefill(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_prefill(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None) -> torch.Tensor:
         """Multi-token forward (prefill). Updates conv_state and recurrent_state."""
+        # Zero padding positions so they don't corrupt conv/recurrent state (matches HF)
+        hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
         B, T, _ = hidden_states.shape
         _rank = getattr(self.tp_group, 'rank', None) if hasattr(self, 'tp_group') and self.tp_group else None
 
@@ -429,11 +449,28 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # Always init states (Dynamo can't handle None→Tensor guard changes)
         self._init_states(B, hidden_states.device, hidden_states.dtype)
         mixed_qkv_t = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)
-        # Update conv_state with last kernel_size-1 positions
-        self.conv_state.copy_(
-            torch.nn.functional.pad(mixed_qkv.transpose(1, 2), (state_len - T, 0))[:, :, -state_len:]
-            if T < state_len else mixed_qkv.transpose(1, 2)[:, :, -state_len:]
-        )
+        # Update conv_state with the last kernel_size-1 positions.
+        # With a padding mask (Neuron static-shape bucket), the real tokens may not be at the
+        # tail of the padded tensor, so gather the last `state_len` REAL positions instead of
+        # the raw trailing positions — otherwise conv_state would capture padding.
+        mixed_qkv_raw = mixed_qkv.transpose(1, 2)  # [B, conv_dim, T]
+        if attention_mask is not None and attention_mask.shape[1] == T:
+            real_len = attention_mask.to(torch.long).sum(dim=1)  # [B]
+            offs = torch.arange(state_len, device=mixed_qkv_raw.device)  # [state_len]
+            # indices of the last `state_len` real positions per batch, clamped to >= 0
+            idx = (real_len[:, None] - state_len + offs[None, :]).clamp(min=0)  # [B, state_len]
+            idx_exp = idx[:, None, :].expand(B, mixed_qkv_raw.shape[1], state_len)  # [B, conv_dim, state_len]
+            conv_state_new = torch.gather(mixed_qkv_raw, 2, idx_exp)  # [B, conv_dim, state_len]
+        else:
+            conv_state_new = (
+                torch.nn.functional.pad(mixed_qkv_raw, (state_len - T, 0))[:, :, -state_len:]
+                if T < state_len else mixed_qkv_raw[:, :, -state_len:]
+            )
+        self.conv_state.copy_(conv_state_new)
+        # Persist the conv window into the bound state cache at this batch's slots so decode
+        # continues from it (in-place scatter -> survives the prefill->decode graph boundary).
+        if state_slots is not None and getattr(self, "conv_state_cache", None) is not None:
+            self.conv_state_cache.index_copy_(0, state_slots[:B].to(torch.long), conv_state_new.to(self.conv_state_cache.dtype))
         mixed_qkv_t = _torch_causal_conv1d(mixed_qkv_t, self.conv1d.weight.squeeze(1), T + state_len)
         # Take only last T outputs
         mixed_qkv_conv = mixed_qkv_t[:, :, -T:].transpose(1, 2)
@@ -453,6 +490,14 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         g = A * torch.nn.functional.softplus(a.float() + self.dt_bias)
         beta = torch.sigmoid(b)
 
+        # cu_seqlens-equivalent: neutralize padding steps in the recurrent scan.
+        # Cast the mask per-target so g (float32) and beta (bf16) keep their original dtypes
+        # (the delta rule casts beta to float32 internally, so numerics are unchanged).
+        if attention_mask is not None and attention_mask.shape[1] == T:
+            mbase = attention_mask if attention_mask.dim() == 3 else attention_mask[:, :, None]
+            g = g * mbase.to(g.dtype)
+            beta = beta * mbase.to(beta.dtype)
+
         # Expand K heads to match V heads
         if self.num_v_heads_per_rank > self.num_k_heads_per_rank:
             rep = self.num_v_heads_per_rank // self.num_k_heads_per_rank
@@ -466,6 +511,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             initial_state=self.recurrent_state, output_final_state=True,
         )
         self.recurrent_state = final_state.detach()
+        # Persist the recurrent state into the bound cache at this batch's slots (float32).
+        if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
+            self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), final_state.detach().to(self.recurrent_state_cache.dtype))
 
         _dbg("after_delta_rule", out, _rank)
 
@@ -497,14 +545,22 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         _dbg("after_all_reduce", out, _rank)
         return out
 
-    def _forward_decode(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def _forward_decode(self, hidden_states: torch.Tensor, state_slots: torch.Tensor | None = None) -> torch.Tensor:
         """Single-token decode using cached conv_state and recurrent_state."""
         B, T, _ = hidden_states.shape
         # Reshape to [B*T, 1, H] — each token is a separate sequence for recurrent state
         N = B * T  # number of decode tokens
         hidden_states = hidden_states.reshape(N, 1, -1)
 
-        self._init_states(N, hidden_states.device, hidden_states.dtype)
+        # Gather this batch's state from the bound cache (one slot per sequence). Reading from
+        # the externally-bound cache is what carries prefill's state into decode.
+        if state_slots is not None and getattr(self, "conv_state_cache", None) is not None:
+            self._decode_slots = state_slots[:N].to(torch.long)
+            self.conv_state = self.conv_state_cache.index_select(0, self._decode_slots).to(hidden_states.dtype)
+            self.recurrent_state = self.recurrent_state_cache.index_select(0, self._decode_slots)
+        else:
+            self._decode_slots = None
+            self._init_states(N, hidden_states.device, hidden_states.dtype)
 
         # Project
         mixed_qkv = self.in_proj_qkv(hidden_states)  # [N, 1, conv_dim]
@@ -516,6 +572,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         mixed_qkv_t = mixed_qkv.squeeze(1).unsqueeze(-1)  # [N, conv_dim, 1]
         conv_input = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)  # [N, conv_dim, kernel_size]
         self.conv_state.copy_(conv_input[:, :, 1:])  # shift state
+        # Write the updated conv window back into the bound cache at this batch's slots.
+        if self._decode_slots is not None:
+            self.conv_state_cache.index_copy_(0, self._decode_slots, self.conv_state.to(self.conv_state_cache.dtype))
         # Depthwise conv: weight is [conv_dim, 1, kernel_size]
         weight = self.conv1d.weight.squeeze(1)  # [conv_dim, kernel_size]
         conv_out = (conv_input * weight.unsqueeze(0)).sum(dim=-1)  # [N, conv_dim]
@@ -556,6 +615,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         kv_mem = (self.recurrent_state * k_f.unsqueeze(-1)).sum(dim=-2)
         delta = (v_f - kv_mem) * b_f.unsqueeze(-1)
         self.recurrent_state = self.recurrent_state + k_f.unsqueeze(-1) * delta.unsqueeze(-2)
+        # Write the updated recurrent state back into the bound cache (float32).
+        if self._decode_slots is not None:
+            self.recurrent_state_cache.index_copy_(0, self._decode_slots, self.recurrent_state.to(self.recurrent_state_cache.dtype))
         out = (self.recurrent_state * q_f.unsqueeze(-1)).sum(dim=-2)
         out = out.to(hidden_states.dtype)
 
@@ -753,10 +815,12 @@ class Qwen3_5MoeAttention(nn.Module):
         position_indices_for_put = position_indices.repeat(self.num_key_value_heads_per_rank)
 
         self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put), k_flat,
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+            k_flat.to(self.k_cache.dtype),
         )
         self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put), v_flat,
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+            v_flat.to(self.v_cache.dtype),
         )
 
         if kv_segment_size:
@@ -1210,10 +1274,27 @@ class Qwen3_5MoeExperts(nn.Module):
             num_tokens * self.num_experts_per_token / self.ep_degree / self.block_size
         )
 
+        # moe_cte indexes hidden_states via block-aligned token_position_to_id, which can
+        # reference positions up to block_size beyond num_tokens for short sequences. Pad
+        # hidden_states to a block-aligned length (zero rows are skipped via skip_token) so
+        # the kernel's indexing stays in-bounds, then slice the output back to num_tokens.
+        # HF's MoE gathers per-expert tokens and needs no padding; this is a Neuron-kernel
+        # accommodation that produces HF-equivalent output for the real tokens.
+        moe_padded_tokens = num_static_block * self.block_size
+        moe_hidden = hidden_states
+        if num_tokens < moe_padded_tokens:
+            pad_rows = moe_padded_tokens - num_tokens
+            moe_hidden = torch.cat(
+                [hidden_states,
+                 torch.zeros(pad_rows, hidden_states.shape[1],
+                             dtype=hidden_states.dtype, device=hidden_states.device)],
+                dim=0,
+            )
+
         routed_output = NF.moe_cte(
             implementation=MoECTEImplementation.shard_on_block,
             conditions=conditions,
-            hidden_states=hidden_states,
+            hidden_states=moe_hidden,
             expert_affinities_masked=expert_affinities_masked,
             gate_up_proj_weight=self.gate_up_proj_weight.reshape(
                 self.num_local_experts,
@@ -1232,6 +1313,9 @@ class Qwen3_5MoeExperts(nn.Module):
             compute_dtype=nl.bfloat16,
             num_static_block=num_static_block,
         )
+        # Slice back to the real token count if we padded for the kernel
+        if routed_output.shape[0] > num_tokens:
+            routed_output = routed_output[:num_tokens]
 
         # All-reduce routed output (each rank computed its local experts, sum to get full result)
         if self.moe_group.world_size > 1:
@@ -1305,12 +1389,21 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         attn_metadata: object | None = None,
         rank: torch.Tensor | None = None,
         is_decode: bool = False,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # Self Attention / Linear Attention (all ranks have full T, no SP)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
         if self.layer_type == "linear_attention":
-            hidden_states = self.linear_attn(hidden_states, is_decode=is_decode)
+            state_slots = None
+            if attn_metadata is not None:
+                la_meta = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn")
+                if la_meta is not None:
+                    state_slots = la_meta.get("state_slots")
+            hidden_states = self.linear_attn(
+                hidden_states, is_decode=is_decode,
+                attention_mask=attention_mask, state_slots=state_slots,
+            )
         else:
             hidden_states = self.self_attn(
                 hidden_states=hidden_states,
@@ -1386,6 +1479,7 @@ class Qwen3_5MoeModel(nn.Module):
         attn_metadata: object | None = None,
         rank: torch.Tensor | None = None,
         inputs_embeds: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         first_layer_name = next(iter(attn_metadata))
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
@@ -1405,6 +1499,21 @@ class Qwen3_5MoeModel(nn.Module):
             positions, device=hidden_states.device, dtype=hidden_states.dtype
         )
 
+        # Derive the DeltaNet padding mask from positions (prefill only), INSIDE the graph so
+        # it is not a new model input (warmup and real inference share the input signature).
+        # Prefill positions are [0,1,...,k-1, 0,0,...]; index 0 is the only real token with
+        # position 0. Real = (positions > 0) OR (index == 0). We build the index-0 marker with
+        # F.pad(ones(1)) instead of `arange == 0` — the latter lowers to an iota/identity
+        # pattern that trips neuronx-cc ("Unexpected identity matrix type").
+        delta_mask = attention_mask
+        if is_prefill and delta_mask is None:
+            _pos_flat = positions.reshape(-1)
+            _T = _pos_flat.shape[0]
+            _idx0 = torch.nn.functional.pad(
+                torch.ones(1, device=_pos_flat.device, dtype=torch.float32), (0, _T - 1)
+            )  # [1, 0, 0, ..., 0]
+            delta_mask = torch.maximum((_pos_flat > 0).to(torch.float32), _idx0).view(1, -1)
+
         for decoder_layer in self.layers:
             hidden_states = decoder_layer(
                 hidden_states,
@@ -1413,6 +1522,7 @@ class Qwen3_5MoeModel(nn.Module):
                 attn_metadata=attn_metadata,
                 rank=rank,
                 is_decode=not is_prefill,
+                attention_mask=delta_mask,
             )
 
         hidden_states = self.norm(hidden_states)
@@ -1527,6 +1637,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
         hidden_states = self.model(
             input_ids, positions, attn_metadata=attn_metadata, rank=rank,
+            attention_mask=kwargs.get("attention_mask"),
         )
 
         hidden_states_for_logits = torch.index_select(
@@ -1582,6 +1693,32 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 )
             )
         return KVSpec(layers=layers)
+
+    def get_deltanet_state_spec(self):
+        """State-cache spec for the Gated DeltaNet (linear-attention) layers.
+
+        These layers carry a recurrent state + causal-conv window state that must persist
+        across the prefill and decode graphs. Returned separately from get_kv_spec (which
+        covers only softmax-attention K/V blocks) so the runner can allocate a MambaSpec-style
+        state cache for them.
+        """
+        layers = []
+        for i, layer in enumerate(self.model.layers):
+            if getattr(layer, "linear_attn", None) is None:
+                continue
+            la = layer.linear_attn
+            layers.append(
+                DeltaNetStateLayerSpec(
+                    name=f"layers.{i}.linear_attn",
+                    conv_dim=la.conv_dim_per_rank,
+                    conv_state_len=la.conv_kernel_size - 1,
+                    num_v_heads=la.num_v_heads_per_rank,
+                    head_k_dim=la.head_k_dim,
+                    head_v_dim=la.head_v_dim,
+                    dtype=self.config.torch_dtype,
+                )
+            )
+        return DeltaNetStateSpec(layers=layers)
 
     def bind_kv_cache(self, kv_caches: dict[str, list[torch.Tensor]]):
         for i, layer in enumerate(self.model.layers):
