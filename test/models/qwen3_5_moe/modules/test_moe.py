@@ -29,14 +29,33 @@ MODEL_PATH = "/kaena/models/Qwen3.5-397B-A17B"
 
 
 class MoEWrapper(nn.Module):
-    """Wraps decoder layer's MLP (MoE) — applies post_attention_layernorm + MoE."""
-    def __init__(self, layer):
+    """Wraps decoder layer's MLP (MoE) — applies post_attention_layernorm + MoE.
+
+    Optional real_len/pad_len reproduce the runner's padded prefill: the input is padded to
+    pad_len with zeros and positions are padded with 0 (so the MoE's padding_mask excludes the
+    pad tokens), exactly like run_4L. Left as None (default) => unpadded, positions=arange(T)."""
+    def __init__(self, layer, real_len=None, pad_len=None):
         super().__init__()
         self.mlp = layer.mlp
         self.rank = dist.get_rank()
+        self.real_len = real_len
+        self.pad_len = pad_len
 
     def forward(self, hidden_states):
-        positions = torch.arange(hidden_states.shape[0], device=hidden_states.device)
+        T = hidden_states.shape[0]
+        real = self.real_len if self.real_len is not None else T
+        if self.pad_len is not None and T < self.pad_len:
+            pad = torch.zeros(self.pad_len - T, hidden_states.shape[1],
+                              dtype=hidden_states.dtype, device=hidden_states.device)
+            hidden_states = torch.cat([hidden_states, pad], dim=0)
+        if self.pad_len is not None:
+            # positions padded with 0 (runner behavior) so argmax(positions)=last real index.
+            positions = torch.nn.functional.pad(
+                torch.arange(real, device=hidden_states.device),
+                (0, hidden_states.shape[0] - real),
+            )
+        else:
+            positions = torch.arange(hidden_states.shape[0], device=hidden_states.device)
         rank = torch.tensor(self.rank, device=hidden_states.device)
         return self.mlp(hidden_states, positions=positions, is_decode=False, rank=rank)
 
@@ -205,15 +224,19 @@ if __name__ == "__main__":
 @pytest.mark.parametrize("layer_idx", [0, 1, 2])
 @pytest.mark.usefixtures("dist_cleanup")
 def test_moe_real_inputs(world_size, layer_idx):
-    """MoE with real inputs dumped from 3-layer test."""
+    """MoE with real inputs from the latest 4-layer prefill GPU dump."""
     dt = torch.bfloat16
-    debug_dir = "/home/hnchn/debug_tensors"
-    input_path = os.path.join(debug_dir, f"hf_moe_input_layer{layer_idx}.pt")
+    # Latest dump: layer{i}_post_attn_norm_input is the PRE-norm MoE input (post_attn_norm is
+    # applied by both HF (post_attention_layernorm) and Neuron (inside the experts) below).
+    gpu_dumps = "/home/hnchn/debug_tensors/gpu_dumps_decode/gpu/prefill_states"
+    input_path = os.path.join(gpu_dumps, f"layer{layer_idx}_post_attn_norm_input.pt")
 
     if not os.path.exists(input_path):
-        pytest.skip(f"Run test_3layers_neuron first to dump MoE inputs (missing {input_path})")
+        pytest.skip(f"Latest GPU prefill dump not found (missing {input_path})")
 
-    x = torch.load(input_path)  # [1, 8, 4096] bf16
+    x = torch.load(input_path)  # [1, real_len, 4096] bf16 (pre-norm MoE input)
+    if x.dim() == 2:
+        x = x.unsqueeze(0)
     print(f"\n  Layer {layer_idx} MoE input: shape={list(x.shape)} max={x.float().abs().max():.6f}", flush=True)
 
     # HF reference
@@ -273,7 +296,7 @@ def test_moe_real_inputs(world_size, layer_idx):
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
         layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
-        wrapped = MoEWrapper(layer)
+        wrapped = MoEWrapper(layer, real_len=x.shape[1], pad_len=256)  # pad like run_4L
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
@@ -281,10 +304,13 @@ def test_moe_real_inputs(world_size, layer_idx):
         executor.dispatch(x.squeeze(0).to(dt))
         outputs = executor.collect()
 
-        our_out = outputs[0].unsqueeze(0)
+        our_out = outputs[0][:x.shape[1]].unsqueeze(0)  # slice padded output back to real tokens
         diff = (our_out.float() - ref_out.float()).abs()
+        gmax = ref_out.float().abs().max()
+        rel = (diff.max() / gmax).item() if gmax > 0 else float("inf")
         print(f"  Our MoE out: max={our_out.float().abs().max():.6f}", flush=True)
-        print(f"  Diff layer{layer_idx}: max={diff.max():.6f} mean={diff.mean():.6f}", flush=True)
+        print(f"  Diff layer{layer_idx}: rel_max={rel:.4f} max={diff.max():.6f} mean={diff.mean():.6f} "
+              f"median={diff.flatten().median():.6f}", flush=True)
         assert diff.max() < 1.0, f"MoE layer{layer_idx} diff too large: {diff.max():.6f}"
     finally:
         executor.shutdown()

@@ -675,7 +675,9 @@ def test_deltanet_tp(world_size):
 def test_deltanet_vs_gpu(world_size, layer_idx):
     """Compare DeltaNet on Neuron against GPU HF reference using real intermediate inputs."""
     dt = torch.bfloat16
-    gpu_dumps = "/home/hnchn/debug_tensors/gpu_dumps"
+    # Latest dumps: real-prompt 4-layer prefill (includes per-layer input_norm_output and
+    # deltanet_output captured by the prefill hooks in gpu/run_4layer_decode.py).
+    gpu_dumps = "/home/hnchn/debug_tensors/gpu_dumps_decode/gpu/prefill_states"
 
     # Load GPU input (input_layernorm output = deltanet input)
     input_path = os.path.join(gpu_dumps, f"layer{layer_idx}_input_norm_output.pt")
@@ -713,8 +715,11 @@ def test_deltanet_vs_gpu(world_size, layer_idx):
 
         neuron_out = outputs[0].unsqueeze(0)
         diff = (neuron_out.float() - gpu_output.float()).abs()
+        gmax = gpu_output.float().abs().max()
+        rel = (diff.max() / gmax).item() if gmax > 0 else float("inf")
         print(f"  Neuron out: shape={list(neuron_out.shape)} max={neuron_out.float().abs().max():.6f}")
-        print(f"  Diff (Neuron vs GPU): max={diff.max():.6f} mean={diff.mean():.6f}")
+        print(f"  Diff (Neuron vs GPU): rel_max={rel:.4f} max={diff.max():.6f} mean={diff.mean():.6f} "
+              f"median={diff.flatten().median():.6f}")
         assert diff.max() < 1.0, f"DeltaNet layer{layer_idx} Neuron vs GPU diff too large: {diff.max():.6f}"
     finally:
         executor.shutdown()

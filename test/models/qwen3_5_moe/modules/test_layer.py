@@ -1218,6 +1218,26 @@ class PrefillDecode4LayerWrapper(nn.Module):
                     delattr(attn, "v_cache")
                 attn.register_buffer("k_cache", torch.zeros(self.num_blocks, nkh, block_size, hd, dtype=attn.dtype), persistent=False)
                 attn.register_buffer("v_cache", torch.zeros(self.num_blocks, nkh, block_size, hd, dtype=attn.dtype), persistent=False)
+            # Bind DeltaNet state caches (conv + recurrent) so prefill scatters into them and
+            # decode gathers from them — the real DeltaNetStateCacheManager.bind() mechanism.
+            # Single sequence in this test -> num_slots=1. Recurrent is float32 (accumulator).
+            if getattr(layer, "linear_attn", None) is not None:
+                la = layer.linear_attn
+                state_len = la.conv_kernel_size - 1
+                if hasattr(la, "conv_state_cache"):
+                    delattr(la, "conv_state_cache")
+                if hasattr(la, "recurrent_state_cache"):
+                    delattr(la, "recurrent_state_cache")
+                la.register_buffer(
+                    "conv_state_cache",
+                    torch.zeros(1, la.conv_dim_per_rank, state_len, dtype=la.out_proj.weight.dtype),
+                    persistent=False,
+                )
+                la.register_buffer(
+                    "recurrent_state_cache",
+                    torch.zeros(1, la.num_v_heads_per_rank, la.head_k_dim, la.head_v_dim, dtype=torch.float32),
+                    persistent=False,
+                )
 
     def _prefill(self, input_ids):
         rank = torch.tensor(self.rank, device=input_ids.device)
@@ -1228,17 +1248,27 @@ class PrefillDecode4LayerWrapper(nn.Module):
             pad = torch.zeros(pad_len - input_ids.shape[0], dtype=input_ids.dtype, device=input_ids.device)
             input_ids = torch.cat([input_ids, pad], dim=0)
         T = pad_len
-        # Padding mask: 1 for real tokens, 0 for padding
-        attention_mask = torch.zeros(1, T, dtype=torch.int32, device=input_ids.device)
-        attention_mask[:, :real_len] = 1
-
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)  # [T, hidden], no SP
-        positions = torch.arange(T, device=input_ids.device, dtype=torch.int32)
+        # Positions padded with 0 in the padding region — SAME as the model runner
+        # (run_4L appends 0 for both input_ids and positions).
+        positions = torch.nn.functional.pad(
+            torch.arange(real_len, device=input_ids.device, dtype=torch.int32), (0, T - real_len)
+        )  # [0,1,...,real_len-1, 0,0,...,0]
         position_embeddings = self.rotary_emb(positions, device=hidden.device, dtype=hidden.dtype)
+        # Derive the DeltaNet padding mask from positions EXACTLY as Qwen3_5MoeModel.forward:
+        # real = (positions > 0) OR (index == 0). idx0 marker via F.pad(ones(1)) (not arange==0).
+        _pos_flat = positions.reshape(-1)
+        _idx0 = torch.nn.functional.pad(
+            torch.ones(1, device=_pos_flat.device, dtype=torch.float32), (0, T - 1)
+        )
+        attention_mask = torch.maximum((_pos_flat > 0).to(torch.float32), _idx0).view(1, -1)
 
         attn_metadata = {
             "layers.3.self_attn": {
-                "slot_mapping": positions.long(),
+                # slot_mapping must be distinct per token (write each token to its own KV slot).
+                # It is decoupled from `positions` (which is padded with 0) — otherwise every
+                # padding token would map to slot 0 and clobber real token 0's KV.
+                "slot_mapping": torch.arange(T, device=input_ids.device, dtype=torch.long),
                 "block_size": self.block_size,
                 "block_table_tensor": torch.arange(self.num_blocks, device=input_ids.device, dtype=torch.int32).unsqueeze(0),
                 "max_query_len": T,
@@ -1247,6 +1277,11 @@ class PrefillDecode4LayerWrapper(nn.Module):
                 "kv_segment_size": None,
             }
         }
+        # DeltaNet state-cache slots (layers 0-2). Single sequence -> slot 0. Prefill starts
+        # from zeros and scatters the final conv/recurrent state into the cache at this slot.
+        state_slots = torch.zeros(1, dtype=torch.int32, device=input_ids.device)
+        for _i in range(3):
+            attn_metadata[f"layers.{_i}.linear_attn"] = {"state_slots": state_slots}
 
         all_hidden = []
         for layer in self.layers:
@@ -1265,10 +1300,11 @@ class PrefillDecode4LayerWrapper(nn.Module):
         next_token = logits.argmax(dim=-1)      # [1]
         next_embed = self.embed_tokens(next_token, scatter_tokens=False, rank=rank)  # [1, hidden]
 
-        # Capture states for comparison (layers 0-2 DeltaNet, layer 3 KV cache)
-        c0, r0 = self.layers[0].linear_attn.conv_state, self.layers[0].linear_attn.recurrent_state
-        c1, r1 = self.layers[1].linear_attn.conv_state, self.layers[1].linear_attn.recurrent_state
-        c2, r2 = self.layers[2].linear_attn.conv_state, self.layers[2].linear_attn.recurrent_state
+        # Capture states for comparison (layers 0-2 DeltaNet, layer 3 KV cache).
+        # Read from the bound state cache (slot 0) — that's where prefill scattered the state.
+        c0, r0 = self.layers[0].linear_attn.conv_state_cache, self.layers[0].linear_attn.recurrent_state_cache
+        c1, r1 = self.layers[1].linear_attn.conv_state_cache, self.layers[1].linear_attn.recurrent_state_cache
+        c2, r2 = self.layers[2].linear_attn.conv_state_cache, self.layers[2].linear_attn.recurrent_state_cache
         kc3, vc3 = self.layers[3].self_attn.k_cache, self.layers[3].self_attn.v_cache
         return stacked, next_embed, next_token, c0, r0, c1, r1, c2, r2, kc3, vc3
 
@@ -1289,6 +1325,13 @@ class PrefillDecode4LayerWrapper(nn.Module):
                 "cached_seq_len": (torch.tensor([[self.prefill_len]], dtype=torch.int32, device=hidden_states.device) + step_offset.to(torch.int32)),
             }
         }
+        # DeltaNet state-cache slots (layers 0-2). Single sequence -> slot 0. Decode gathers
+        # the state carried from prefill and scatters the update back in-place each step.
+        N = hidden_states.shape[0]
+        state_slots = torch.arange(N, dtype=torch.int32, device=hidden_states.device)
+        for _i in range(3):
+            attn_metadata[f"layers.{_i}.linear_attn"] = {"state_slots": state_slots}
+
         all_hidden = []
         for layer in self.layers:
             hidden_states = layer(
@@ -1307,6 +1350,198 @@ class PrefillDecode4LayerWrapper(nn.Module):
         if is_prefill:
             return self._prefill(input_tensor)
         return self._decode(input_tensor, step_offset)
+
+
+class SingleLayerPrefillWrapper(nn.Module):
+    """Runs ONLY layer 0 prefill on the real prompt (same input/pad/mask as the 4-layer
+    prefill_decode test), exposing the DeltaNet-output and MoE-output sublayers so each can
+    be compared against GPU HF (layer0_deltanet_output / layer0_moe_output). Replicates
+    Qwen3_5MoeDecoderLayer.forward op-for-op, calling the SAME submodules."""
+    def __init__(self, layer, config, prefill_len, embed_tokens, pad_len=256):
+        super().__init__()
+        self.layer = layer
+        self.rank = dist.get_rank()
+        self.prefill_len = prefill_len
+        self.pad_len = pad_len
+        self.rotary_emb = Qwen3_5MoeRotaryEmbedding(config)
+        self.embed_tokens = embed_tokens
+        la = layer.linear_attn
+        state_len = la.conv_kernel_size - 1
+        la.register_buffer(
+            "conv_state_cache",
+            torch.zeros(1, la.conv_dim_per_rank, state_len, dtype=la.out_proj.weight.dtype),
+            persistent=False,
+        )
+        la.register_buffer(
+            "recurrent_state_cache",
+            torch.zeros(1, la.num_v_heads_per_rank, la.head_k_dim, la.head_v_dim, dtype=torch.float32),
+            persistent=False,
+        )
+        # Debug buffer to expose the FULL [pad_len, num_experts] router affinities.
+        ne = layer.mlp.experts.total_num_experts
+        layer.mlp.experts.register_buffer(
+            "_router_debug", torch.zeros(pad_len, ne, dtype=torch.float32), persistent=False
+        )
+        layer.mlp.experts.register_buffer(
+            "_router_logits_debug", torch.zeros(pad_len, ne, dtype=torch.bfloat16), persistent=False
+        )
+
+    def forward(self, input_ids):
+        rank = torch.tensor(self.rank, device=input_ids.device)
+        real_len = self.prefill_len
+        T = self.pad_len
+        if input_ids.shape[0] < T:
+            pad = torch.zeros(T - input_ids.shape[0], dtype=input_ids.dtype, device=input_ids.device)
+            input_ids = torch.cat([input_ids, pad], dim=0)
+        hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)  # [T, hidden]
+        # Positions padded with 0 + mask derived from positions — SAME as the model runner.
+        positions = torch.nn.functional.pad(
+            torch.arange(real_len, device=input_ids.device, dtype=torch.int32), (0, T - real_len)
+        )
+        position_embeddings = self.rotary_emb(positions, device=hidden.device, dtype=hidden.dtype)
+        _pos = positions.reshape(-1)
+        _idx0 = torch.nn.functional.pad(
+            torch.ones(1, device=_pos.device, dtype=torch.float32), (0, T - 1)
+        )
+        attention_mask = torch.maximum((_pos > 0).to(torch.float32), _idx0).view(1, -1)
+        state_slots = torch.zeros(1, dtype=torch.int32, device=input_ids.device)
+
+        # === Replicate Qwen3_5MoeDecoderLayer.forward (linear_attention) op-for-op ===
+        layer_input = hidden
+        residual = hidden
+        normed = self.layer.input_layernorm(hidden)
+        deltanet_out = self.layer.linear_attn(
+            normed, is_decode=False, attention_mask=attention_mask, state_slots=state_slots
+        )
+        hidden = residual + deltanet_out
+        residual = hidden
+        moe_out = self.layer.mlp(hidden, positions=positions, is_decode=False, rank=rank)
+        layer_out = residual + moe_out
+        router_aff = self.layer.mlp.experts._router_debug  # [pad_len, num_experts] full affinities
+        router_logits = self.layer.mlp.experts._router_logits_debug  # [pad_len, num_experts] raw logits
+        return layer_input, deltanet_out, moe_out, layer_out, router_aff, router_logits
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("use_padding", [True])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_1layer_prefill_sublayers_vs_gpu(world_size, use_padding):
+    """Run ONLY layer 0 prefill on the real prompt; compare Neuron's layer-input (embed),
+    DeltaNet-output, MoE-output, layer-output, and router selection against GPU HF.
+    Parametrized over use_padding to test whether padding (pad_len=256 + mask) is what
+    perturbs the DeltaNet output and flips router top-k selection vs no-padding (pad_len=real)."""
+    dt = torch.bfloat16
+    gpu_dumps = "/home/hnchn/debug_tensors/gpu_dumps_decode"
+    pf_dir = os.path.join(gpu_dumps, "gpu", "prefill_states")
+
+    l3_keys = torch.load(os.path.join(pf_dir, "layer3_keys.pt"))
+    prefill_len = l3_keys.shape[2]
+    _pad_len = 256 if use_padding else prefill_len
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    PROMPT = "I am gonna keep counting forever, 1 2 3 4 5 "
+    input_ids = tokenizer(PROMPT, return_tensors="pt").input_ids[0].to(torch.int32)
+    print(f"\n  Prompt: {input_ids.shape[0]} tokens (prefill_len={prefill_len}) "
+          f"pad_len={_pad_len} use_padding={use_padding}", flush=True)
+
+    def model_load():
+        rank = dist.get_rank()
+        from vllm.config import get_current_vllm_config
+        vllm_config = get_current_vllm_config()
+        vllm_config.parallel_config.enable_expert_parallel = True
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = 4
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=0).to(dt).eval()
+        _load_layer_weights_idx(layer, rank=rank, layer_idx=0)
+        embed_tokens, _, _ = _build_and_load_head(config, rank, dt)
+        wrapped = SingleLayerPrefillWrapper(
+            layer, config=config, prefill_len=prefill_len, embed_tokens=embed_tokens, pad_len=_pad_len
+        )
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    try:
+        executor.dispatch(input_ids)
+        res = executor.collect(timeout=1200)[0]
+        layer_input, deltanet_out, moe_out, layer_out, router_aff, router_logits = [t.float() for t in res]
+        rl = prefill_len
+
+        def cmp(name, neuron, gpu_file):
+            g = torch.load(os.path.join(pf_dir, gpu_file)).float()
+            g = g[0] if g.dim() == 3 else g
+            n = neuron[0] if neuron.dim() == 3 else neuron
+            n, g = n[:rl], g[:rl]
+            diff = (n - g).abs()
+            rel = (diff.max() / g.abs().max()).item() if g.abs().max() > 0 else float("inf")
+            print(f"  {name}: rel_max={rel:.4f} diff_max={diff.max():.6f} "
+                  f"mean={diff.mean():.6f} median={diff.flatten().median():.6f}", flush=True)
+
+        print(f"\n  === Layer 0 sublayer comparison (Neuron vs GPU HF) ===", flush=True)
+        cmp("layer_input(embed)", layer_input, "layer0_layer_input.pt")
+        cmp("deltanet_output   ", deltanet_out, "layer0_deltanet_output.pt")
+        cmp("moe_output        ", moe_out, "layer0_moe_output.pt")
+        cmp("layer_output      ", layer_out, "layer0_layer_output.pt")
+
+        # ---- Router comparison: expert selection + weights ----
+        # Neuron router_aff is [pad_len, num_experts] scattered (top_k renormalized, rest 0).
+        # GPU dumps router scores + indices; scatter them into [T, num_experts] to compare.
+        sc_path = os.path.join(pf_dir, "layer0_router_scores.pt")
+        idx_path = os.path.join(pf_dir, "layer0_router_indices.pt")
+        if os.path.exists(sc_path) and os.path.exists(idx_path):
+            g_scores = torch.load(sc_path).float()
+            g_indices = torch.load(idx_path).long()
+            if g_scores.dim() == 3:
+                g_scores, g_indices = g_scores[0], g_indices[0]   # [T, top_k]
+            ne = router_aff.shape[-1]
+            g_aff = torch.zeros(g_scores.shape[0], ne)
+            g_aff.scatter_(1, g_indices, g_scores)                # [T, num_experts]
+            n_aff = router_aff[:rl]
+            g_aff = g_aff[:rl]
+            # Expert-selection agreement: do the top_k nonzero sets match per token?
+            n_sel = (n_aff > 0)
+            g_sel = (g_aff > 0)
+            match_per_token = (n_sel == g_sel).all(dim=1)
+            sel_match = match_per_token.float().mean().item()
+            aff_diff = (n_aff - g_aff).abs()
+            print(f"\n  === Layer 0 ROUTER comparison (Neuron vs GPU HF) ===", flush=True)
+            print(f"  expert-selection match: {sel_match*100:.1f}% of tokens "
+                  f"({int(match_per_token.sum())}/{rl})", flush=True)
+            print(f"  affinity: rel_max={ (aff_diff.max()/g_aff.abs().max()).item():.4f} "
+                  f"diff_max={aff_diff.max():.6f} mean={aff_diff.mean():.6f}", flush=True)
+            # Detail each mismatched token: which experts differ + the affinity each side gives
+            # to the union of experts, to reveal whether the flip is a borderline top-k tie.
+            mism = (~match_per_token).nonzero().flatten().tolist()
+            for t in mism:
+                n_e = sorted(n_aff[t].nonzero().flatten().tolist())
+                g_e = sorted(g_indices[t].tolist())
+                union = sorted(set(n_e) | set(g_e))
+                n_vals = [round(n_aff[t][e].item(), 4) for e in union]
+                g_vals = [round(g_aff[t][e].item(), 4) for e in union]
+                print(f"    token {t}: experts(union)={union}", flush=True)
+                print(f"      Neuron sel={n_e} aff={n_vals}", flush=True)
+                print(f"      GPU    sel={g_e} aff={g_vals}", flush=True)
+
+            # Raw pre-softmax gate LOGITS comparison (the true routing signal, no renorm artifact).
+            lg_path = os.path.join(pf_dir, "layer0_router_logits.pt")
+            if os.path.exists(lg_path):
+                g_logits = torch.load(lg_path).float()
+                g_logits = g_logits[0] if g_logits.dim() == 3 else g_logits  # [T, num_experts]
+                n_logits = router_logits[:rl]
+                g_logits = g_logits[:rl]
+                ldiff = (n_logits - g_logits).abs()
+                print(f"  router LOGITS: rel_max={(ldiff.max()/g_logits.abs().max()).item():.4f} "
+                      f"diff_max={ldiff.max():.6f} mean={ldiff.mean():.6f}", flush=True)
+                for t in mism:
+                    for e in union:
+                        print(f"    token {t} expert {e}: logit Neuron={n_logits[t][e]:.5f} "
+                              f"GPU={g_logits[t][e]:.5f} diff={abs(n_logits[t][e]-g_logits[t][e]):.6f}", flush=True)
+        else:
+            print(f"\n  (router dumps not found — rerun GPU with router capture)", flush=True)
+    finally:
+        executor.shutdown()
 
 
 @pytest.mark.parametrize("world_size", [64])
@@ -1387,24 +1622,104 @@ def test_4layers_prefill_decode_vs_gpu(world_size):
         # ---- Phase 1: Prefill ----
         zero_off = torch.tensor([0], dtype=torch.long)
         executor.dispatch(input_ids, zero_off, True)
-        pf = executor.collect(timeout=1200)[0]
+        pf_all = executor.collect(timeout=1200)   # list indexed by rank
+        pf = pf_all[0]
         pf_stacked, pf_next_embed, pf_next_token = pf[0], pf[1], pf[2]
         pf_states = pf[3:]  # c0,r0,c1,r1,c2,r2,kc3,vc3
-        print(f"\n  === Prefill state comparison (Neuron vs GPU) ===", flush=True)
-        # DeltaNet conv/recurrent states for layers 0-2
+        world = len(pf_all)
+        print(f"\n  === Prefill state comparison (Neuron vs GPU, all {world} ranks) ===", flush=True)
+        # DeltaNet conv/recurrent states for layers 0-2. Each rank holds its own TP shard;
+        # shard the GPU full state to each rank using the SAME slicing as the injection path,
+        # then report the worst (max) and mean rel_max across all ranks.
         for li in range(3):
-            conv = pf_states[li * 2].float()
-            rec = pf_states[li * 2 + 1].float()
-            g_conv_full = gpu_prefill[f"layer{li}_conv_states"][:, :, 1:].float()   # trim 4->3
-            g_rec_full = gpu_prefill[f"layer{li}_recurrent_states"].float()
-            # Shard GPU state to this rank (rank 0 view only for print)
-            print(f"  Layer {li}: conv shape={list(conv.shape)} rec shape={list(rec.shape)} "
-                  f"| GPU conv={list(g_conv_full.shape)} rec={list(g_rec_full.shape)}", flush=True)
-        kc3 = pf_states[6].float()
-        print(f"  Layer 3: k_cache shape={list(kc3.shape)}", flush=True)
-        print(f"  Prefill next_token={int(pf_next_token.reshape(-1)[0].item())}", flush=True)
+            g_conv_full = gpu_prefill[f"layer{li}_conv_states"][:, :, 1:].float()   # [1, conv_dim, state_len]
+            g_rec_full = gpu_prefill[f"layer{li}_recurrent_states"].float()          # [1, n_v, hkd, hvd]
+            # Dims from shapes (matches DeltaNet TP sharding)
+            n_v = g_rec_full.shape[1]
+            hkd = g_rec_full.shape[2]
+            hvd = g_rec_full.shape[3]
+            conv_dim_full = g_conv_full.shape[1]
+            value_dim = n_v * hvd
+            key_dim = (conv_dim_full - value_dim) // 2
+            num_k_heads = key_dim // hkd
+            nvh_pr = n_v // world
+            vdim_pr = value_dim // world
+            q_full = g_conv_full[:, :key_dim, :]
+            k_full = g_conv_full[:, key_dim:key_dim * 2, :]
+            v_full = g_conv_full[:, key_dim * 2:, :]
 
-        # ---- Phase 2: Decode ----
+            conv_rels, rec_rels = [], []
+            conv_worst = (-1.0, -1)  # (rel, rank)
+            rec_worst = (-1.0, -1)
+            for r in range(world):
+                conv = pf_all[r][3 + li * 2].float()
+                rec = pf_all[r][3 + li * 2 + 1].float()
+                k_head_idx = r * num_k_heads // n_v
+                q_shard = q_full[:, k_head_idx * hkd:(k_head_idx + 1) * hkd, :]
+                k_shard = k_full[:, k_head_idx * hkd:(k_head_idx + 1) * hkd, :]
+                v_start = r * vdim_pr
+                v_shard = v_full[:, v_start:v_start + vdim_pr, :]
+                g_conv_shard = torch.cat([q_shard, k_shard, v_shard], dim=1)
+                v_head_start = r * nvh_pr
+                g_rec_shard = g_rec_full[:, v_head_start:v_head_start + nvh_pr, :, :]
+
+                c_rel = ((conv - g_conv_shard).abs().max() / g_conv_shard.abs().max()).item() if g_conv_shard.abs().max() > 0 else float("inf")
+                r_rel = ((rec - g_rec_shard).abs().max() / g_rec_shard.abs().max()).item() if g_rec_shard.abs().max() > 0 else float("inf")
+                conv_rels.append(c_rel)
+                rec_rels.append(r_rel)
+                if c_rel > conv_worst[0]:
+                    conv_worst = (c_rel, r)
+                if r_rel > rec_worst[0]:
+                    rec_worst = (r_rel, r)
+            import statistics as _st
+            print(f"  Layer {li}: conv rel_max: worst={conv_worst[0]:.4f}(rank{conv_worst[1]}) mean={_st.mean(conv_rels):.4f} "
+                  f"| rec rel_max: worst={rec_worst[0]:.4f}(rank{rec_worst[1]}) mean={_st.mean(rec_rels):.4f}", flush=True)
+        # Layer 3 (full attention) KV cache. Rank 0 maps to GPU kv-head 0; real tokens
+        # 0..prefill_len-1 live in block 0. Compare rank 0's shard against GPU kv-head 0.
+        kc3 = pf_all[0][3 + 6].float()   # [num_blocks, nkh_pr, block_size, head_dim]
+        vc3 = pf_all[0][3 + 7].float()
+        g_keys = gpu_prefill["layer3_keys"].float()      # [1, num_kv_heads, seq, head_dim]
+        g_vals = gpu_prefill["layer3_values"].float()
+        _rl = prefill_len
+        k_neuron = kc3[0, 0, :_rl, :]
+        v_neuron = vc3[0, 0, :_rl, :]
+        k_gpu = g_keys[0, 0, :_rl, :]
+        v_gpu = g_vals[0, 0, :_rl, :]
+        k_rel = ((k_neuron - k_gpu).abs().max() / k_gpu.abs().max()).item() if k_gpu.abs().max() > 0 else float("inf")
+        v_rel = ((v_neuron - v_gpu).abs().max() / v_gpu.abs().max()).item() if v_gpu.abs().max() > 0 else float("inf")
+        print(f"  Layer 3 KV (rank0, head0): k rel_max={k_rel:.4f} v rel_max={v_rel:.4f} "
+              f"| k_cache shape={list(kc3.shape)}", flush=True)
+        _our_pf_tok = int(pf_next_token.reshape(-1)[0].item())
+        _gpu_pf_logits_path = os.path.join(gpu_dumps, "gpu", "prefill_last_logits.pt")
+        if os.path.exists(_gpu_pf_logits_path):
+            _gpu_pf_tok = int(torch.load(_gpu_pf_logits_path).float().argmax().item())
+            _m = "MATCH" if _our_pf_tok == _gpu_pf_tok else "MISMATCH"
+            print(f"  Prefill token: Neuron={_our_pf_tok} GPU={_gpu_pf_tok} {_m}", flush=True)
+        else:
+            print(f"  Prefill next_token={_our_pf_tok}", flush=True)
+
+        # ---- Per-layer prefill OUTPUT comparison (Neuron vs GPU HF) ----
+        # pf_stacked[i] is layer i's full residual-stream output [T_pad, hidden] (all ranks
+        # identical after all_reduce). GPU dumped layer{i}_layer_output on REAL tokens only.
+        # Compare the real-token slice. This localizes which layer's output first diverges.
+        print(f"\n  === Prefill per-layer OUTPUT comparison (Neuron vs GPU HF) ===", flush=True)
+        pf_dir = os.path.join(gpu_dumps, "gpu", "prefill_states")
+        for li in range(num_layers):
+            lo_path = os.path.join(pf_dir, f"layer{li}_layer_output.pt")
+            if not os.path.exists(lo_path):
+                continue
+            g_out = torch.load(lo_path).float()
+            g_out = g_out[0] if g_out.dim() == 3 else g_out         # [real_len, hidden]
+            rl = g_out.shape[0]
+            n_out = pf_stacked[li][:rl].float()                     # [real_len, hidden]
+            diff = (n_out - g_out).abs()
+            rel = (diff.max() / g_out.abs().max()).item() if g_out.abs().max() > 0 else float("inf")
+            # also report the "typical" error (median) to see past massive-activation outliers
+            med = diff.flatten().median().item()
+            print(f"  Layer {li}: layer_output rel_max={rel:.4f} diff_max={diff.max():.6f} "
+                  f"mean={diff.mean():.6f} median={med:.6f}", flush=True)
+
+
         num_steps = 0
         while os.path.exists(os.path.join(gpu_dumps, "gpu", f"step{num_steps}", "layer0_input_norm_input.pt")):
             num_steps += 1
@@ -1432,7 +1747,11 @@ def test_4layers_prefill_decode_vs_gpu(world_size):
                     step_gpu_outs.append(torch.load(pan) + torch.load(moe) if os.path.exists(pan) and os.path.exists(moe) else None)
 
             our_tok = int(next_token.reshape(-1)[0].item())
-            print(f"  Step {step}: our_token={our_tok}", flush=True)
+            _gpu_lg = os.path.join(step_dir, "logits.pt")
+            _gpu_tok = int(torch.load(_gpu_lg).float().argmax().item()) if os.path.exists(_gpu_lg) else None
+            _m = ("MATCH" if _gpu_tok is not None and our_tok == _gpu_tok
+                  else ("MISMATCH" if _gpu_tok is not None else "no-ref"))
+            print(f"  Step {step}: our_token={our_tok} gpu_token={_gpu_tok} {_m}", flush=True)
             for i in range(num_layers):
                 oi = our_all[i].float()
                 if step_gpu_outs[i] is not None:

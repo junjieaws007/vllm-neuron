@@ -536,10 +536,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         out = torch.stack(normed, dim=1).reshape(B, T, self.value_dim_per_rank)
 
         _dbg("after_norm", out, _rank)
-        out = self.out_proj(out.float())
+        out = self.out_proj(out)
         _dbg("after_out_proj", out, _rank)
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
+            out = self.tp_group.all_reduce(out.float()).to(torch.bfloat16)
         else:
             out = out.to(torch.bfloat16)
         _dbg("after_all_reduce", out, _rank)
@@ -627,9 +627,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             normed.append(self.norm(out[:, h], z[:, h]))
         out = torch.stack(normed, dim=1).reshape(N, 1, self.value_dim_per_rank)
 
-        out = self.out_proj(out.float())
+        out = self.out_proj(out)
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
+            out = self.tp_group.all_reduce(out.float()).to(torch.bfloat16)
         else:
             out = out.to(torch.bfloat16)
         return out.reshape(B, T, -1)
@@ -1232,14 +1232,34 @@ class Qwen3_5MoeExperts(nn.Module):
         shared_output = self._shared_expert_forward(hidden_states)
 
         # Routed experts
-        expert_affinities = NF.router(
-            hidden_states=hidden_states,
-            router_weights=self.router_weight.T,
-            top_k=self.num_experts_per_token,
-            activation="softmax",
-            computation_dtype=torch.float32,
-            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
-        )
+        # Router matching HF op-for-op: bf16 gate linear -> fp32 softmax -> top-k -> L1 renorm
+        # -> scatter. HF's gate is a bf16 Linear (self.gate(hidden_states)), so the logits are
+        # bf16-quantized; NF.router's fp32 kernel keeps them fp32, which breaks near-tied top-k
+        # decisions differently from GPU (and NF.router's bf16 *kernel* fails neuronx-cc). This
+        # manual path reproduces HF's bf16 gate so expert selection matches GPU.
+        _E = self.router_weight.shape[0]
+        # hidden_states and router_weight are already bf16 -> F.linear is a bf16 matmul (fp32 accum).
+        router_logits = torch.nn.functional.linear(hidden_states, self.router_weight)
+        # HF order: softmax (fp32) over all experts -> top-k -> L1 renorm -> scatter.
+        router_probs = torch.nn.functional.softmax(router_logits.float(), dim=-1)
+        # Cast probs to bf16 AFTER softmax; top-k consumes it, so the compiler must materialize
+        # the bf16 quantization (it can't elide a bf16->fp32 round-trip). This reproduces GPU's
+        # near-tie collapse at the top-k boundary so the tie-break matches GPU.
+        top_idx = torch.topk(router_probs.to(torch.bfloat16), self.num_experts_per_token, dim=-1)[1]
+        # Weights: gather the fp32 probs at the selected experts and L1-renorm (GPU-fp32 weight
+        # precision; only the selection uses bf16).
+        top_probs = router_probs.gather(1, top_idx)
+        top_probs = top_probs / top_probs.sum(dim=-1, keepdim=True)
+        expert_affinities = torch.zeros(
+            hidden_states.shape[0], _E, device=hidden_states.device, dtype=torch.float32
+        ).scatter(1, top_idx, top_probs)
+
+        # Optional debug capture of the FULL [T, num_experts] router affinities (scattered,
+        # top_k renormalized) before EP-local extraction, and the raw bf16 gate logits.
+        if getattr(self, "_router_debug", None) is not None:
+            self._router_debug.copy_(expert_affinities)
+        if getattr(self, "_router_logits_debug", None) is not None:
+            self._router_logits_debug.copy_(router_logits)
 
         # No all_gather needed: all ranks have full T tokens (no SP for DeltaNet)
         if self.ep_degree > 1:
@@ -1254,6 +1274,18 @@ class Qwen3_5MoeExperts(nn.Module):
                 expert_affinities, local_expert_indices
             )
 
+        # Padding mask (True = real token, False = padding), derived from positions.
+        # Prefill positions are [0,1,...,k-1, 0,0,...], so argmax gives the last real index.
+        # Without this, the identical padding tokens (all embed(token 0)) route to the same
+        # experts, overflow the fixed blockwise capacity, and displace real tokens — corrupting
+        # the real-token MoE output. Excluding them matches HF (which gathers only real tokens).
+        # Same pattern as gpt_oss's MoE.
+        padding_mask = None
+        if positions is not None:
+            last_real_idx = torch.argmax(positions)
+            token_indices = torch.arange(positions.shape[0], device=positions.device)
+            padding_mask = token_indices <= last_real_idx
+
         (
             expert_affinities_masked,
             token_position_to_id,
@@ -1266,7 +1298,7 @@ class Qwen3_5MoeExperts(nn.Module):
             block_size=self.block_size,
             moe_group=self.ep_tp_group,
             tp_degree=self.tp_degree,
-            padding_mask=None,
+            padding_mask=padding_mask,
         )
 
         num_tokens = hidden_states.shape[0]
