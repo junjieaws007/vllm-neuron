@@ -1,0 +1,338 @@
+"""MoE isolation deep-dive.
+
+Feeds GPU's real MoE input (layer{i}_post_attn_norm_input, the PRE-norm MoE input) into the
+Neuron MoE (layer.mlp), padded to pad_len (padding rows = ZEROS, masked out via positions->
+padding_mask), and compares:
+  - moe_output   vs GPU dump layer{i}_moe_output.pt          (full MoE: routed + shared)
+  - router logits/affinity/selection vs GPU router dumps      (isolates routing)
+All comparisons print rel_max, max_abs_diff, mean, AND the actual Neuron/GPU values at the
+max-diff element (per logs/RESULTS_LOG conventions).
+
+NOTE on compilation: the isolated-MoE graph (RMSNorm + EP all_reduce with no preceding graph)
+may trip neuronx-cc (_rsqrt LowerToSendRecv). If so, this file is the place to iterate on a
+minimal workaround (e.g. a preceding op, or feeding post-norm input and bypassing the internal
+RMSNorm) without touching the cluttered test_moe.py.
+"""
+import pytest
+import torch
+import torch.nn as nn
+import torch.distributed as dist
+import sys
+import os
+
+sys.path.insert(0, "/home/hnchn/private-vllm-neuron")
+sys.path.insert(0, os.path.dirname(__file__))
+
+from transformers import AutoConfig
+from vllm_neuron.model.qwen3_5_moe.model_bf16 import Qwen3_5MoeDecoderLayer
+from vllm_neuron.model.qwen3_5_moe.config import Qwen3_5MoeConfig
+from vllm_neuron.model.neuron_config import NeuronConfig
+from vllm_neuron.utils.executor import MPExecutor
+from test_moe import _load_moe_weights, MODEL_PATH
+
+GPU_DUMPS = "/home/hnchn/debug_tensors/gpu_dumps_decode/gpu/prefill_states"
+
+
+class MoEIsolationWrapper(nn.Module):
+    """Runs ONLY layer.mlp on a given pre-norm MoE input, padded to pad_len with zeros.
+
+    Exposes moe_output + router affinities/logits (fp32 debug buffers) for GPU comparison.
+    positions = [0,1,...,real_len-1, 0,0,...] so the MoE's padding_mask (argmax(positions))
+    excludes the padding rows.
+    """
+    def __init__(self, layer, real_len, pad_len, num_experts, aff_probe_scale=None):
+        super().__init__()
+        self.mlp = layer.mlp
+        # WORKAROUND for neuronx-cc _rsqrt LowerToSendRecv bug on the isolated-MoE graph:
+        # bypass the MoE's internal RMSNorm (feed the already-normed input, post_attn_norm_output).
+        # post_attention_layernorm lives on layer.mlp.experts (Qwen3_5MoeExperts), NOT layer.mlp.
+        self.mlp.experts.post_attention_layernorm = torch.nn.Identity()
+        self.rank = dist.get_rank()
+        self.real_len = real_len
+        self.pad_len = pad_len
+        self.mlp.experts.register_buffer(
+            "_router_debug", torch.zeros(pad_len, num_experts, dtype=torch.float32), persistent=False
+        )
+        self.mlp.experts.register_buffer(
+            "_router_logits_debug", torch.zeros(pad_len, num_experts, dtype=torch.float32), persistent=False
+        )
+        H = self.mlp.experts.hidden_size
+        self.mlp.experts.register_buffer(
+            "_shared_output_debug", torch.zeros(pad_len, H, dtype=torch.float32), persistent=False
+        )
+        self.mlp.experts.register_buffer(
+            "_routed_output_debug", torch.zeros(pad_len, H, dtype=torch.float32), persistent=False
+        )
+        self.mlp.experts.register_buffer(
+            "_aff_sum_debug", torch.zeros(pad_len, dtype=torch.float32), persistent=False
+        )
+        if aff_probe_scale is not None:
+            self.mlp.experts.register_buffer(
+                "_aff_probe_scale", torch.tensor(float(aff_probe_scale), dtype=torch.float32), persistent=False
+            )
+        nle = self.mlp.experts.num_local_experts
+        self._nle = nle
+        self.mlp.experts.register_buffer(
+            "_eam_debug", torch.zeros(pad_len * nle, dtype=torch.float32), persistent=False
+        )
+        self.mlp.experts.register_buffer(
+            "_eam_shape_debug", torch.zeros(2, dtype=torch.int32), persistent=False
+        )
+        self.mlp.experts.register_buffer(
+            "_local_expert_indices_debug", torch.zeros(nle, dtype=torch.int32), persistent=False
+        )
+        _max_blocks = 512
+        self.mlp.experts.register_buffer("_bbm_shapes_debug", torch.zeros(3, dtype=torch.int32), persistent=False)
+        self.mlp.experts.register_buffer("_block_to_expert_debug", torch.zeros(_max_blocks, dtype=torch.int32), persistent=False)
+        self.mlp.experts.register_buffer("_conditions_debug", torch.zeros(_max_blocks, dtype=torch.int32), persistent=False)
+        self.mlp.experts.register_buffer("_token_position_sample_debug", torch.zeros(4096, dtype=torch.int32), persistent=False)
+
+    def forward(self, moe_input):
+        # moe_input: [real_len, H] — GPU pre-norm MoE input (post_attn_norm_input).
+        H = moe_input.shape[1]
+        pad = torch.zeros(self.pad_len - self.real_len, H, dtype=moe_input.dtype, device=moe_input.device)
+        hidden = torch.cat([moe_input, pad], dim=0)  # [pad_len, H], padding rows = 0 (masked)
+        positions = torch.nn.functional.pad(
+            torch.arange(self.real_len, device=moe_input.device, dtype=torch.int32),
+            (0, self.pad_len - self.real_len),
+        )  # -> argmax(positions) = real_len-1 -> padding_mask excludes rows >= real_len
+        rank = torch.tensor(self.rank, device=moe_input.device)
+        moe_out = self.mlp(hidden, positions=positions, is_decode=False, rank=rank)
+        return (moe_out, self.mlp.experts._router_debug, self.mlp.experts._router_logits_debug,
+                self.mlp.experts._shared_output_debug, self.mlp.experts._routed_output_debug,
+                self.mlp.experts._aff_sum_debug,
+                self.mlp.experts._eam_debug, self.mlp.experts._eam_shape_debug,
+                self.mlp.experts._local_expert_indices_debug,
+                self.mlp.experts._bbm_shapes_debug, self.mlp.experts._block_to_expert_debug,
+                self.mlp.experts._conditions_debug, self.mlp.experts._token_position_sample_debug)
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("pad_len", [256])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_isolation(world_size, layer_idx, pad_len):
+    dt = torch.bfloat16
+
+    def _load(name):
+        p = os.path.join(GPU_DUMPS, f"layer{layer_idx}_{name}.pt")
+        if not os.path.exists(p):
+            pytest.skip(f"Missing GPU dump: {p}")
+        return torch.load(p)
+
+    x = _load("post_attn_norm_output")
+    x = (x[0] if x.dim() == 3 else x).to(dt)          # [real_len, H] — ALREADY normed (norm bypassed)
+    real_len = x.shape[0]
+    gpu_moe = _load("moe_output")
+    gpu_moe = (gpu_moe[0] if gpu_moe.dim() == 3 else gpu_moe).float()   # [real_len, H]
+    gpu_routed = _load("routed_experts_output")
+    gpu_routed = (gpu_routed[0] if gpu_routed.dim() == 3 else gpu_routed).float()  # [real_len, H] affinity-weighted
+    gpu_shared = gpu_moe - gpu_routed   # post-gate shared (moe = routed + sigmoid(gate)*shared_mlp)
+    gpu_scores = _load("router_scores").float()
+    gpu_indices = _load("router_indices").long()
+    if gpu_scores.dim() == 3:
+        gpu_scores, gpu_indices = gpu_scores[0], gpu_indices[0]
+
+    print(f"\n  === MoE isolation: layer{layer_idx} pad_len={pad_len} real_len={real_len} ===", flush=True)
+    print(f"  input max={x.float().abs().max():.6f}  GPU moe_output max={gpu_moe.abs().max():.6f}", flush=True)
+
+    def model_load():
+        rank = dist.get_rank()
+        from vllm.config import get_current_vllm_config
+        vllm_config = get_current_vllm_config()
+        vllm_config.parallel_config.enable_expert_parallel = True
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = layer_idx + 1
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
+        ne = layer.mlp.experts.total_num_experts
+        # AFFINITY-SCALE PROBE: set to 0.5 to test if moe_cte applies POST_SCALE (routed should
+        # halve vs the scale=1.0 baseline: tok0 routed|max| 0.03101). Set None to disable.
+        aff_probe_scale = None
+        wrapped = MoEIsolationWrapper(layer, real_len=real_len, pad_len=pad_len, num_experts=ne,
+                                      aff_probe_scale=aff_probe_scale)
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    try:
+        executor.dispatch(x)
+        res_all = executor.collect(timeout=1200)
+        res = res_all[0]
+        moe_out = res[0][:real_len].float()          # [real_len, H]
+        router_aff = res[1][:real_len].float()       # [real_len, E]
+        router_logits = res[2][:real_len].float()    # [real_len, E]
+        shared_out = res[3][:real_len].float()       # [real_len, H]
+        routed_out = res[4][:real_len].float()       # [real_len, H]
+        aff_sum = res[5][:real_len].float()          # [real_len] total affinity per token (expect 1.0)
+        print(f"\n  per-token TOTAL affinity into moe_cte (expect 1.0 if POST_SCALE input correct):", flush=True)
+        print(f"    aff_sum: min={aff_sum.min().item():.5f} max={aff_sum.max().item():.5f} mean={aff_sum.mean().item():.5f} "
+              f"| per-tok[:6]={[round(v,4) for v in aff_sum[:6].tolist()]}", flush=True)
+
+        # ---- build_blockwise_mapping outputs (rank 0) ----
+        bbm_shapes = [int(x) for x in res[9].tolist()]   # [block_to_expert.numel, conditions.numel, token_position_to_id.numel]
+        num_blocks = bbm_shapes[0]
+        bte = res[10]; cond = res[11]; tpti = res[12]
+        bs = bbm_shapes[2] // max(num_blocks, 1)
+        print(f"\n  === build_blockwise_mapping outputs (rank 0) ===", flush=True)
+        print(f"    shapes: block_to_expert=[{bbm_shapes[0]}] conditions=[{bbm_shapes[1]}] token_position_to_id=[{bbm_shapes[2]}] => num_blocks={num_blocks}, block_size={bs}", flush=True)
+        n_show = min(num_blocks, 512)
+        valid = int((cond[:n_show] == 1).sum())
+        print(f"    conditions: valid(=1) blocks = {valid}/{num_blocks} | conditions[:min(num_blocks,32)]={cond[:min(num_blocks,32)].tolist()}", flush=True)
+        print(f"    block_to_expert[:min(num_blocks,32)]={bte[:min(num_blocks,32)].tolist()}", flush=True)
+        # token_position_to_id: how many non -1 slots (real token assignments), and first block's contents
+        tpti_valid = int((tpti[:min(bbm_shapes[2],512)] != -1).sum())
+        print(f"    token_position_to_id: non(-1) slots in first {min(bbm_shapes[2],512)} = {tpti_valid} | first block[:min(bs,32)]={tpti[:min(bs,32)].tolist()}", flush=True)
+
+        # ---- scan ALL ranks for real-token (id<real_len) block assignments ----
+        print(f"\n  === scan all ranks for REAL tokens (id<{real_len}) in block mapping ===", flush=True)
+        real_rank = None
+        for r in range(len(res_all)):
+            tpti_r = res_all[r][12]
+            if bool((((tpti_r >= 0) & (tpti_r < real_len)).any()).item()):
+                real_rank = r
+                break
+        if real_rank is None:
+            print(f"    NO rank has real tokens in its blocks (!!) — real tokens dropped from all block mappings", flush=True)
+        else:
+            rr = res_all[real_rank]
+            sh = [int(x) for x in rr[9].tolist()]; nb = sh[0]; bsz = sh[2]//max(nb,1)
+            bte_r = rr[10]; cond_r = rr[11]; tp_r = rr[12]
+            lei_r = rr[8].tolist()
+            print(f"    first real-token rank = {real_rank} (local experts {lei_r})", flush=True)
+            print(f"    num_blocks={nb} block_size={bsz} valid(cond=1)={int((cond_r[:nb]==1).sum())} | conditions[:min(nb,32)]={cond_r[:min(nb,32)].tolist()}", flush=True)
+            print(f"    block_to_expert[:min(nb,32)]={bte_r[:min(nb,32)].tolist()}", flush=True)
+            # per block: how many real vs padding tokens
+            for b in range(min(nb, 12)):
+                blk = tp_r[b*bsz:(b+1)*bsz]
+                real_ids = blk[(blk >= 0) & (blk < real_len)].tolist()
+                pad_ct = int(((blk >= real_len)).sum())
+                print(f"    block {b} (expert local {int(bte_r[b].item())}): real_tokens={real_ids} pad_count={pad_ct}", flush=True)
+
+        # ---- expert_affinities_masked fed to moe_cte: shape + values vs GPU ----
+        eam_flat = res[6].float()
+        eam_shape = [int(x) for x in res[7].tolist()]
+        print(f"\n  === expert_affinities_masked (the tensor moe_cte consumes) ===", flush=True)
+        print(f"    shape=[{eam_shape[0]}, {eam_shape[1]}]  | T*E_local would be {pad_len}*E_local ; (T+1)*E_local would be {pad_len+1}*E_local", flush=True)
+        nle = eam_shape[0] // pad_len if pad_len > 0 else 0
+        print(f"    shape[0]/pad_len({pad_len}) = {eam_shape[0]/pad_len:.4f}  => inferred E_local={nle} "
+              f"({'clean [T*E_local]' if eam_shape[0] == pad_len*nle else 'NOT T*E_local — has extra rows'})", flush=True)
+        if nle > 0:
+            eam = eam_flat[:pad_len * nle].reshape(pad_len, nle)[:real_len]  # [real_len, nle] rank0 local experts 0..nle-1
+            nz = (eam != 0)
+            print(f"    nonzero entries (first {real_len} tokens): {int(nz.sum())} | per-token nz count[:8]={nz.sum(1)[:8].tolist()}", flush=True)
+            for t in range(min(4, real_len)):
+                idxs = nz[t].nonzero().flatten().tolist()
+                pairs = [(e, round(eam[t, e].item(), 5)) for e in idxs]
+                gi = gpu_indices[t].tolist(); gs = gpu_scores[t].tolist()
+                gpu_local = [(e, round(gs[gi.index(e)], 5)) for e in gi if 0 <= e < nle]
+                print(f"    tok{t}: eam(local_e,val)={pairs}  | GPU experts<{nle}=(e,score)={gpu_local}", flush=True)
+
+        # ---- GLOBAL mask reconstruction across ALL ranks (the careful check) ----
+        # Each rank r contributes eam[t, e] at global expert local_expert_indices_r[e].
+        n_ranks = len(res_all)
+        E_total = res_all[0][1].shape[-1]
+        nle_local = res_all[0][8].shape[0]
+        global_aff = torch.zeros(real_len, E_total)
+        for r in range(n_ranks):
+            eam_r = res_all[r][6][:pad_len * nle_local].reshape(pad_len, nle_local)[:real_len].float()
+            lei_r = res_all[r][8].long()
+            for e in range(nle_local):
+                global_aff[:, int(lei_r[e].item())] = eam_r[:, e]
+        g_aff = torch.zeros(real_len, E_total)
+        g_aff.scatter_(1, gpu_indices, gpu_scores.float())
+        nsel = (global_aff > 0); gsel = (g_aff > 0)
+        sel_match = (nsel == gsel).all(dim=1)
+        d = (global_aff - g_aff).abs()
+        dfi = d.flatten().argmax()
+        print(f"\n  === GLOBAL expert_affinities_masked reconstruction (all {n_ranks} ranks) vs GPU ===", flush=True)
+        print(f"    per-token nonzero count: mask mean={nsel.sum(1).float().mean():.2f} (expect {gpu_indices.shape[1]}) | GPU mean={gsel.sum(1).float().mean():.2f}", flush=True)
+        print(f"    selection(position) match: {sel_match.float().mean()*100:.1f}% ({int(sel_match.sum())}/{real_len})", flush=True)
+        print(f"    value diff vs GPU: max={d.max():.6f} mean={d.mean():.8f} | mask={global_aff.flatten()[dfi]:.6f} GPU={g_aff.flatten()[dfi]:.6f} @(tok={(dfi//E_total).item()},e={(dfi%E_total).item()})", flush=True)
+        print(f"    per-token mask sum[:6]={[round(v,4) for v in global_aff.sum(1)[:6].tolist()]} (expect ~1.0)", flush=True)
+        for t in range(min(3, real_len)):
+            m = sorted(global_aff[t].nonzero().flatten().tolist())
+            gi_list = gpu_indices[t].tolist()
+            g = sorted(gi_list)
+            print(f"    tok{t}: mask experts={m}", flush=True)
+            print(f"    tok{t}: GPU  experts={g}", flush=True)
+            print(f"    tok{t}: mask vals={[round(global_aff[t, e].item(),5) for e in m]}", flush=True)
+            # index gpu_scores by the expert's ORIGINAL position in gpu_indices[t] (not the sorted position)
+            print(f"    tok{t}: GPU  vals={[round(gpu_scores[t][gi_list.index(e)].item(),5) for e in g]}", flush=True)
+
+        # ---- moe_output vs GPU ----
+        diff = (moe_out - gpu_moe).abs()
+        fi = diff.flatten().argmax()
+        gmax = gpu_moe.abs().max()
+        rel = (diff.max() / gmax).item() if gmax > 0 else float("inf")
+        print(f"\n  moe_output: rel_max={rel:.4f} diff_max={diff.max():.6f} mean={diff.mean():.6f} "
+              f"median={diff.flatten().median():.6f} | Neuron={moe_out.flatten()[fi].item():.6f} "
+              f"GPU={gpu_moe.flatten()[fi].item():.6f} @flat_idx={fi.item()}/{moe_out.numel()}", flush=True)
+
+        # ---- shared vs routed breakdown at the max-diff element ----
+        H = moe_out.shape[1]
+        tok, ch = (fi // H).item(), (fi % H).item()
+        print(f"\n  === breakdown @ max-diff element (token={tok}, ch={ch}) ===", flush=True)
+        print(f"    Neuron shared={shared_out[tok, ch].item():.6f}  routed={routed_out[tok, ch].item():.6f}  "
+              f"sum={shared_out[tok, ch].item()+routed_out[tok, ch].item():.6f}  moe_out={moe_out[tok, ch].item():.6f}", flush=True)
+        print(f"    GPU    shared={gpu_shared[tok, ch].item():.6f}  routed={gpu_routed[tok, ch].item():.6f}  "
+              f"moe_out={gpu_moe[tok, ch].item():.6f}", flush=True)
+
+        # ---- ROUTED: Neuron vs GPU (element-wise) ----
+        rdiff = (routed_out - gpu_routed).abs()
+        rfi = rdiff.flatten().argmax()
+        print(f"\n  routed  vs GPU: rel_max={(rdiff.max()/gpu_routed.abs().max()).item():.4f} diff_max={rdiff.max():.6f} "
+              f"mean={rdiff.mean():.6f} | Neuron={routed_out.flatten()[rfi].item():.6f} GPU={gpu_routed.flatten()[rfi].item():.6f} "
+              f"@(tok={(rfi//H).item()},ch={(rfi%H).item()})", flush=True)
+        print(f"    @max-moe elem (tok={tok},ch={ch}): Neuron routed={routed_out[tok,ch].item():.6f} GPU routed={gpu_routed[tok,ch].item():.6f} "
+              f"diff={abs(routed_out[tok,ch].item()-gpu_routed[tok,ch].item()):.6f}", flush=True)
+
+        # ---- SHARED: Neuron vs GPU (post-gate) ----
+        sdiff = (shared_out - gpu_shared).abs()
+        sfi = sdiff.flatten().argmax()
+        print(f"  shared  vs GPU: rel_max={(sdiff.max()/gpu_shared.abs().max()).item():.4f} diff_max={sdiff.max():.6f} "
+              f"mean={sdiff.mean():.6f} | Neuron={shared_out.flatten()[sfi].item():.6f} GPU={gpu_shared.flatten()[sfi].item():.6f} "
+              f"@(tok={(sfi//H).item()},ch={(sfi%H).item()})", flush=True)
+        print(f"    reconstruction |shared+routed - moe_out|={abs(shared_out[tok,ch].item()+routed_out[tok,ch].item()-moe_out[tok,ch].item()):.2e}", flush=True)
+        print(f"    magnitudes: Neuron routed|max|={routed_out.abs().max().item():.4f} GPU routed|max|={gpu_routed.abs().max().item():.4f} | "
+              f"Neuron shared|max|={shared_out.abs().max().item():.4f} GPU shared|max|={gpu_shared.abs().max().item():.4f}", flush=True)
+
+        # ---- per-token routed magnitude ratio (is the ~5x systematic or token0-only?) ----
+        print(f"\n  per-token routed |max| ratio (Neuron/GPU):", flush=True)
+        for t in range(real_len):
+            nr, gr = routed_out[t], gpu_routed[t]
+            d = (nr - gr).abs()
+            ci = d.argmax().item()
+            gmx = gr.abs().max().item()
+            ratio = (nr.abs().max().item() / gmx) if gmx > 0 else float("inf")
+            print(f"    tok{t:2d}: |max| N={nr.abs().max().item():.5f} G={gmx:.5f} ratio={ratio:.2f} | "
+                  f"max_diff={d.max().item():.6f}@ch{ci} N={nr[ci].item():.6f} G={gr[ci].item():.6f}", flush=True)
+
+        # ---- router selection + logits + affinity vs GPU ----
+        E = router_aff.shape[-1]
+        g_aff = torch.zeros(real_len, E)
+        g_aff.scatter_(1, gpu_indices, gpu_scores)
+        n_sel = (router_aff > 0)
+        g_sel = (g_aff > 0)
+        match = (n_sel == g_sel).all(dim=1)
+        adiff = (router_aff - g_aff).abs()
+        print(f"  expert-selection match: {match.float().mean()*100:.1f}% ({int(match.sum())}/{real_len})", flush=True)
+        afi = adiff.flatten().argmax()
+        print(f"  affinity: rel_max={(adiff.max()/g_aff.abs().max()).item():.4f} diff_max={adiff.max():.6f} "
+              f"mean={adiff.mean():.6f} | Neuron={router_aff.flatten()[afi].item():.6f} "
+              f"GPU={g_aff.flatten()[afi].item():.6f}", flush=True)
+        # per-mismatched-token per-expert logits (union of Neuron/GPU top-k)
+        for t in (~match).nonzero().flatten().tolist():
+            n_e = sorted(router_aff[t].nonzero().flatten().tolist())
+            g_e = sorted(gpu_indices[t].tolist())
+            union = sorted(set(n_e) | set(g_e))
+            print(f"    token {t}: Neuron sel={n_e}", flush=True)
+            print(f"    token {t}: GPU    sel={g_e}", flush=True)
+            for e in union:
+                print(f"      token {t} expert {e}: logit Neuron={router_logits[t][e].item():.5f} "
+                      f"GPU=(n/a: dump has no full logits)", flush=True)
+        assert diff.max() < 1.0, f"MoE isolation diff too large: {diff.max():.6f}"
+    finally:
+        executor.shutdown()

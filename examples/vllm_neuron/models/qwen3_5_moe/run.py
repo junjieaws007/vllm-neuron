@@ -33,7 +33,7 @@ def main():
         "neuron_config": {
             "quantization": "bf16",
             "on_device_sampling_config": {},
-            "num_batched_tokens_buckets": [4096],
+            "num_batched_tokens_buckets": [256],
             "num_seqs_buckets": [64],
             "ep_degree": 64,
         },
@@ -59,9 +59,10 @@ def main():
 
     llm = LLM(
         model=args.model_checkpoint,
-        max_model_len=4096,
-        max_num_batched_tokens=4096,
+        max_model_len=256,
+        max_num_batched_tokens=256,
         max_num_seqs=64,
+        block_size=128,
         tensor_parallel_size=64,
         enable_chunked_prefill=False,
         enable_prefix_caching=False,

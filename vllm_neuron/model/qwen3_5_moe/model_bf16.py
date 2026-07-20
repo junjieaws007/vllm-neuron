@@ -247,6 +247,7 @@ def _torch_causal_conv1d(hidden_states: torch.Tensor, weight: torch.Tensor, seq_
 
 def _torch_chunk_gated_delta_rule(
     query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
+    return_chunk0_state=False,
 ):
     """Chunked gated delta rule — masked approach (matches HF exactly, Neuron-compilable)."""
     from .delta_rule_chunked import torch_chunk_gated_delta_rule_masked
@@ -256,6 +257,7 @@ def _torch_chunk_gated_delta_rule(
         initial_state=initial_state,
         output_final_state=output_final_state,
         use_qk_l2norm_in_kernel=True,
+        return_chunk0_state=return_chunk0_state,
     )
 
 
@@ -428,7 +430,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
     def _forward_prefill(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None) -> torch.Tensor:
         """Multi-token forward (prefill). Updates conv_state and recurrent_state."""
         # Zero padding positions so they don't corrupt conv/recurrent state (matches HF)
-        hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
+        # apply_mask OFF: test delta_mask fix alone (g/beta masking + conv-gather do the masking)
+        # hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
         B, T, _ = hidden_states.shape
         _rank = getattr(self.tp_group, 'rank', None) if hasattr(self, 'tp_group') and self.tp_group else None
 
@@ -474,6 +477,18 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         mixed_qkv_t = _torch_causal_conv1d(mixed_qkv_t, self.conv1d.weight.squeeze(1), T + state_len)
         # Take only last T outputs
         mixed_qkv_conv = mixed_qkv_t[:, :, -T:].transpose(1, 2)
+        # Zero the conv OUTPUT at padding positions. The inter-chunk recurrent-state update
+        # (state += k^T @ v_new) uses k and v, which the g/beta masking does NOT zero — so
+        # nonzero padding q/k/v (padding token embed(0) -> in_proj -> conv, incl. the causal
+        # boundary positions) leak into the recurrent state and drift with padding length.
+        # Zeroing q/k/v here makes padded prefill match the no-padding case (delta rule F.pad zeros).
+        if attention_mask is not None and attention_mask.shape[1] == T:
+            mixed_qkv_conv = mixed_qkv_conv * attention_mask.reshape(1, T, 1).to(mixed_qkv_conv.dtype)
+        # DEBUG: capture the post-conv q/k/v (the actual delta-rule input) for the first N
+        # positions, to compare across paddings and localize the rec diff (inputs vs delta numerics).
+        if getattr(self, "qkv_conv_debug", None) is not None:
+            _n = self.qkv_conv_debug.shape[1]
+            self.qkv_conv_debug.copy_(mixed_qkv_conv[:, :_n, :].detach().to(self.qkv_conv_debug.dtype))
 
         _dbg("after_conv", mixed_qkv_conv, _rank)
 
@@ -506,14 +521,25 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
         # Pass bf16 to delta rule (L2 norm applied inside in float32, matching HF)
         # Pass [B, T, H, D] — HF's function transposes internally
-        out, final_state = _torch_chunk_gated_delta_rule(
-            query, key, value, g, beta, chunk_size=64,
-            initial_state=self.recurrent_state, output_final_state=True,
-        )
+        _want_chunk0 = getattr(self, "recurrent_chunk0_cache", None) is not None
+        if _want_chunk0:
+            out, final_state, chunk0_state = _torch_chunk_gated_delta_rule(
+                query, key, value, g, beta, chunk_size=64,
+                initial_state=self.recurrent_state, output_final_state=True,
+                return_chunk0_state=True,
+            )
+        else:
+            out, final_state = _torch_chunk_gated_delta_rule(
+                query, key, value, g, beta, chunk_size=64,
+                initial_state=self.recurrent_state, output_final_state=True,
+            )
         self.recurrent_state = final_state.detach()
         # Persist the recurrent state into the bound cache at this batch's slots (float32).
         if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
             self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), final_state.detach().to(self.recurrent_state_cache.dtype))
+        # DEBUG: persist the state AFTER CHUNK 0 (real tokens only) to localize padding leak.
+        if _want_chunk0 and state_slots is not None:
+            self.recurrent_chunk0_cache.index_copy_(0, state_slots[:B].to(torch.long), chunk0_state.detach().to(self.recurrent_chunk0_cache.dtype))
 
         _dbg("after_delta_rule", out, _rank)
 
@@ -536,10 +562,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         out = torch.stack(normed, dim=1).reshape(B, T, self.value_dim_per_rank)
 
         _dbg("after_norm", out, _rank)
-        out = self.out_proj(out)
+        out = self.out_proj(out.float())
         _dbg("after_out_proj", out, _rank)
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(out.float()).to(torch.bfloat16)
+            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
         else:
             out = out.to(torch.bfloat16)
         _dbg("after_all_reduce", out, _rank)
@@ -627,9 +653,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             normed.append(self.norm(out[:, h], z[:, h]))
         out = torch.stack(normed, dim=1).reshape(N, 1, self.value_dim_per_rank)
 
-        out = self.out_proj(out)
+        out = self.out_proj(out.float())
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(out.float()).to(torch.bfloat16)
+            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
         else:
             out = out.to(torch.bfloat16)
         return out.reshape(B, T, -1)
@@ -1232,34 +1258,23 @@ class Qwen3_5MoeExperts(nn.Module):
         shared_output = self._shared_expert_forward(hidden_states)
 
         # Routed experts
-        # Router matching HF op-for-op: bf16 gate linear -> fp32 softmax -> top-k -> L1 renorm
-        # -> scatter. HF's gate is a bf16 Linear (self.gate(hidden_states)), so the logits are
-        # bf16-quantized; NF.router's fp32 kernel keeps them fp32, which breaks near-tied top-k
-        # decisions differently from GPU (and NF.router's bf16 *kernel* fails neuronx-cc). This
-        # manual path reproduces HF's bf16 gate so expert selection matches GPU.
-        _E = self.router_weight.shape[0]
-        # hidden_states and router_weight are already bf16 -> F.linear is a bf16 matmul (fp32 accum).
-        router_logits = torch.nn.functional.linear(hidden_states, self.router_weight)
-        # HF order: softmax (fp32) over all experts -> top-k -> L1 renorm -> scatter.
-        router_probs = torch.nn.functional.softmax(router_logits.float(), dim=-1)
-        # Cast probs to bf16 AFTER softmax; top-k consumes it, so the compiler must materialize
-        # the bf16 quantization (it can't elide a bf16->fp32 round-trip). This reproduces GPU's
-        # near-tie collapse at the top-k boundary so the tie-break matches GPU.
-        top_idx = torch.topk(router_probs.to(torch.bfloat16), self.num_experts_per_token, dim=-1)[1]
-        # Weights: gather the fp32 probs at the selected experts and L1-renorm (GPU-fp32 weight
-        # precision; only the selection uses bf16).
-        top_probs = router_probs.gather(1, top_idx)
-        top_probs = top_probs / top_probs.sum(dim=-1, keepdim=True)
-        expert_affinities = torch.zeros(
-            hidden_states.shape[0], _E, device=hidden_states.device, dtype=torch.float32
-        ).scatter(1, top_idx, top_probs)
-
-        # Optional debug capture of the FULL [T, num_experts] router affinities (scattered,
-        # top_k renormalized) before EP-local extraction, and the raw bf16 gate logits.
-        if getattr(self, "_router_debug", None) is not None:
-            self._router_debug.copy_(expert_affinities)
-        if getattr(self, "_router_logits_debug", None) is not None:
-            self._router_logits_debug.copy_(router_logits)
+        _want_router_dbg = getattr(self, "_router_logits_debug", None) is not None
+        _router_out = NF.router(
+            hidden_states=hidden_states,
+            router_weights=self.router_weight.T,
+            top_k=self.num_experts_per_token,
+            activation="softmax",
+            return_logits=_want_router_dbg,
+            computation_dtype=torch.bfloat16,
+            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
+        )
+        if _want_router_dbg:
+            expert_affinities, _router_logits = _router_out
+            self._router_logits_debug.copy_(_router_logits.to(self._router_logits_debug.dtype))
+            if getattr(self, "_router_debug", None) is not None:
+                self._router_debug.copy_(expert_affinities.to(self._router_debug.dtype))
+        else:
+            expert_affinities = _router_out
 
         # No all_gather needed: all ranks have full T tokens (no SP for DeltaNet)
         if self.ep_degree > 1:
@@ -1273,13 +1288,31 @@ class Qwen3_5MoeExperts(nn.Module):
             expert_affinities = NF.get_local_expert_affinities(
                 expert_affinities, local_expert_indices
             )
+            if getattr(self, "_local_expert_indices_debug", None) is not None:
+                self._local_expert_indices_debug.copy_(
+                    local_expert_indices.to(self._local_expert_indices_debug.dtype))
+
+        # Debug (gated): per-token total affinity actually fed to moe_cte. Sum local affinities
+        # then all-reduce across EP ranks => sum over all selected experts, which for renormed
+        # top-k weights must equal 1.0 per real token. Confirms whether correct affinities reach
+        # the kernel (isolating a kernel-side POST_SCALE bug from an upstream affinity bug).
+        # Debug (gated): scale affinities by a known factor before the kernel. Placed BEFORE the
+        # aff_sum capture so aff_sum reflects the scale (reads ~0.5*1.0) — confirming the probe
+        # actually fired. If routed then stays unchanged, the kernel ignores the affinities.
+        if getattr(self, "_aff_probe_scale", None) is not None:
+            expert_affinities = expert_affinities * self._aff_probe_scale
+
+        if getattr(self, "_aff_sum_debug", None) is not None:
+            _aff_sum = expert_affinities.sum(dim=1)
+            if self.moe_group.world_size > 1:
+                _aff_sum = self.moe_group.all_reduce(_aff_sum)
+            self._aff_sum_debug.copy_(_aff_sum.to(self._aff_sum_debug.dtype))
 
         # Padding mask (True = real token, False = padding), derived from positions.
         # Prefill positions are [0,1,...,k-1, 0,0,...], so argmax gives the last real index.
         # Without this, the identical padding tokens (all embed(token 0)) route to the same
         # experts, overflow the fixed blockwise capacity, and displace real tokens — corrupting
         # the real-token MoE output. Excluding them matches HF (which gathers only real tokens).
-        # Same pattern as gpt_oss's MoE.
         padding_mask = None
         if positions is not None:
             last_real_idx = torch.argmax(positions)
@@ -1300,6 +1333,33 @@ class Qwen3_5MoeExperts(nn.Module):
             tp_degree=self.tp_degree,
             padding_mask=padding_mask,
         )
+
+        # Debug (gated): capture the ACTUAL expert_affinities_masked passed to moe_cte, to verify
+        # we generate it correctly (shape + values at [token*E_local + local_expert]).
+        if getattr(self, "_eam_debug", None) is not None:
+            self._eam_debug.copy_(expert_affinities_masked.reshape(-1).to(torch.float32))
+            self._eam_shape_debug.copy_(torch.tensor(
+                [expert_affinities_masked.shape[0],
+                 expert_affinities_masked.shape[1] if expert_affinities_masked.dim() > 1 else 1],
+                dtype=self._eam_shape_debug.dtype, device=self._eam_shape_debug.device))
+
+        # Debug (gated): capture the other 3 build_blockwise_mapping outputs.
+        if getattr(self, "_block_to_expert_debug", None) is not None:
+            _dev = block_to_expert.device
+            _maxb = self._block_to_expert_debug.shape[0]
+            _bte = block_to_expert.reshape(-1).to(torch.int32)
+            _cond = conditions.reshape(-1).to(torch.int32)
+            _tpti = token_position_to_id.reshape(-1).to(torch.int32)
+            self._bbm_shapes_debug.copy_(torch.tensor(
+                [_bte.shape[0], _cond.shape[0], _tpti.shape[0]],
+                dtype=self._bbm_shapes_debug.dtype, device=_dev))
+            def _fit(x, n):
+                if x.shape[0] < n:
+                    return torch.cat([x, torch.full((n - x.shape[0],), -99, dtype=torch.int32, device=_dev)])
+                return x[:n]
+            self._block_to_expert_debug.copy_(_fit(_bte, _maxb))
+            self._conditions_debug.copy_(_fit(_cond, _maxb))
+            self._token_position_sample_debug.copy_(_fit(_tpti, self._token_position_sample_debug.shape[0]))
 
         num_tokens = hidden_states.shape[0]
         num_static_block = math.ceil(
@@ -1352,6 +1412,13 @@ class Qwen3_5MoeExperts(nn.Module):
         # All-reduce routed output (each rank computed its local experts, sum to get full result)
         if self.moe_group.world_size > 1:
             routed_output = self.moe_group.all_reduce(routed_output)
+
+        # Debug capture (gated; no-op unless the debug buffers were registered by a test):
+        # split the MoE output into its routed (bf16 moe_cte) and shared (fp32) components.
+        if getattr(self, "_routed_output_debug", None) is not None:
+            self._routed_output_debug.copy_(routed_output.to(self._routed_output_debug.dtype))
+        if getattr(self, "_shared_output_debug", None) is not None:
+            self._shared_output_debug.copy_(shared_output.to(self._shared_output_debug.dtype))
 
         # Combine routed + shared (shared_output is already in SP layout)
         return routed_output + shared_output
@@ -1541,10 +1608,14 @@ class Qwen3_5MoeModel(nn.Module):
         if is_prefill and delta_mask is None:
             _pos_flat = positions.reshape(-1)
             _T = _pos_flat.shape[0]
-            _idx0 = torch.nn.functional.pad(
-                torch.ones(1, device=_pos_flat.device, dtype=torch.float32), (0, _T - 1)
-            )  # [1, 0, 0, ..., 0]
-            delta_mask = torch.maximum((_pos_flat > 0).to(torch.float32), _idx0).view(1, -1)
+            # The runner pads `positions` with the LAST REAL position (not 0), e.g.
+            # [0,1,...,k-1, k-1,k-1,...], so `(positions>0)` cannot distinguish padding
+            # from real position k-1. Use argmax to find the last real index — argmax
+            # returns the FIRST occurrence of the max, which is exactly index k-1 — then
+            # mask everything after it. This matches the MoE padding_mask derivation.
+            _last_real_idx = torch.argmax(_pos_flat)
+            _token_indices = torch.arange(_T, device=_pos_flat.device)
+            delta_mask = (_token_indices <= _last_real_idx).to(torch.float32).view(1, -1)
 
         for decoder_layer in self.layers:
             hidden_states = decoder_layer(

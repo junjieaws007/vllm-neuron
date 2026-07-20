@@ -239,48 +239,14 @@ def test_moe_real_inputs(world_size, layer_idx):
         x = x.unsqueeze(0)
     print(f"\n  Layer {layer_idx} MoE input: shape={list(x.shape)} max={x.float().abs().max():.6f}", flush=True)
 
-    # HF reference
-    config_hf = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
-    if hasattr(config_hf, "text_config"):
-        config_hf.text_config.num_hidden_layers = layer_idx + 1
-    hf_model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH, config=config_hf, torch_dtype=dt, trust_remote_code=True,
-    ).eval()
-
-    if hasattr(hf_model.model, "layers"):
-        hf_layer = hf_model.model.layers[layer_idx]
-    elif hasattr(hf_model.model, "model"):
-        hf_layer = hf_model.model.model.layers[layer_idx]
-
-    with torch.no_grad():
-        hf_normed = hf_layer.post_attention_layernorm(x)
-        ref_out = hf_layer.mlp(hf_normed)
-        if isinstance(ref_out, tuple):
-            ref_out = ref_out[0]
-    print(f"  HF MoE out: max={ref_out.float().abs().max():.6f}", flush=True)
-    del hf_model
-
-    # HF reference
-    config_hf = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
-    if hasattr(config_hf, "text_config"):
-        config_hf.text_config.num_hidden_layers = layer_idx + 1
-    hf_model = AutoModelForCausalLM.from_pretrained(
-        MODEL_PATH, config=config_hf, torch_dtype=dt, trust_remote_code=True,
-    ).eval()
-
-    if hasattr(hf_model.model, "layers"):
-        hf_layer = hf_model.model.layers[layer_idx]
-    elif hasattr(hf_model.model, "model"):
-        hf_layer = hf_model.model.model.layers[layer_idx]
-
-    with torch.no_grad():
-        # HF MoE: post_attention_layernorm is inside mlp for HF
-        hf_normed = hf_layer.post_attention_layernorm(x)
-        ref_out = hf_layer.mlp(hf_normed)
-        if isinstance(ref_out, tuple):
-            ref_out = ref_out[0]
-    print(f"  HF MoE out: max={ref_out.float().abs().max():.6f}", flush=True)
-    del hf_model
+    # Reference: GPU dump moe_output from the latest 18-token prefill (no live HF load).
+    ref_path = os.path.join(gpu_dumps, f"layer{layer_idx}_moe_output.pt")
+    if not os.path.exists(ref_path):
+        pytest.skip(f"Missing GPU dump moe_output: {ref_path}")
+    ref_out = torch.load(ref_path).float()
+    if ref_out.dim() == 2:
+        ref_out = ref_out.unsqueeze(0)
+    print(f"  GPU dump MoE out: shape={list(ref_out.shape)} max={ref_out.abs().max():.6f}", flush=True)
 
     # Our MoE on Neuron
     def model_load():

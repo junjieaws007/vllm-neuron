@@ -156,6 +156,7 @@ def torch_chunk_gated_delta_rule_masked(
     initial_state=None,
     output_final_state=False,
     use_qk_l2norm_in_kernel=False,
+    return_chunk0_state=False,
     **kwargs,
 ):
     """Chunked gated delta rule — masked approach (no in-place mutation, no variable slicing).
@@ -241,6 +242,7 @@ def torch_chunk_gated_delta_rule_masked(
 
     core_attn_out = torch.zeros_like(value)
 
+    chunk0_state = None
     for i in range(num_chunks):
         q_i, k_i, v_i = query[:, :, i], key[:, :, i], value[:, :, i]
         attn_intra = q_i @ k_i.transpose(-1, -2) * decay_mask[:, :, i]
@@ -252,6 +254,8 @@ def torch_chunk_gated_delta_rule_masked(
             last_recurrent_state * g[:, :, i, -1, None, None].exp()
             + (k_i * (g[:, :, i, -1, None] - g[:, :, i]).exp()[..., None]).transpose(-1, -2) @ v_new
         )
+        if i == 0:
+            chunk0_state = last_recurrent_state
 
     if not output_final_state:
         last_recurrent_state = None
@@ -262,4 +266,6 @@ def torch_chunk_gated_delta_rule_masked(
     core_attn_out = core_attn_out[:, :, :sequence_length]
     core_attn_out = core_attn_out.transpose(1, 2).contiguous().to(initial_dtype)
 
+    if return_chunk0_state:
+        return core_attn_out, last_recurrent_state, chunk0_state
     return core_attn_out, last_recurrent_state

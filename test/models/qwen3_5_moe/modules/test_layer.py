@@ -1092,7 +1092,7 @@ def test_4layers_multistep_decode_vs_gpu(world_size):
     try:
         # Set to True to feed GPU input at each step (isolates state update correctness)
         # Set to False for autoregressive (Neuron's own output feeds next step)
-        use_gpu_input = False
+        use_gpu_input = True
 
         # Find available steps
         num_steps = 0
@@ -1249,19 +1249,20 @@ class PrefillDecode4LayerWrapper(nn.Module):
             input_ids = torch.cat([input_ids, pad], dim=0)
         T = pad_len
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)  # [T, hidden], no SP
-        # Positions padded with 0 in the padding region — SAME as the model runner
-        # (run_4L appends 0 for both input_ids and positions).
-        positions = torch.nn.functional.pad(
-            torch.arange(real_len, device=input_ids.device, dtype=torch.int32), (0, T - real_len)
-        )  # [0,1,...,real_len-1, 0,0,...,0]
+        # Pad positions by REPEATING the last real position — EXACTLY as the model runner
+        # (_create_padded_inputs: pad_positions = full(last_pos)), e.g. [0,1,...,17,17,17,...].
+        _arange = torch.arange(real_len, device=input_ids.device, dtype=torch.int32)
+        if T > real_len:
+            positions = torch.cat([_arange, _arange[-1:].repeat(T - real_len)])
+        else:
+            positions = _arange
         position_embeddings = self.rotary_emb(positions, device=hidden.device, dtype=hidden.dtype)
-        # Derive the DeltaNet padding mask from positions EXACTLY as Qwen3_5MoeModel.forward:
-        # real = (positions > 0) OR (index == 0). idx0 marker via F.pad(ones(1)) (not arange==0).
+        # Derive the DeltaNet padding mask via argmax EXACTLY as Qwen3_5MoeModel.forward:
+        # positions padded with the last real value, so argmax = last real index.
         _pos_flat = positions.reshape(-1)
-        _idx0 = torch.nn.functional.pad(
-            torch.ones(1, device=_pos_flat.device, dtype=torch.float32), (0, T - 1)
-        )
-        attention_mask = torch.maximum((_pos_flat > 0).to(torch.float32), _idx0).view(1, -1)
+        _last_real_idx = torch.argmax(_pos_flat)
+        _token_indices = torch.arange(T, device=_pos_flat.device)
+        attention_mask = (_token_indices <= _last_real_idx).to(torch.float32).view(1, -1)
 
         attn_metadata = {
             "layers.3.self_attn": {
@@ -1357,7 +1358,7 @@ class SingleLayerPrefillWrapper(nn.Module):
     prefill_decode test), exposing the DeltaNet-output and MoE-output sublayers so each can
     be compared against GPU HF (layer0_deltanet_output / layer0_moe_output). Replicates
     Qwen3_5MoeDecoderLayer.forward op-for-op, calling the SAME submodules."""
-    def __init__(self, layer, config, prefill_len, embed_tokens, pad_len=256):
+    def __init__(self, layer, config, prefill_len, embed_tokens, pad_len=256, gpu_moe_input=None):
         super().__init__()
         self.layer = layer
         self.rank = dist.get_rank()
@@ -1365,6 +1366,11 @@ class SingleLayerPrefillWrapper(nn.Module):
         self.pad_len = pad_len
         self.rotary_emb = Qwen3_5MoeRotaryEmbedding(config)
         self.embed_tokens = embed_tokens
+        # Optional: inject GPU's real-token MoE input (post_attn_norm_input) so the MoE runs on
+        # GPU's exact input, isolating MoE compute from upstream DeltaNet error (graph still compiles
+        # because it's the full-layer graph, not an isolated MoE).
+        if gpu_moe_input is not None:
+            self.register_buffer("gpu_moe_input", gpu_moe_input, persistent=False)
         la = layer.linear_attn
         state_len = la.conv_kernel_size - 1
         la.register_buffer(
@@ -1375,6 +1381,16 @@ class SingleLayerPrefillWrapper(nn.Module):
         la.register_buffer(
             "recurrent_state_cache",
             torch.zeros(1, la.num_v_heads_per_rank, la.head_k_dim, la.head_v_dim, dtype=torch.float32),
+            persistent=False,
+        )
+        la.register_buffer(
+            "recurrent_chunk0_cache",
+            torch.zeros(1, la.num_v_heads_per_rank, la.head_k_dim, la.head_v_dim, dtype=torch.float32),
+            persistent=False,
+        )
+        la.register_buffer(
+            "qkv_conv_debug",
+            torch.zeros(1, prefill_len, la.conv_dim_per_rank, dtype=torch.float32),
             persistent=False,
         )
         # Debug buffer to expose the FULL [pad_len, num_experts] router affinities.
@@ -1394,16 +1410,19 @@ class SingleLayerPrefillWrapper(nn.Module):
             pad = torch.zeros(T - input_ids.shape[0], dtype=input_ids.dtype, device=input_ids.device)
             input_ids = torch.cat([input_ids, pad], dim=0)
         hidden = self.embed_tokens(input_ids, scatter_tokens=False, rank=rank)  # [T, hidden]
-        # Positions padded with 0 + mask derived from positions — SAME as the model runner.
-        positions = torch.nn.functional.pad(
-            torch.arange(real_len, device=input_ids.device, dtype=torch.int32), (0, T - real_len)
-        )
+        # Pad positions by REPEATING the last real position — EXACTLY as the model runner.
+        _arange = torch.arange(real_len, device=input_ids.device, dtype=torch.int32)
+        if T > real_len:
+            positions = torch.cat([_arange, _arange[-1:].repeat(T - real_len)])
+        else:
+            positions = _arange
         position_embeddings = self.rotary_emb(positions, device=hidden.device, dtype=hidden.dtype)
-        _pos = positions.reshape(-1)
-        _idx0 = torch.nn.functional.pad(
-            torch.ones(1, device=_pos.device, dtype=torch.float32), (0, T - 1)
-        )
-        attention_mask = torch.maximum((_pos > 0).to(torch.float32), _idx0).view(1, -1)
+        # Derive delta_mask via argmax EXACTLY as Qwen3_5MoeModel.forward (positions padded
+        # with last real value -> argmax = last real index).
+        _pos_flat = positions.reshape(-1)
+        _last_real_idx = torch.argmax(_pos_flat)
+        _token_indices = torch.arange(T, device=_pos_flat.device)
+        attention_mask = (_token_indices <= _last_real_idx).to(torch.float32).view(1, -1)
         state_slots = torch.zeros(1, dtype=torch.int32, device=input_ids.device)
 
         # === Replicate Qwen3_5MoeDecoderLayer.forward (linear_attention) op-for-op ===
@@ -1415,17 +1434,23 @@ class SingleLayerPrefillWrapper(nn.Module):
         )
         hidden = residual + deltanet_out
         residual = hidden
+        # Inject GPU's real-token MoE input (rows 0..prefill_len-1), keep Neuron padding rows.
+        _gpu_moe = getattr(self, "gpu_moe_input", None)
+        if _gpu_moe is not None:
+            hidden = torch.cat([_gpu_moe.to(hidden.dtype), hidden[self.prefill_len:]], dim=0)
         moe_out = self.layer.mlp(hidden, positions=positions, is_decode=False, rank=rank)
         layer_out = residual + moe_out
         router_aff = self.layer.mlp.experts._router_debug  # [pad_len, num_experts] full affinities
         router_logits = self.layer.mlp.experts._router_logits_debug  # [pad_len, num_experts] raw logits
-        return layer_input, deltanet_out, moe_out, layer_out, router_aff, router_logits
+        la = self.layer.linear_attn
+        return (layer_input, deltanet_out, moe_out, layer_out, router_aff, router_logits,
+                la.conv_state_cache, la.recurrent_state_cache, la.recurrent_chunk0_cache, la.qkv_conv_debug)
 
 
 @pytest.mark.parametrize("world_size", [64])
-@pytest.mark.parametrize("use_padding", [True])
+@pytest.mark.parametrize("pad_len_cfg", [0, 256, 4096])
 @pytest.mark.usefixtures("dist_cleanup")
-def test_1layer_prefill_sublayers_vs_gpu(world_size, use_padding):
+def test_1layer_prefill_sublayers_vs_gpu(world_size, pad_len_cfg):
     """Run ONLY layer 0 prefill on the real prompt; compare Neuron's layer-input (embed),
     DeltaNet-output, MoE-output, layer-output, and router selection against GPU HF.
     Parametrized over use_padding to test whether padding (pad_len=256 + mask) is what
@@ -1436,7 +1461,15 @@ def test_1layer_prefill_sublayers_vs_gpu(world_size, use_padding):
 
     l3_keys = torch.load(os.path.join(pf_dir, "layer3_keys.pt"))
     prefill_len = l3_keys.shape[2]
-    _pad_len = 256 if use_padding else prefill_len
+    _pad_len = prefill_len if pad_len_cfg == 0 else pad_len_cfg
+    use_padding = _pad_len > prefill_len
+    # Optional: inject GPU's real-token MoE input to isolate MoE compute. Set True to enable.
+    inject_gpu_moe = True
+    gpu_moe_input = None
+    if inject_gpu_moe:
+        _gmi = torch.load(os.path.join(pf_dir, "layer0_post_attn_norm_input.pt"))
+        gpu_moe_input = (_gmi[0] if _gmi.dim() == 3 else _gmi).to(dt)  # [prefill_len, 4096]
+        print(f"  inject_gpu_moe=True: injecting GPU MoE input shape={list(gpu_moe_input.shape)}", flush=True)
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
     PROMPT = "I am gonna keep counting forever, 1 2 3 4 5 "
@@ -1458,15 +1491,17 @@ def test_1layer_prefill_sublayers_vs_gpu(world_size, use_padding):
         _load_layer_weights_idx(layer, rank=rank, layer_idx=0)
         embed_tokens, _, _ = _build_and_load_head(config, rank, dt)
         wrapped = SingleLayerPrefillWrapper(
-            layer, config=config, prefill_len=prefill_len, embed_tokens=embed_tokens, pad_len=_pad_len
+            layer, config=config, prefill_len=prefill_len, embed_tokens=embed_tokens, pad_len=_pad_len,
+            gpu_moe_input=gpu_moe_input,
         )
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
         executor.dispatch(input_ids)
-        res = executor.collect(timeout=1200)[0]
-        layer_input, deltanet_out, moe_out, layer_out, router_aff, router_logits = [t.float() for t in res]
+        res_all = executor.collect(timeout=1200)
+        res = res_all[0]
+        layer_input, deltanet_out, moe_out, layer_out, router_aff, router_logits = [res[i].float() for i in range(6)]
         rl = prefill_len
 
         def cmp(name, neuron, gpu_file):
@@ -1476,14 +1511,107 @@ def test_1layer_prefill_sublayers_vs_gpu(world_size, use_padding):
             n, g = n[:rl], g[:rl]
             diff = (n - g).abs()
             rel = (diff.max() / g.abs().max()).item() if g.abs().max() > 0 else float("inf")
+            fi = diff.flatten().argmax()
+            nv = n.flatten()[fi].item(); gv = g.flatten()[fi].item()
             print(f"  {name}: rel_max={rel:.4f} diff_max={diff.max():.6f} "
-                  f"mean={diff.mean():.6f} median={diff.flatten().median():.6f}", flush=True)
+                  f"mean={diff.mean():.6f} median={diff.flatten().median():.6f} "
+                  f"| Neuron={nv:.6f} GPU={gv:.6f} @flat_idx={fi.item()}", flush=True)
 
         print(f"\n  === Layer 0 sublayer comparison (Neuron vs GPU HF) ===", flush=True)
         cmp("layer_input(embed)", layer_input, "layer0_layer_input.pt")
         cmp("deltanet_output   ", deltanet_out, "layer0_deltanet_output.pt")
         cmp("moe_output        ", moe_out, "layer0_moe_output.pt")
         cmp("layer_output      ", layer_out, "layer0_layer_output.pt")
+
+        # ---- CACHE comparison: conv_state + recurrent_state (per-rank TP shard vs GPU) ----
+        # Layer 0 cache is a pure function of the real tokens (gathered at real positions),
+        # so it MUST be padding-independent. Compare across use_padding to isolate any leak.
+        world = len(res_all)
+        g_conv_full = torch.load(os.path.join(pf_dir, "layer0_conv_states.pt"))[:, :, 1:].float()
+        g_rec_full = torch.load(os.path.join(pf_dir, "layer0_recurrent_states.pt")).float()
+        n_v = g_rec_full.shape[1]; hkd = g_rec_full.shape[2]; hvd = g_rec_full.shape[3]
+        conv_dim_full = g_conv_full.shape[1]; value_dim = n_v * hvd
+        key_dim = (conv_dim_full - value_dim) // 2; num_k_heads = key_dim // hkd
+        nvh_pr = n_v // world; vdim_pr = value_dim // world
+        q_full = g_conv_full[:, :key_dim, :]; k_full = g_conv_full[:, key_dim:key_dim*2, :]; v_full = g_conv_full[:, key_dim*2:, :]
+        conv_worst = (-1.0, -1); rec_worst = (-1.0, -1); conv_rels = []; rec_rels = []
+        conv_worst_pair = None; rec_worst_pair = None
+        for r in range(world):
+            conv = res_all[r][6].float(); rec = res_all[r][7].float()
+            k_head_idx = r * num_k_heads // n_v
+            q_shard = q_full[:, k_head_idx*hkd:(k_head_idx+1)*hkd, :]
+            k_shard = k_full[:, k_head_idx*hkd:(k_head_idx+1)*hkd, :]
+            v_start = r * vdim_pr; v_shard = v_full[:, v_start:v_start+vdim_pr, :]
+            g_conv_shard = torch.cat([q_shard, k_shard, v_shard], dim=1)
+            v_head_start = r * nvh_pr; g_rec_shard = g_rec_full[:, v_head_start:v_head_start+nvh_pr, :, :]
+            c_rel = ((conv - g_conv_shard).abs().max() / g_conv_shard.abs().max()).item() if g_conv_shard.abs().max() > 0 else float("inf")
+            r_rel = ((rec - g_rec_shard).abs().max() / g_rec_shard.abs().max()).item() if g_rec_shard.abs().max() > 0 else float("inf")
+            conv_rels.append(c_rel); rec_rels.append(r_rel)
+            if c_rel > conv_worst[0]:
+                conv_worst = (c_rel, r); conv_worst_pair = (conv, g_conv_shard)
+            if r_rel > rec_worst[0]:
+                rec_worst = (r_rel, r); rec_worst_pair = (rec, g_rec_shard)
+        import statistics as _st
+        print(f"\n  === Layer 0 CACHE comparison (pad_len={_pad_len} use_padding={use_padding}) ===", flush=True)
+        print(f"  conv rel_max: worst={conv_worst[0]:.4f}(rank{conv_worst[1]}) mean={_st.mean(conv_rels):.4f}", flush=True)
+        _nc, _gc = conv_worst_pair
+        _fd = (_nc - _gc).abs().flatten().argmax()
+        _nc_f, _gc_f = _nc.flatten(), _gc.flatten()
+        print(f"  conv MAX-DIFF elem @rank{conv_worst[1]}: Neuron={_nc_f[_fd].item():.6f} GPU={_gc_f[_fd].item():.6f} "
+              f"diff={(_nc_f[_fd]-_gc_f[_fd]).abs().item():.6f} flat_idx={_fd.item()}/{_nc.numel()}", flush=True)
+        print(f"  rec  rel_max: worst={rec_worst[0]:.4f}(rank{rec_worst[1]}) mean={_st.mean(rec_rels):.4f}", flush=True)
+        _nr, _gr = rec_worst_pair
+        _fdr = (_nr - _gr).abs().flatten().argmax()
+        _nr_f, _gr_f = _nr.flatten(), _gr.flatten()
+        print(f"  rec  MAX-DIFF elem @rank{rec_worst[1]}: Neuron={_nr_f[_fdr].item():.6f} GPU={_gr_f[_fdr].item():.6f} "
+              f"diff={(_nr_f[_fdr]-_gr_f[_fdr]).abs().item():.6f} flat_idx={_fdr.item()}/{_nr.numel()}", flush=True)
+
+        # ---- CROSS-PADDING actual-value comparison (element-wise, pad 18 vs 256 vs 4096) ----
+        # Save this config's real-token outputs, then diff element-wise against previously-saved
+        # configs. If layer 0 is truly padding-independent these must be bit-IDENTICAL (diff=0).
+        import glob as _glob, shutil as _shutil
+        _save_dir = "/home/hnchn/debug_tensors/neuron_padcmp"
+        if pad_len_cfg == 0:
+            _shutil.rmtree(_save_dir, ignore_errors=True)
+        os.makedirs(_save_dir, exist_ok=True)
+        _cur = {
+            "deltanet_out": deltanet_out[:rl].clone(),
+            "moe_out": moe_out[:rl].clone(),
+            "layer_out": layer_out[:rl].clone(),
+            "conv": torch.stack([res_all[r][6].float() for r in range(world)]),
+            "rec": torch.stack([res_all[r][7].float() for r in range(world)]),
+            "rec_chunk0": torch.stack([res_all[r][8].float() for r in range(world)]),
+            "qkv_conv": torch.stack([res_all[r][9].float() for r in range(world)]),
+        }
+        # Within-config: how much did chunks 1+ (all padding) change the state vs after chunk 0?
+        # If nonzero, padding chunks are leaking into the recurrent state.
+        _c0, _cf = _cur["rec_chunk0"], _cur["rec"]
+        _d = (_cf - _c0).abs().max().item()
+        _rel = (_d / _cf.abs().max().item()) if _cf.abs().max() > 0 else float("inf")
+        print(f"\n  === chunks-1+ leak (pad_len={_pad_len}): |final - after_chunk0| "
+              f"max_abs={_d:.8f} rel={_rel:.6f} ===", flush=True)
+        _cur_path = os.path.join(_save_dir, f"pad{_pad_len}.pt")
+        torch.save(_cur, _cur_path)
+        _others = [f for f in sorted(_glob.glob(os.path.join(_save_dir, "pad*.pt"))) if f != _cur_path]
+        if _others:
+            print(f"\n  === CROSS-PADDING actual-value diff (pad{_pad_len} vs others, element-wise) ===", flush=True)
+            for f in _others:
+                o = torch.load(f)
+                for k in ["deltanet_out", "moe_out", "layer_out", "conv", "rec", "rec_chunk0", "qkv_conv"]:
+                    a, b = _cur[k], o[k]
+                    diff = (a - b).abs()
+                    d = diff.max().item()
+                    denom = a.abs().max().item()
+                    rel = (d / denom) if denom > 0 else float("inf")
+                    if d == 0.0:
+                        print(f"    {os.path.basename(f)} vs pad{_pad_len}: {k:13s} IDENTICAL", flush=True)
+                    else:
+                        fi = diff.flatten().argmax()
+                        av = a.flatten()[fi].item(); bv = b.flatten()[fi].item()
+                        print(f"    {os.path.basename(f)} vs pad{_pad_len}: {k:13s} "
+                              f"max_abs_diff={d:.8f} rel_max={rel:.6f} | "
+                              f"pad{_pad_len}={av:.6f} {os.path.basename(f).replace('.pt','')}={bv:.6f} "
+                              f"flat_idx={fi.item()}/{a.numel()}", flush=True)
 
         # ---- Router comparison: expert selection + weights ----
         # Neuron router_aff is [pad_len, num_experts] scattered (top_k renormalized, rest 0).
