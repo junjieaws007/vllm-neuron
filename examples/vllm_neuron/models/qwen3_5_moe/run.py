@@ -34,7 +34,7 @@ def main():
             "quantization": "bf16",
             "on_device_sampling_config": {},
             "num_batched_tokens_buckets": [256],
-            "num_seqs_buckets": [64],
+            "num_seqs_buckets": [1],
             "ep_degree": 64,
         },
     }
@@ -61,7 +61,7 @@ def main():
         model=args.model_checkpoint,
         max_model_len=256,
         max_num_batched_tokens=256,
-        max_num_seqs=64,
+        max_num_seqs=1,
         block_size=128,
         tensor_parallel_size=64,
         enable_chunked_prefill=False,
