@@ -27,6 +27,12 @@ def main():
         default=None,
         help="Override num_hidden_layers (for faster compilation during bring-up)",
     )
+    parser.add_argument(
+        "--max-tokens",
+        type=int,
+        default=50,
+        help="Max output tokens generated per prompt",
+    )
     args = parser.parse_args()
 
     additional_config = {
@@ -36,6 +42,14 @@ def main():
             "num_batched_tokens_buckets": [256],
             "num_seqs_buckets": [1],
             "ep_degree": 64,
+        },
+        # NRT profiling via vLLM's profiler interface (see
+        # doc/vllm_neuron/source/design/vllm/neuron-profiling.md).
+        # Toggled at runtime with llm.start_profile() / llm.stop_profile().
+        "neuron_profiler": {
+            "activities": ["device_profile", "system_profile", "cpu_util", "host_memory"],
+            "neuron_cores": [0],  # rank 0 only -> one NeuronCore -> small footprint
+            "output_dir": "/kaena/neuron_profiles",
         },
     }
 
@@ -68,6 +82,7 @@ def main():
         enable_prefix_caching=False,
         enable_expert_parallel=True,
         additional_config=additional_config,
+        profiler_config={"profiler": "cuda"},
         **kwargs,
     )
 
@@ -78,9 +93,11 @@ def main():
         "def fibonacci(n):",
     ]
 
-    sampling_params = SamplingParams(max_tokens=50, temperature=0.0, top_p=1.0, logprobs=5)
+    sampling_params = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, top_p=1.0, logprobs=5)
 
+    llm.start_profile()
     outputs = llm.generate(token_prompts, sampling_params)
+    llm.stop_profile()
 
     for output in outputs:
         prompt = output.prompt
