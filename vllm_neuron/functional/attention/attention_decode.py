@@ -1509,7 +1509,7 @@ def _can_use_attention_block_kernel(
     if d_head % 2 != 0:
         return False
 
-    if d_head > 128:
+    if d_head > 256:
         return False
 
     return True
