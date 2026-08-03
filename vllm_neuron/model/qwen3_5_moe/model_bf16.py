@@ -1107,8 +1107,6 @@ class Qwen3_5MoeExperts(nn.Module):
         self._setup_weight_loaders()
 
     def _setup_weight_loaders(self):
-        from vllm_neuron.utils.weight_loader import expert_parallel_weight_loader
-
         set_weight_loader(
             self.router_weight, last_dim_padding_weight_loader(self.hidden_size)
         )
@@ -1117,20 +1115,8 @@ class Qwen3_5MoeExperts(nn.Module):
             last_dim_padding_weight_loader(self.hidden_size),
         )
 
-        local_expert_indices = list(
-            range(
-                self.ep_rank * self.num_local_experts,
-                (self.ep_rank + 1) * self.num_local_experts,
-            )
-        )
-
         ep_start = self.ep_rank * self.num_local_experts if self.ep_degree > 1 else None
         ep_end = (self.ep_rank + 1) * self.num_local_experts if self.ep_degree > 1 else None
-
-        def _maybe_ep_wrap(loader):
-            if self.ep_degree > 1:
-                return expert_parallel_weight_loader(local_expert_indices, loader)
-            return loader
 
         set_weight_loader(
             self.gate_up_proj_weight,

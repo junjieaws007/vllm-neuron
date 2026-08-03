@@ -395,6 +395,7 @@ class NeuronPlatform(Platform):
     device_control_env_var: str = "NEURON_VISIBLE_DEVICES"
     _device_count: int = -1
     _termination_timeout_patched: bool = False
+    _cleanup_env_patched: bool = False
     # Max embeds one multimodal item can produce. Set once in
     # check_and_update_config. None means "no encoder validation". In embed
     # (post-merge) space, so validate_request can compare directly against
@@ -1722,6 +1723,7 @@ class NeuronPlatform(Platform):
         # Patches for bidirectional KV transfer and streaming KV (DI features).
 
         cls._patch_termination_timeouts()
+        cls._patch_cleanup_dist_env()
 
         cache_config = vllm_config.cache_config
         if (
@@ -1942,7 +1944,7 @@ class NeuronPlatform(Platform):
         # already prevents overflow without needing this flag.
 
         non_vision_encoder = vllm_config.additional_config.get("encoder_neuron_config")
-        if hasattr(model_config.hf_config, "vision_config"):
+        if hasattr(model_config.hf_config, "vision_config") and non_vision_encoder is not None:
             cls._resolve_vision_auto_config(vllm_config, model_config)
         elif (non_vision_encoder or {}).get("encoder_graph_shapes"):
             cls._resolve_block_graph_shapes(non_vision_encoder)
@@ -3306,6 +3308,52 @@ class NeuronPlatform(Platform):
                     p.kill()
 
         MultiprocExecutor._ensure_worker_termination = _ensure_worker_termination
+
+    @classmethod
+    def _patch_cleanup_dist_env(cls) -> None:
+        """Patch ``cleanup_dist_env_and_memory`` to skip the accelerator cache
+        flush on Neuron.
+
+        Newer upstream vLLM calls the generic ``torch.accelerator.empty_cache()``
+        inside ``cleanup_dist_env_and_memory()`` during ``EngineCore`` shutdown.
+        Neuron registers a PrivateUse1 device with **no** caching
+        ``DeviceAllocator`` (memory is managed by NRT), so that call asserts
+        ("Allocator for neuron is not a DeviceAllocator") and crashes teardown.
+        Nothing needs freeing on Neuron, so we neutralize just the
+        ``empty_cache`` call for the duration of cleanup, leaving the rest of the
+        teardown (process-group destroy, gc) intact.
+
+        ``v1/engine/core.py`` imports the symbol by name, so -- as with the
+        shutdown patch touching both ``v1.utils`` and ``v1.engine.utils`` -- we
+        rebind it in both the source module and the call site.
+        """
+        if cls._cleanup_env_patched:
+            return
+        cls._cleanup_env_patched = True
+
+        import vllm.distributed.parallel_state as parallel_state
+
+        _orig_cleanup = parallel_state.cleanup_dist_env_and_memory
+
+        def _cleanup(shutdown_ray: bool = False):
+            _orig_empty = getattr(torch.accelerator, "empty_cache", None)
+            if _orig_empty is not None:
+                torch.accelerator.empty_cache = lambda *a, **k: None
+            try:
+                return _orig_cleanup(shutdown_ray)
+            finally:
+                if _orig_empty is not None:
+                    torch.accelerator.empty_cache = _orig_empty
+
+        parallel_state.cleanup_dist_env_and_memory = _cleanup
+
+        try:
+            import vllm.v1.engine.core as engine_core_mod
+
+            if hasattr(engine_core_mod, "cleanup_dist_env_and_memory"):
+                engine_core_mod.cleanup_dist_env_and_memory = _cleanup
+        except Exception:
+            logger.debug("cleanup_dist_env_and_memory not bound in v1.engine.core")
 
     @classmethod
     def device_id_to_physical_device_id(cls, device_id: int):

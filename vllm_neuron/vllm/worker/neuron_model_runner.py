@@ -913,6 +913,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Multimodal detection (consistent with GPU model runner)
         self.mm_registry = MULTIMODAL_REGISTRY
         self.supports_mm_inputs = model_config.supports_multimodal_inputs
+        if self.supports_mm_inputs and self.encoder_neuron_config is None:
+            logger.warning(
+                "Model supports multimodal inputs but no encoder_neuron_config "
+                "provided. Running in text-only mode. To enable vision, add "
+                "encoder_neuron_config to additional_config."
+            )
+            self.supports_mm_inputs = False
         if self.supports_mm_inputs:
             logger.info(
                 "Multimodal on-device encoder cache path enabled. "
@@ -5908,7 +5915,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # and no recompile is triggered when real inputs arrive.
         mgr = getattr(self, "_deltanet_state_mgr", None)
         if mgr is not None:
-            state_slots = torch.arange(num_reqs, dtype=torch.int32, device=self.device)
+            state_slots = torch.arange(num_reqs, dtype=torch.int32, device=device)
             for dn_layer in mgr.spec.layers:
                 attn_metadata[dn_layer.name] = {"state_slots": state_slots}
 
