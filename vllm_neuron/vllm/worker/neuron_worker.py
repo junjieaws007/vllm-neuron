@@ -69,6 +69,8 @@ from vllm_neuron.vllm.platform import NeuronPlatform
 from vllm_neuron.vllm.worker.neuron_profiler import (
     NeuronProfilerConfig,
     NeuronProfiler,
+    CompositeProfiler,
+    make_neuron_run_trace_handler,
 )
 
 logger = logging.getLogger(__name__)
@@ -3347,10 +3349,33 @@ class NeuronWorker(WorkerBase):
 
         return output
 
+    def _make_torch_profiler(self, on_trace_ready=None) -> WorkerProfiler:
+        """Build the CPU-side torch profiler for this worker.
+
+        Args:
+            on_trace_ready: Optional custom trace handler. When None, the
+                TorchProfilerWrapper defaults to the tensorboard trace handler
+                writing to profiler_config.torch_profiler_dir.
+        """
+        return TorchProfilerWrapper(
+            self.vllm_config.profiler_config,
+            worker_name=f"neuron-rank-{self.rank}",
+            local_rank=self.local_rank,
+            activities=["CPU"],
+            on_trace_ready=on_trace_ready,
+        )
+
     def _create_profiler(self) -> WorkerProfiler:
         """Create the appropriate profiler based on config.
 
         Called lazily on first /start_profile request.
+
+        - "cuda": NeuronProfiler (NRT device/system inspect). When "system_profile"
+          (or "all") is in the activities, it is paired with the CPU-side torch
+          profiler as a CompositeProfiler so one /start_profile toggles both; the
+          torch chrome trace is written as trace.json inside the NRT per-run dir.
+          Otherwise the NeuronProfiler is returned alone.
+        - "torch": CPU-side torch profiler only.
 
         Raises:
             ValueError: If profiler type is not recognized.
@@ -3361,15 +3386,24 @@ class NeuronWorker(WorkerBase):
             neuron_profiler_config = NeuronProfilerConfig(
                 self.vllm_config.additional_config.get("neuron_profiler")
             )
-            return NeuronProfiler(profiler_config, neuron_profiler_config)
+            neuron_profiler = NeuronProfiler(profiler_config, neuron_profiler_config)
+            # Pair the CPU-side torch profiler with the Neuron profiler only when
+            # system profiling is enabled. Its chrome trace is written as
+            # trace.json inside the NRT per-run directory.
+            activities = neuron_profiler_config.activities
+            if "system_profile" in activities or "all" in activities:
+                trace_handler = make_neuron_run_trace_handler(
+                    neuron_profiler_config.output_dir
+                )
+                torch_profiler = self._make_torch_profiler(
+                    on_trace_ready=trace_handler
+                )
+                return CompositeProfiler(
+                    profiler_config, [neuron_profiler, torch_profiler]
+                )
+            return neuron_profiler
         elif profiler_config.profiler == "torch":
-            worker_name = f"neuron-rank-{self.rank}"
-            return TorchProfilerWrapper(
-                profiler_config,
-                worker_name=worker_name,
-                local_rank=self.local_rank,
-                activities=["CPU"],
-            )
+            return self._make_torch_profiler()
         else:
             raise ValueError(
                 f"Unknown profiler type: '{profiler_config.profiler}'. "

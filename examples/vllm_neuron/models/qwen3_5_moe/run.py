@@ -47,9 +47,9 @@ def main():
         # doc/vllm_neuron/source/design/vllm/neuron-profiling.md).
         # Toggled at runtime with llm.start_profile() / llm.stop_profile().
         "neuron_profiler": {
-            "activities": ["device_profile", "system_profile", "cpu_util", "host_memory"],
+            "activities": ["device_profile", "system_profile", "host_memory"],
             "neuron_cores": [0],  # rank 0 only -> one NeuronCore -> small footprint
-            "output_dir": "/kaena/neuron_profiles",
+            "output_dir": os.environ.get("NEURON_RT_INSPECT_OUTPUT_DIR"),
         },
     }
 
