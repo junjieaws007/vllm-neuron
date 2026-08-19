@@ -4,7 +4,7 @@ Qwen3.5 MoE BF16 Implementation
 ======================================
 
 Differences from Qwen3 MoE:
-- 256 routed experts + 1 shared expert per layer
+- 512 routed experts (10 active per token) + 1 shared expert per layer
 - Hybrid attention (layer_types): full_attention layers use standard GQA,
   linear_attention layers use Gated DeltaNet (TODO: implement when Neuron supports it;
   currently falls back to full attention for all layers)
@@ -1019,7 +1019,7 @@ class Qwen3_5MoeAttention(nn.Module):
 class Qwen3_5MoeExperts(nn.Module):
     """Expert feed-forward layers with TP, EP, and shared expert.
 
-    Qwen3.5 MoE has 256 routed experts (8 active per token) + 1 shared expert
+    Qwen3.5 MoE has 512 routed experts (10 active per token) + 1 shared expert
     that is always active for every token.
     """
 

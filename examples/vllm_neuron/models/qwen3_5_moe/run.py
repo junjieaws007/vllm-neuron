@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
 import os
+import statistics as st
+import time
 from vllm import LLM, SamplingParams
 
 os.environ["VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS"] = "3600"
@@ -32,6 +34,20 @@ def main():
         type=int,
         default=50,
         help="Max output tokens generated per prompt",
+    )
+    parser.add_argument(
+        "--num-prompts",
+        type=int,
+        default=None,
+        help="How many prompts to run. Defaults to all built-in prompts. "
+             "If greater than the number of built-in prompts, they are cycled.",
+    )
+    parser.add_argument(
+        "--warmup",
+        type=int,
+        default=1,
+        help="Number of discarded warmup passes before the measured run "
+             "(excludes compile / first-run overhead). 0 to disable.",
     )
     args = parser.parse_args()
 
@@ -93,13 +109,55 @@ def main():
         "def fibonacci(n):",
     ]
 
+    # Select how many prompts to run: default all; cycle the base list if more
+    # are requested than are built in.
+    if args.num_prompts is not None:
+        if args.num_prompts <= 0:
+            raise ValueError(f"--num-prompts must be positive, got {args.num_prompts}")
+        base = token_prompts
+        token_prompts = [base[i % len(base)] for i in range(args.num_prompts)]
+    print(f"Running {len(token_prompts)} prompt(s), max_tokens={args.max_tokens}")
+
     sampling_params = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, top_p=1.0, logprobs=5)
 
+    # Warmup pass(es): discarded so the profiled + measured run excludes compile /
+    # first-run overhead. Kept outside start_profile() so the profile captures the
+    # warm steady state.
+    for w in range(max(args.warmup, 0)):
+        print(f"=== Warmup {w+1}/{args.warmup} (discarded) ===", flush=True)
+        _ = llm.generate(token_prompts, sampling_params, use_tqdm=False)
+    if args.warmup > 0:
+        print("=== Warmup done ===", flush=True)
+
+    # ---- Measured run (wall-clock) ----
+    # RequestOutput.metrics is not populated by the offline V1 engine, so time each
+    # request with the host wall clock. One prompt at a time gives per-request E2E
+    # (max_num_seqs=1 means batching wouldn't help anyway). TTFT comes from a
+    # separate max_tokens=1 pass (prefill + first token); TPOT is the remaining
+    # decode wall time / (n_out - 1). NOTE: wall-clock includes host dispatch /
+    # detokenize overhead, so treat these as relative (e.g. GPU vs Neuron) numbers,
+    # not absolute device latency (use the NRT device profile for that).
+    sp_ttft = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0)
+
     llm.start_profile()
-    outputs = llm.generate(token_prompts, sampling_params)
+    results = []  # (RequestOutput, e2e_wall_seconds)
+    t_all0 = time.perf_counter()
+    for p in token_prompts:
+        t0 = time.perf_counter()
+        outs = llm.generate([p], sampling_params, use_tqdm=False)
+        results.append((outs[0], time.perf_counter() - t0))
+    wall_total = time.perf_counter() - t_all0
     llm.stop_profile()
 
-    for output in outputs:
+    # TTFT pass (max_tokens=1), outside the profile so it doesn't pollute the trace.
+    ttft_by_idx = {}
+    for idx, p in enumerate(token_prompts):
+        t0 = time.perf_counter()
+        _ = llm.generate([p], sp_ttft, use_tqdm=False)
+        ttft_by_idx[idx] = time.perf_counter() - t0
+
+    rows = []
+    for idx, (output, e2e) in enumerate(results):
         prompt = output.prompt
         print(f"\n{'='*60}")
         print(f"Prompt: {prompt!r}")
@@ -110,6 +168,31 @@ def main():
             for i, (tok_id, lp) in enumerate(sorted_lp):
                 print(f"  {i+1}. {tok_id:>6} ({lp.decoded_token!r:>12}): {lp.logprob:.4f}")
         print(f"Output: {output.outputs[0].text!r}")
+
+        # Per-request TTFT / TPOT / E2E (wall-clock).
+        n_out = len(output.outputs[0].token_ids)
+        ttft = ttft_by_idx[idx]
+        tpot = (e2e - ttft) / (n_out - 1) if n_out > 1 else float("nan")
+        decode_tps = (1.0 / tpot) if (tpot == tpot and tpot > 0) else float("nan")
+        e2e_tps = (n_out / e2e) if e2e > 0 else float("nan")
+        print(f"Perf[wallclock]: TTFT={ttft*1000:.1f} ms | TPOT={tpot*1000:.1f} ms "
+              f"({decode_tps:.1f} tok/s) | E2E={e2e*1000:.1f} ms for {n_out} tok "
+              f"({e2e_tps:.1f} tok/s)")
+        rows.append({"ttft": ttft, "tpot": tpot, "e2e": e2e, "n_out": n_out})
+
+    # ---- Summary ----
+    ttfts = [r["ttft"] for r in rows]
+    valid_tpot = [r["tpot"] for r in rows if r["tpot"] == r["tpot"]]  # drop NaN
+    e2es = [r["e2e"] for r in rows]
+    print(f"\n=== PERF SUMMARY (wallclock) — {len(rows)} prompts, max_tokens={args.max_tokens} ===")
+    if ttfts:
+        print(f"  mean TTFT = {st.mean(ttfts)*1000:.1f} ms (p50={st.median(ttfts)*1000:.1f})")
+    if valid_tpot:
+        print(f"  mean TPOT = {st.mean(valid_tpot)*1000:.1f} ms "
+              f"(p50={st.median(valid_tpot)*1000:.1f}) -> {1/st.mean(valid_tpot):.1f} tok/s decode")
+    if e2es:
+        print(f"  mean E2E  = {st.mean(e2es)*1000:.1f} ms")
+    print(f"  wall-clock total (measured passes) = {wall_total*1000:.1f} ms")
 
 
 if __name__ == "__main__":
