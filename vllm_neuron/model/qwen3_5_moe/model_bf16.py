@@ -1194,7 +1194,7 @@ class Qwen3_5MoeExperts(nn.Module):
             ep_rank = torch.zeros_like(rank)
         rank_id = ep_rank.view(1, 1).to(torch.int32)
 
-        # Routed experts via TKG kernel (top_k capped at 8 for decode due to NKI limit)
+        # Routed experts via TKG kernel
         routed_output = NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0),
             gamma=(1.0 + self.post_attention_layernorm.weight).unsqueeze(0).to(torch.float32),
