@@ -30,7 +30,7 @@ from vllm_neuron.model.neuron_config import NeuronConfig
 from vllm_neuron.utils.executor import MPExecutor
 from test_moe import _load_moe_weights, MODEL_PATH
 
-GPU_DUMPS = "/home/hnchn/debug_tensors/gpu_dumps_decode/gpu/prefill_states"
+GPU_DUMPS = os.environ.get("GPU_DUMPS")
 
 
 class MoEIsolationWrapper(nn.Module):
@@ -40,13 +40,18 @@ class MoEIsolationWrapper(nn.Module):
     positions = [0,1,...,real_len-1, 0,0,...] so the MoE's padding_mask (argmax(positions))
     excludes the padding rows.
     """
-    def __init__(self, layer, real_len, pad_len, num_experts, aff_probe_scale=None):
+    def __init__(self, layer, real_len, pad_len, num_experts, aff_probe_scale=None, is_decode=False):
         super().__init__()
         self.mlp = layer.mlp
-        # WORKAROUND for neuronx-cc _rsqrt LowerToSendRecv bug on the isolated-MoE graph:
-        # bypass the MoE's internal RMSNorm (feed the already-normed input, post_attn_norm_output).
-        # post_attention_layernorm lives on layer.mlp.experts (Qwen3_5MoeExperts), NOT layer.mlp.
-        self.mlp.experts.post_attention_layernorm = torch.nn.Identity()
+        self.is_decode = is_decode
+        # Prefill (moe_cte) path: bypass the MoE's internal RMSNorm (feed the already-normed
+        # input, post_attn_norm_output) to dodge the neuronx-cc _rsqrt LowerToSendRecv bug on
+        # the isolated-MoE graph. post_attention_layernorm lives on layer.mlp.experts.
+        # Decode (moe_block_tkg) path: the RMSNorm is FUSED into the TKG kernel via
+        # gamma=(1+post_attention_layernorm.weight), so we must NOT replace it with Identity
+        # (forward_decode reads .weight) and we feed the PRE-norm input instead.
+        if not is_decode:
+            self.mlp.experts.post_attention_layernorm = torch.nn.Identity()
         self.rank = dist.get_rank()
         self.real_len = real_len
         self.pad_len = pad_len
@@ -88,16 +93,23 @@ class MoEIsolationWrapper(nn.Module):
         self.mlp.experts.register_buffer("_token_position_sample_debug", torch.zeros(4096, dtype=torch.int32), persistent=False)
 
     def forward(self, moe_input):
-        # moe_input: [real_len, H] — GPU pre-norm MoE input (post_attn_norm_input).
+        # moe_input: [real_len, H] — GPU MoE input.
         H = moe_input.shape[1]
-        pad = torch.zeros(self.pad_len - self.real_len, H, dtype=moe_input.dtype, device=moe_input.device)
-        hidden = torch.cat([moe_input, pad], dim=0)  # [pad_len, H], padding rows = 0 (masked)
-        positions = torch.nn.functional.pad(
-            torch.arange(self.real_len, device=moe_input.device, dtype=torch.int32),
-            (0, self.pad_len - self.real_len),
-        )  # -> argmax(positions) = real_len-1 -> padding_mask excludes rows >= real_len
         rank = torch.tensor(self.rank, device=moe_input.device)
-        moe_out = self.mlp(hidden, positions=positions, is_decode=False, rank=rank)
+        if self.is_decode:
+            # Decode: run the real decode tokens directly (no padding). forward_decode
+            # ignores `positions` and applies the RMSNorm inside the TKG kernel via gamma,
+            # so moe_input must be the PRE-norm input (post_attn_norm_input).
+            positions = torch.arange(self.real_len, device=moe_input.device, dtype=torch.int32)
+            moe_out = self.mlp(moe_input, positions=positions, is_decode=True, rank=rank)
+        else:
+            pad = torch.zeros(self.pad_len - self.real_len, H, dtype=moe_input.dtype, device=moe_input.device)
+            hidden = torch.cat([moe_input, pad], dim=0)  # [pad_len, H], padding rows = 0 (masked)
+            positions = torch.nn.functional.pad(
+                torch.arange(self.real_len, device=moe_input.device, dtype=torch.int32),
+                (0, self.pad_len - self.real_len),
+            )  # -> argmax(positions) = real_len-1 -> padding_mask excludes rows >= real_len
+            moe_out = self.mlp(hidden, positions=positions, is_decode=False, rank=rank)
         return (moe_out, self.mlp.experts._router_debug, self.mlp.experts._router_logits_debug,
                 self.mlp.experts._shared_output_debug, self.mlp.experts._routed_output_debug,
                 self.mlp.experts._aff_sum_debug,
@@ -154,7 +166,7 @@ def test_moe_isolation(world_size, layer_idx, pad_len):
         aff_probe_scale = None
         wrapped = MoEIsolationWrapper(layer, real_len=real_len, pad_len=pad_len, num_experts=ne,
                                       aff_probe_scale=aff_probe_scale)
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -334,5 +346,89 @@ def test_moe_isolation(world_size, layer_idx, pad_len):
                 print(f"      token {t} expert {e}: logit Neuron={router_logits[t][e].item():.5f} "
                       f"GPU=(n/a: dump has no full logits)", flush=True)
         assert diff.max() < 1.0, f"MoE isolation diff too large: {diff.max():.6f}"
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_isolation_decode(world_size, layer_idx):
+    """Decode-stage MoE isolation: feed the GPU decode MoE input into layer.mlp with
+    is_decode=True and compare moe_output vs the GPU dump.
+
+    This exercises forward_decode -> NF.moe_block_tkg (the TKG kernel), NOT moe_cte. When the
+    dynamic wiring in model_bf16.forward_decode is re-enabled (is_all_expert_dynamic), this test
+    covers that path — use it to check dynamic-vs-static accuracy regression by running it once
+    with the dynamic wiring commented (static all-expert = golden) and once uncommented.
+
+    Input is the PRE-norm MoE input (post_attn_norm_input): forward_decode fuses the RMSNorm
+    into the kernel via gamma, so we must feed pre-norm and must NOT bypass the norm module.
+    Set GPU_DUMPS to the directory holding the decode dumps (layer{idx}_post_attn_norm_input.pt,
+    layer{idx}_moe_output.pt).
+    """
+    dt = torch.bfloat16
+
+    def _load(name):
+        p = os.path.join(GPU_DUMPS, f"layer{layer_idx}_{name}.pt")
+        if not os.path.exists(p):
+            pytest.skip(f"Missing GPU decode dump: {p}")
+        return torch.load(p)
+
+    x = _load("post_attn_norm_input")                 # PRE-norm MoE input (kernel norms internally)
+    x = (x[0] if x.dim() == 3 else x).to(dt)          # [real_len, H]
+    real_len = x.shape[0]
+    gpu_moe = _load("moe_output")
+    gpu_moe = (gpu_moe[0] if gpu_moe.dim() == 3 else gpu_moe).float()   # [real_len, H]
+
+    print(f"\n  === MoE DECODE isolation: layer{layer_idx} real_len={real_len} ===", flush=True)
+    print(f"  input max={x.float().abs().max():.6f}  GPU moe_output max={gpu_moe.abs().max():.6f}", flush=True)
+
+    def model_load():
+        rank = dist.get_rank()
+        from vllm.config import get_current_vllm_config
+        vllm_config = get_current_vllm_config()
+        vllm_config.parallel_config.enable_expert_parallel = True
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = layer_idx + 1
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
+        ne = layer.mlp.experts.total_num_experts
+        wrapped = MoEIsolationWrapper(layer, real_len=real_len, pad_len=real_len,
+                                      num_experts=ne, is_decode=True)
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
+
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    try:
+        executor.dispatch(x)
+        res_all = executor.collect(timeout=1200)
+        res = res_all[0]
+        moe_out = res[0][:real_len].float()          # [real_len, H]
+
+        # ---- moe_output vs GPU ----
+        diff = (moe_out - gpu_moe).abs()
+        fi = diff.flatten().argmax()
+        gmax = gpu_moe.abs().max()
+        rel = (diff.max() / gmax).item() if gmax > 0 else float("inf")
+        H = moe_out.shape[1]
+        print(f"\n  moe_output(decode): rel_max={rel:.4f} diff_max={diff.max():.6f} mean={diff.mean():.6f} "
+              f"median={diff.flatten().median():.6f} | Neuron={moe_out.flatten()[fi].item():.6f} "
+              f"GPU={gpu_moe.flatten()[fi].item():.6f} @(tok={(fi//H).item()},ch={(fi%H).item()})", flush=True)
+
+        # ---- per-token magnitude ratio (localizes any token/expert-specific regression) ----
+        print(f"\n  per-token moe_output |max| ratio (Neuron/GPU):", flush=True)
+        for t in range(real_len):
+            nr, gr = moe_out[t], gpu_moe[t]
+            d = (nr - gr).abs()
+            ci = d.argmax().item()
+            gmx = gr.abs().max().item()
+            ratio = (nr.abs().max().item() / gmx) if gmx > 0 else float("inf")
+            print(f"    tok{t:2d}: |max| N={nr.abs().max().item():.5f} G={gmx:.5f} ratio={ratio:.2f} | "
+                  f"max_diff={d.max().item():.6f}@ch{ci} N={nr[ci].item():.6f} G={gr[ci].item():.6f}", flush=True)
+
+        assert diff.max() < 1.0, f"MoE decode isolation diff too large: {diff.max():.6f}"
     finally:
         executor.shutdown()

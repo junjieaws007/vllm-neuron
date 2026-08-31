@@ -29,7 +29,7 @@ from vllm.distributed.parallel_state import get_tp_group
 from vllm_neuron import envs
 import vllm_neuron.functional as NF
 
-MODEL_PATH = "/kaena/models/Qwen3.5-397B-A17B"
+MODEL_PATH = os.environ.get("MODEL_PATH", "/ustore/fsx/shared_rw/models/Qwen3.5-397B-A17B")
 
 
 def _get_hf_reference(dt=torch.bfloat16):
@@ -213,7 +213,7 @@ def test_1layer_prefill_vs_hf(world_size):
         wrapped = LayerWrapper(layer, seq_len=T_real)
         if cpu_mode:
             return wrapped
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -471,7 +471,7 @@ def test_Nlayers_prefill_vs_hf(world_size, num_layers):
             layers.append(layer)
 
         wrapped = ThreeLayerWrapper(layers, seq_len=T_total)
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -665,7 +665,7 @@ def test_1layer_deltanet_decode_vs_gpu(world_size):
         layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=0).to(dt).eval()
         _load_layer_weights(layer, rank=rank)
         wrapped = DecodeDeltaNetOnlyWrapper(layer, prefill_states=prefill_states, layer_idx=0)
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -754,7 +754,7 @@ def test_3layers_decode_vs_gpu(world_size, num_layers):
             layers.append(layer)
 
         wrapped = DecodeLayerWrapper(layers, prefill_states=prefill_states)
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -1086,7 +1086,7 @@ def test_4layers_multistep_decode_vs_gpu(world_size):
         if rank == 0:
             print(f"  [DEBUG] config: head_dim={config.head_dim} rope_theta={config.rope_theta} "
                   f"partial_rotary_factor={config.partial_rotary_factor} mrope_section={config.mrope_section}", flush=True)
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -1494,7 +1494,7 @@ def test_1layer_prefill_sublayers_vs_gpu(world_size, pad_len_cfg):
             layer, config=config, prefill_len=prefill_len, embed_tokens=embed_tokens, pad_len=_pad_len,
             gpu_moe_input=gpu_moe_input,
         )
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -1684,7 +1684,10 @@ def test_4layers_prefill_decode_vs_gpu(world_size):
       sampled token id against GPU step dumps.
     """
     dt = torch.bfloat16
-    gpu_dumps = "/home/hnchn/debug_tensors/gpu_dumps_decode"
+    # GPU decode dump ROOT (contains gpu/prefill_states and gpu/step{N}). Env-overridable.
+    # MEL:    /home/hnchn/debug_tensors/gpu_dumps_decode
+    # Kaizen: /home/hnchn/dumps_decode
+    gpu_dumps = os.environ.get("GPU_DUMPS", "/home/hnchn/dumps_decode")
     num_layers = 4
 
     input_path = os.path.join(gpu_dumps, "gpu", "step0", "layer0_input_norm_input.pt")
@@ -1743,7 +1746,7 @@ def test_4layers_prefill_decode_vs_gpu(world_size):
             embed_tokens=embed_tokens, norm_final=norm_final, lm_head=lm_head,
             pad_len=256,   # match vLLM num_batched_tokens bucket (run_4L uses 256)
         )
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -1957,7 +1960,7 @@ def test_1layer_pre_moe_prefill_vs_hf(world_size):
         layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=0).to(dt).eval()
         _load_layer_weights(layer, rank=rank)
         wrapped = PreMoEWrapper(layer)
-        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:
@@ -2122,7 +2125,7 @@ def test_4layers_full_model_prefill_vs_hf(world_size):
         #     wrapped.model.layers[i] = torch.compile(layer, fullgraph=True, backend="vllm_neuron")
         # wrapped.model.norm = torch.compile(wrapped.model.norm, fullgraph=True, backend="vllm_neuron")
 
-        return torch.compile(wrapped, fullgraph=True, backend="vllm_neuron")
+        return torch.compile(wrapped, fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
     try:

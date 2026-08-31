@@ -25,7 +25,7 @@ from vllm_neuron.utils.executor import MPExecutor
 from vllm_neuron.utils.weight_loader import get_weight_loader
 from vllm_neuron import envs
 
-MODEL_PATH = "/kaena/models/Qwen3.5-397B-A17B"
+MODEL_PATH = os.environ.get("MODEL_PATH")
 
 
 class MoEWrapper(nn.Module):

@@ -1974,9 +1974,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self._draft_tensor_capture = None
         self._encoder_tensor_capture = None
 
-        # Compile model with vllm_neuron backend for Neuron execution
-        # This is where torch.compile uses the registered "vllm_neuron" backend
-        logger.info("Compiling model with vllm_neuron backend")
+        # Compile model for Neuron execution via the registered "neuron_libtorch"
+        # backend (FX capture uses "neuron_libtorch_graph_capture"). Both are
+        # registered in vllm_neuron.__init__._init_backend().
+        logger.info("Compiling model with neuron_libtorch backend")
 
         # Disable dynamo cache limit — recompilations are caught at runtime
         # by FailOnRecompileLimitHit, so a static limit adds no value.
