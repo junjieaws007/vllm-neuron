@@ -1194,6 +1194,28 @@ class Qwen3_5MoeExperts(nn.Module):
             ep_rank = torch.zeros_like(rank)
         rank_id = ep_rank.view(1, 1).to(torch.int32)
 
+        # Dynamic all-expert: is_all_expert_dynamic skips DLoC blocks with no routed
+        # tokens. With n_static_blocks=0 every block is dynamic, so local experts a
+        # token didn't route to are skipped entirely (big win at low decode batch,
+        # where T*top_k/E_total << 1 and most of the 8 local experts are unused).
+        # A static first block only helps when routing is dense enough that it's
+        # almost always occupied — gate on routing density = T * top_k / E_total.
+        # block_size must be passed explicitly (the kernel validates block_size != None
+        # for is_all_expert_dynamic; the "fallback to T" is downstream of that check).
+        # Use the whole token count as one block -> the single block is dynamic.
+        # TODO: choose an optimal block_size as a function of num_tokens (and routing
+        # density) instead of block_size == num_tokens. A single T-sized block only
+        # skips an expert when NONE of the T tokens route to it (coarse); smaller
+        # blocks give finer per-block skipping at higher decode batch, trading DLoC
+        # overhead vs. skipped compute. Needs tuning/measurement per T.
+        # RE-ENABLED for dynamic-vs-static accuracy regression testing. NOTE: previously this
+        # produced different (incorrect) results vs the static all-expert path — under
+        # investigation. Comment these 3 lines (and the dynamic kwargs below) to fall back to
+        # the static all-expert golden.
+        num_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        routing_density = num_tokens * self.num_experts_per_token / self.total_num_experts
+        n_static_blocks = 1 if routing_density > 1 else 0
+
         # Routed experts via TKG kernel
         routed_output = NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0),
@@ -1216,6 +1238,9 @@ class Qwen3_5MoeExperts(nn.Module):
             hidden_act_fn=ActFnType.SiLU,
             router_mm_dtype=nl.bfloat16,
             is_all_expert=True,
+            is_all_expert_dynamic=True,
+            block_size=num_tokens,
+            n_static_blocks=n_static_blocks,
             skip_router_logits=True,
         )
 
