@@ -106,7 +106,7 @@ def test_moe_neuron(world_size):
             hf_config.text_config.num_hidden_layers = 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=0).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=0).to(dt).eval()
         _load_moe_weights(layer, rank=rank)
         wrapped = MoEWrapper(layer)
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
@@ -260,7 +260,7 @@ def test_moe_real_inputs(world_size, layer_idx):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         wrapped = MoEWrapper(layer, real_len=x.shape[1], pad_len=256)  # pad like run_4L
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
@@ -328,7 +328,7 @@ def test_moe_vs_gpu(world_size, layer_idx):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         wrapped = MoEWrapper(layer)
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
@@ -399,7 +399,7 @@ def test_router_vs_gpu(world_size, layer_idx):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         wrapped = RouterOnlyWrapper(layer)
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
@@ -540,7 +540,7 @@ def test_routed_experts_vs_gpu(world_size, layer_idx):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         wrapped = RoutedOnlyWrapper(layer)
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
@@ -678,7 +678,7 @@ def test_routed_experts_gpu_affinities(world_size, layer_idx):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         wrapped = RoutedWithGpuAffinitiesWrapper(layer)
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")
@@ -771,7 +771,7 @@ def test_shared_expert_real_inputs(world_size, layer_idx):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         wrapped = SharedExpertWrapper(layer)
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="vllm_neuron")

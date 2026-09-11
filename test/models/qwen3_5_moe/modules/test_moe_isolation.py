@@ -158,7 +158,7 @@ def test_moe_isolation(world_size, layer_idx, pad_len):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         ne = layer.mlp.experts.total_num_experts
         # AFFINITY-SCALE PROBE: set to 0.5 to test if moe_cte applies POST_SCALE (routed should
@@ -394,7 +394,7 @@ def test_moe_isolation_decode(world_size, layer_idx):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
         neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=layer_idx).to(dt).eval()
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
         ne = layer.mlp.experts.total_num_experts
         wrapped = MoEIsolationWrapper(layer, real_len=real_len, pad_len=real_len,

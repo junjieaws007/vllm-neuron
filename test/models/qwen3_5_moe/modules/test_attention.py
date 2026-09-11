@@ -433,7 +433,7 @@ def test_4layers_decode(world_size):
         attn_tp_size = min(64, config.num_attention_heads)  # 32
         is_attn_replica = rank >= attn_tp_size
         for i in range(num_layers):
-            layer = Qwen3_5MoeDecoderLayer(config, batch_size=1, layer_idx=i).to(dt).eval()
+            layer = Qwen3_5MoeDecoderLayer(config, layer_idx=i).to(dt).eval()
             if i == 3 and is_attn_replica:
                 # Replica ranks: only load MoE weights, not attention weights
                 _load_layer_weights_idx(layer, rank=rank, layer_idx=i, skip_attn=True)

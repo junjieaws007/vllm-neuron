@@ -49,6 +49,15 @@ def main():
         help="Number of discarded warmup passes before the measured run "
              "(excludes compile / first-run overhead). 0 to disable.",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=int,
+        default=None,
+        help="If set, run a batched throughput pass that submits this many prompts in a "
+             "single generate() call so they decode together (decode batch ~= concurrency, "
+             "rounded up to a num_seqs bucket). Requires max_num_seqs >= concurrency and the "
+             "matching bucket in num_seqs_buckets (e.g. 128).",
+    )
     args = parser.parse_args()
 
     additional_config = {
@@ -56,7 +65,7 @@ def main():
             "quantization": "bf16",
             "on_device_sampling_config": {},
             "num_batched_tokens_buckets": [256],
-            "num_seqs_buckets": [1],
+            "num_seqs_buckets": [128],
             "ep_degree": 64,
         },
         # NRT profiling via vLLM's profiler interface (see
@@ -91,7 +100,7 @@ def main():
         model=args.model_checkpoint,
         max_model_len=256,
         max_num_batched_tokens=256,
-        max_num_seqs=1,
+        max_num_seqs=128,
         block_size=128,
         tensor_parallel_size=64,
         enable_chunked_prefill=False,
@@ -123,76 +132,127 @@ def main():
     # Warmup pass(es): discarded so the profiled + measured run excludes compile /
     # first-run overhead. Kept outside start_profile() so the profile captures the
     # warm steady state.
-    for w in range(max(args.warmup, 0)):
-        print(f"=== Warmup {w+1}/{args.warmup} (discarded) ===", flush=True)
-        _ = llm.generate(token_prompts, sampling_params, use_tqdm=False)
-    if args.warmup > 0:
-        print("=== Warmup done ===", flush=True)
+    _batched_mode = bool(args.concurrency and args.concurrency > 1)
 
-    # ---- Measured run (wall-clock) ----
-    # RequestOutput.metrics is not populated by the offline V1 engine, so time each
-    # request with the host wall clock. One prompt at a time gives per-request E2E
-    # (max_num_seqs=1 means batching wouldn't help anyway). TTFT comes from a
-    # separate max_tokens=1 pass (prefill + first token); TPOT is the remaining
-    # decode wall time / (n_out - 1). NOTE: wall-clock includes host dispatch /
-    # detokenize overhead, so treat these as relative (e.g. GPU vs Neuron) numbers,
-    # not absolute device latency (use the NRT device profile for that).
-    sp_ttft = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0)
+    # Per-request latency loop (always batch 1). Skipped when concurrency > 1 -- in that
+    # case only the batched throughput run at the end executes.
+    if not _batched_mode:
+        for w in range(max(args.warmup, 0)):
+            print(f"=== Warmup {w+1}/{args.warmup} (discarded) ===", flush=True)
+            _ = llm.generate(token_prompts, sampling_params, use_tqdm=False)
+        if args.warmup > 0:
+            print("=== Warmup done ===", flush=True)
 
-    llm.start_profile()
-    results = []  # (RequestOutput, e2e_wall_seconds)
-    t_all0 = time.perf_counter()
-    for p in token_prompts:
+        # ---- Measured run (wall-clock) ----
+        # RequestOutput.metrics is not populated by the offline V1 engine, so time each
+        # request with the host wall clock. One prompt at a time gives per-request E2E
+        # (max_num_seqs=1 means batching wouldn't help anyway). TTFT comes from a
+        # separate max_tokens=1 pass (prefill + first token); TPOT is the remaining
+        # decode wall time / (n_out - 1). NOTE: wall-clock includes host dispatch /
+        # detokenize overhead, so treat these as relative (e.g. GPU vs Neuron) numbers,
+        # not absolute device latency (use the NRT device profile for that).
+        sp_ttft = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0)
+
+        llm.start_profile()
+        results = []  # (RequestOutput, e2e_wall_seconds)
+        t_all0 = time.perf_counter()
+        for p in token_prompts:
+            t0 = time.perf_counter()
+            outs = llm.generate([p], sampling_params, use_tqdm=False)
+            results.append((outs[0], time.perf_counter() - t0))
+        wall_total = time.perf_counter() - t_all0
+        llm.stop_profile()
+
+        # TTFT pass (max_tokens=1), outside the profile so it doesn't pollute the trace.
+        ttft_by_idx = {}
+        for idx, p in enumerate(token_prompts):
+            t0 = time.perf_counter()
+            _ = llm.generate([p], sp_ttft, use_tqdm=False)
+            ttft_by_idx[idx] = time.perf_counter() - t0
+
+        rows = []
+        for idx, (output, e2e) in enumerate(results):
+            prompt = output.prompt
+            print(f"\n{'='*60}")
+            print(f"Prompt: {prompt!r}")
+            first_logprobs = output.outputs[0].logprobs[0] if output.outputs[0].logprobs else None
+            if first_logprobs:
+                print("First token top-5 logprobs:")
+                sorted_lp = sorted(first_logprobs.items(), key=lambda x: x[1].logprob, reverse=True)[:5]
+                for i, (tok_id, lp) in enumerate(sorted_lp):
+                    print(f"  {i+1}. {tok_id:>6} ({lp.decoded_token!r:>12}): {lp.logprob:.4f}")
+            print(f"Output: {output.outputs[0].text!r}")
+
+            # Per-request TTFT / TPOT / E2E (wall-clock).
+            n_out = len(output.outputs[0].token_ids)
+            ttft = ttft_by_idx[idx]
+            tpot = (e2e - ttft) / (n_out - 1) if n_out > 1 else float("nan")
+            decode_tps = (1.0 / tpot) if (tpot == tpot and tpot > 0) else float("nan")
+            e2e_tps = (n_out / e2e) if e2e > 0 else float("nan")
+            print(f"Perf[wallclock]: TTFT={ttft*1000:.1f} ms | TPOT={tpot*1000:.1f} ms "
+                  f"({decode_tps:.1f} tok/s) | E2E={e2e*1000:.1f} ms for {n_out} tok "
+                  f"({e2e_tps:.1f} tok/s)")
+            rows.append({"ttft": ttft, "tpot": tpot, "e2e": e2e, "n_out": n_out})
+
+        # ---- Summary ----
+        ttfts = [r["ttft"] for r in rows]
+        valid_tpot = [r["tpot"] for r in rows if r["tpot"] == r["tpot"]]  # drop NaN
+        e2es = [r["e2e"] for r in rows]
+        print(f"\n=== PERF SUMMARY (wallclock) — {len(rows)} prompts, max_tokens={args.max_tokens} ===")
+        if ttfts:
+            print(f"  mean TTFT = {st.mean(ttfts)*1000:.1f} ms (p50={st.median(ttfts)*1000:.1f})")
+        if valid_tpot:
+            print(f"  mean TPOT = {st.mean(valid_tpot)*1000:.1f} ms "
+                  f"(p50={st.median(valid_tpot)*1000:.1f}) -> {1/st.mean(valid_tpot):.1f} tok/s decode")
+        if e2es:
+            print(f"  mean E2E  = {st.mean(e2es)*1000:.1f} ms")
+        print(f"  wall-clock total (measured passes) = {wall_total*1000:.1f} ms")
+
+    # ---- Batched concurrency run (throughput) ----
+    # Submits `--concurrency` prompts in ONE generate() call so they decode together,
+    # forming a decode batch of that size (rounded up to a num_seqs bucket). This is how
+    # to exercise batch>1: the per-request loop above always runs at batch 1. Requires
+    # max_num_seqs >= concurrency and the matching bucket in num_seqs_buckets.
+    if _batched_mode:
+        conc = args.concurrency
+        conc_prompts = [token_prompts[i % len(token_prompts)] for i in range(conc)]
+        for w in range(max(args.warmup, 0)):
+            print(f"=== Warmup {w+1}/{args.warmup} (discarded, batch {conc}) ===", flush=True)
+            _ = llm.generate(conc_prompts, sampling_params, use_tqdm=False)
+        print(f"\n=== Batched concurrency run: {conc} prompts submitted together "
+              f"(decode batch ~{conc}), max_tokens={args.max_tokens} ===", flush=True)
+        llm.start_profile()
         t0 = time.perf_counter()
-        outs = llm.generate([p], sampling_params, use_tqdm=False)
-        results.append((outs[0], time.perf_counter() - t0))
-    wall_total = time.perf_counter() - t_all0
-    llm.stop_profile()
+        conc_outs = llm.generate(conc_prompts, sampling_params, use_tqdm=False)
+        wall = time.perf_counter() - t0
+        llm.stop_profile()
+        total_out = sum(len(o.outputs[0].token_ids) for o in conc_outs)
+        print(f"  {conc} reqs | {total_out} output tokens | wall={wall*1000:.1f} ms "
+              f"| aggregate throughput={total_out / wall:.1f} tok/s", flush=True)
+        for o in conc_outs[:3]:
+            print(f"  sample output: {o.outputs[0].text!r}", flush=True)
 
-    # TTFT pass (max_tokens=1), outside the profile so it doesn't pollute the trace.
-    ttft_by_idx = {}
-    for idx, p in enumerate(token_prompts):
-        t0 = time.perf_counter()
-        _ = llm.generate([p], sp_ttft, use_tqdm=False)
-        ttft_by_idx[idx] = time.perf_counter() - t0
-
-    rows = []
-    for idx, (output, e2e) in enumerate(results):
-        prompt = output.prompt
-        print(f"\n{'='*60}")
-        print(f"Prompt: {prompt!r}")
-        first_logprobs = output.outputs[0].logprobs[0] if output.outputs[0].logprobs else None
-        if first_logprobs:
-            print("First token top-5 logprobs:")
-            sorted_lp = sorted(first_logprobs.items(), key=lambda x: x[1].logprob, reverse=True)[:5]
-            for i, (tok_id, lp) in enumerate(sorted_lp):
-                print(f"  {i+1}. {tok_id:>6} ({lp.decoded_token!r:>12}): {lp.logprob:.4f}")
-        print(f"Output: {output.outputs[0].text!r}")
-
-        # Per-request TTFT / TPOT / E2E (wall-clock).
-        n_out = len(output.outputs[0].token_ids)
-        ttft = ttft_by_idx[idx]
-        tpot = (e2e - ttft) / (n_out - 1) if n_out > 1 else float("nan")
-        decode_tps = (1.0 / tpot) if (tpot == tpot and tpot > 0) else float("nan")
-        e2e_tps = (n_out / e2e) if e2e > 0 else float("nan")
-        print(f"Perf[wallclock]: TTFT={ttft*1000:.1f} ms | TPOT={tpot*1000:.1f} ms "
-              f"({decode_tps:.1f} tok/s) | E2E={e2e*1000:.1f} ms for {n_out} tok "
-              f"({e2e_tps:.1f} tok/s)")
-        rows.append({"ttft": ttft, "tpot": tpot, "e2e": e2e, "n_out": n_out})
-
-    # ---- Summary ----
-    ttfts = [r["ttft"] for r in rows]
-    valid_tpot = [r["tpot"] for r in rows if r["tpot"] == r["tpot"]]  # drop NaN
-    e2es = [r["e2e"] for r in rows]
-    print(f"\n=== PERF SUMMARY (wallclock) — {len(rows)} prompts, max_tokens={args.max_tokens} ===")
-    if ttfts:
-        print(f"  mean TTFT = {st.mean(ttfts)*1000:.1f} ms (p50={st.median(ttfts)*1000:.1f})")
-    if valid_tpot:
-        print(f"  mean TPOT = {st.mean(valid_tpot)*1000:.1f} ms "
-              f"(p50={st.median(valid_tpot)*1000:.1f}) -> {1/st.mean(valid_tpot):.1f} tok/s decode")
-    if e2es:
-        print(f"  mean E2E  = {st.mean(e2es)*1000:.1f} ms")
-    print(f"  wall-clock total (measured passes) = {wall_total*1000:.1f} ms")
+        # Batch-correctness: under greedy, all sequences sharing a prompt must produce
+        # byte-identical token ids. Divergence => cross-sequence contamination at batch>1
+        # (KV / DeltaNet state / routing bleeding across the batch).
+        from collections import defaultdict
+        groups = defaultdict(list)
+        for i, o in enumerate(conc_outs):
+            groups[conc_prompts[i]].append((i, tuple(o.outputs[0].token_ids), o.outputs[0].text))
+        print(f"\n=== Batch-consistency check (same prompt -> identical greedy output) ===", flush=True)
+        all_match = True
+        for items in groups.values():
+            ref_idx, ref_ids, ref_text = items[0]
+            bad = [(i, txt) for i, ids, txt in items if ids != ref_ids]
+            ok = not bad
+            all_match = all_match and ok
+            print(f"  prompt idx {ref_idx} x{len(items)}: "
+                  f"{'MATCH' if ok else f'MISMATCH at idx {[i for i, _ in bad]}'}", flush=True)
+            if not ok:
+                print(f"    ref idx {ref_idx}: {ref_text!r}", flush=True)
+                for i, txt in bad:
+                    print(f"    bad idx {i}: {txt!r}", flush=True)
+        print(f"  RESULT: {'ALL IDENTICAL' if all_match else 'DIVERGENCE DETECTED'}", flush=True)
 
 
 if __name__ == "__main__":

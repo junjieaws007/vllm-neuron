@@ -1202,19 +1202,12 @@ class Qwen3_5MoeExperts(nn.Module):
         # almost always occupied — gate on routing density = T * top_k / E_total.
         # block_size must be passed explicitly (the kernel validates block_size != None
         # for is_all_expert_dynamic; the "fallback to T" is downstream of that check).
-        # Use the whole token count as one block -> the single block is dynamic.
-        # TODO: choose an optimal block_size as a function of num_tokens (and routing
-        # density) instead of block_size == num_tokens. A single T-sized block only
-        # skips an expert when NONE of the T tokens route to it (coarse); smaller
-        # blocks give finer per-block skipping at higher decode batch, trading DLoC
-        # overhead vs. skipped compute. Needs tuning/measurement per T.
-        # RE-ENABLED for dynamic-vs-static accuracy regression testing. NOTE: previously this
-        # produced different (incorrect) results vs the static all-expert path — under
-        # investigation. Comment these 3 lines (and the dynamic kwargs below) to fall back to
-        # the static all-expert golden.
-        num_tokens = hidden_states.numel() // hidden_states.shape[-1]
-        routing_density = num_tokens * self.num_experts_per_token / self.total_num_experts
-        n_static_blocks = 1 if routing_density > 1 else 0
+        # STATIC all-expert baseline (dynamic disabled for batch-128 bring-up). To re-enable
+        # the dynamic path, uncomment the 3 lines below and restore the dynamic kwargs.
+        # num_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        # routing_density = num_tokens * self.num_experts_per_token / self.total_num_experts
+        # n_static_blocks = 1 if routing_density > 1 else 0
+        # block_size = num_tokens
 
         # Routed experts via TKG kernel
         routed_output = NF.moe_block_tkg(
@@ -1238,9 +1231,9 @@ class Qwen3_5MoeExperts(nn.Module):
             hidden_act_fn=ActFnType.SiLU,
             router_mm_dtype=nl.bfloat16,
             is_all_expert=True,
-            is_all_expert_dynamic=True,
-            block_size=num_tokens,
-            n_static_blocks=n_static_blocks,
+            # is_all_expert_dynamic=True,
+            # block_size=block_size,
+            # n_static_blocks=n_static_blocks,
             skip_router_logits=True,
         )
 
@@ -1473,7 +1466,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
     Dispatches between full attention and Gated DeltaNet based on layer_types.
     """
 
-    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int, layer_idx: int):
+    def __init__(self, config: Qwen3_5MoeConfig, layer_idx: int):
         super().__init__()
         self.input_layernorm = Qwen3_5MoeRMSNorm(
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
@@ -1541,7 +1534,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
 class Qwen3_5MoeModel(nn.Module):
     """Qwen3.5 MoE transformer backbone with SP."""
 
-    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int):
+    def __init__(self, config: Qwen3_5MoeConfig):
         super().__init__()
         self.config = config
 
@@ -1557,7 +1550,7 @@ class Qwen3_5MoeModel(nn.Module):
 
         self.layers = nn.ModuleList(
             [
-                Qwen3_5MoeDecoderLayer(config, batch_size, layer_idx)
+                Qwen3_5MoeDecoderLayer(config, layer_idx)
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
@@ -1653,10 +1646,10 @@ class Qwen3_5MoeModel(nn.Module):
 class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
     """Qwen3.5 MoE model with language modeling head (text-only)."""
 
-    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int):
+    def __init__(self, config: Qwen3_5MoeConfig):
         super().__init__()
         self.config = config
-        self.model = Qwen3_5MoeModel(config, batch_size)
+        self.model = Qwen3_5MoeModel(config)
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -1788,7 +1781,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
     @classmethod
     def from_configs(cls, hf_config: PretrainedConfig, neuron_config: NeuronConfig):
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
-        return cls(config, batch_size=1)
+        return cls(config)
 
     def get_kv_spec(self):
         layers = []
@@ -2030,8 +2023,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWarmup):
     """Qwen3.5 MoE multimodal model with vision encoder + text decoder."""
 
-    def __init__(self, config: Qwen3_5MoeConfig, batch_size: int, vision_config):
-        super().__init__(config, batch_size)
+    def __init__(self, config: Qwen3_5MoeConfig, vision_config):
+        super().__init__(config)
         self.vision_config = vision_config
         self.visual = Qwen3VLVisionModel(vision_config, dtype=torch.bfloat16)
 
@@ -2111,7 +2104,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWa
         if hf_vision is None and hasattr(hf_config, "text_config"):
             hf_vision = hf_config.vision_config
         vision_config = Qwen3VLVisionConfig.from_hf_config(hf_vision, vision_neuron_config)
-        return cls(config, batch_size=1, vision_config=vision_config)
+        return cls(config, vision_config=vision_config)
 
     def load_weights(
         self, checkpoint_path: str, device: torch.device, cache_dir: str | None
