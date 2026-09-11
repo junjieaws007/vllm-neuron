@@ -2735,6 +2735,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # and handling the second as a new request.
         for req_id in scheduler_output.finished_req_ids:
             self.input_batch.remove_request(req_id)
+            # Return this request's stable DeltaNet state slot to the free pool.
+            _dn_mgr = getattr(self, "_deltanet_state_mgr", None)
+            if _dn_mgr is not None:
+                _dn_mgr.release(req_id)
 
         # Free the cached encoder outputs.
         # NOTE: upstream GPUModelRunner stores encoder cache as a dict[str, torch.Tensor]
@@ -5724,13 +5728,66 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if mgr is not None:
             num_reqs = self.input_batch.num_reqs
             req_ids = self.input_batch.req_ids[:num_reqs]
-            slot_list = [self.input_batch.req_id_to_index[r] for r in req_ids]
-            slot_list = slot_list + [0] * (padded_num_reqs - len(slot_list))
+            # Stable per-request slot (NOT req_id_to_index, which is 0 during a single-request
+            # prefill but i during the full decode batch — that mismatch scattered every
+            # prefill's DeltaNet state to slot 0). slot_for() assigns a fixed slot per request
+            # for its lifetime, so prefill writes and decode reads hit the same slot.
+            slot_list = [mgr.slot_for(r) for r in req_ids]
+            # Padding rows -> a RESERVED scratch slot (index == max_num_reqs), NOT slot 0.
+            # The state cache is sized max_num_reqs+1, so padding rows' (discarded) state
+            # write-back via index_copy_ in DeltaNet _forward_decode lands on the scratch
+            # slot and can't corrupt a real request's state (batch>1 correctness).
+            pad_slot = self.max_num_reqs
+            slot_list = slot_list + [pad_slot] * (padded_num_reqs - len(slot_list))
             state_slots = torch.tensor(
                 slot_list, dtype=torch.int32, device=self.device
             )
             for dn_layer in mgr.spec.layers:
                 attn_metadata[dn_layer.name] = {"state_slots": state_slots}
+
+            # DEBUG (gated): prefill-side — which slot(s) each prefill targets. The model scatters
+            # state_slots[:B] (B = prefill forward batch). If num_reqs>1 here while the forward is
+            # B=1, only state_slots[0] is written -> only the first slot receives the prefill state.
+            if os.environ.get("DEBUG_PREFILL_STATE") == "1" and not is_decode:
+                logger.info(
+                    "DEBUG_PREFILL_WRITE: num_reqs=%d max_query_len=%d slot_list=%s",
+                    num_reqs, max_query_len, slot_list[:16],
+                )
+
+            # DEBUG (gated): verify per-sequence DeltaNet state is correct after prefill.
+            # At the first decode step these cache slots hold the POST-PREFILL state; for a
+            # batch of identical prompts every active slot must be bit-identical. Any
+            # `slots differ` here means prefill wrote wrong/contaminated per-sequence state
+            # (decode then diverges regardless of the decode kernels). Reads the cache on the
+            # host (outside the compiled graph). Runs every decode step, so it also shows the
+            # step at which divergence first appears.
+            if os.environ.get("DEBUG_PREFILL_STATE") == "1" and is_decode and num_reqs > 1:
+                # Pull caches to CPU FIRST, then index/compare on host. Eager index_select /
+                # tensor-construction on the Neuron device here trips a copy_ dtype assertion,
+                # so do all of this on CPU.
+                _slots = slot_list[:num_reqs]
+                for dn_layer in mgr.spec.layers:
+                    _nm = dn_layer.name
+                    _rc = mgr.recurrent_states[_nm].to("cpu").float()[_slots]
+                    _cc = mgr.conv_states[_nm].to("cpu").float()[_slots]
+                    _rne = int((_rc != _rc[0:1]).flatten(1).any(dim=1).sum().item())
+                    _cne = int((_cc != _cc[0:1]).flatten(1).any(dim=1).sum().item())
+                    # distinct states + magnitudes. |rest| (max |state| over slots 1..) ~0 =>
+                    # slots 1.. never written (wrong-slot scatter); |rest| large => written but
+                    # contaminated. distinct: 1=all identical (correct), N=how many groups.
+                    _rdist = int(torch.unique(_rc.flatten(1).contiguous(), dim=0).shape[0])
+                    _cdist = int(torch.unique(_cc.flatten(1).contiguous(), dim=0).shape[0])
+                    _r0 = _rc[0].abs().max().item(); _rr = _rc[1:].abs().max().item()
+                    _c0 = _cc[0].abs().max().item(); _cr = _cc[1:].abs().max().item()
+                    # slots whose recurrent state MATCHES slot 0 — compare to the period-32
+                    # clean-OUTPUT rows (0,1,24,25,32,33,...) to see if state-clean == output-clean.
+                    _rmatch = (~(_rc != _rc[0:1]).flatten(1).any(dim=1)).nonzero().flatten().tolist()
+                    logger.info(
+                        "DEBUG_PREFILL_STATE %s: recurrent %d/%d differ distinct=%d |slot0|=%.4f |rest|=%.4f "
+                        "| conv %d/%d differ distinct=%d |slot0|=%.4f |rest|=%.4f | recurrent match_slot0=%s",
+                        _nm, _rne, num_reqs, _rdist, _r0, _rr,
+                        _cne, num_reqs, _cdist, _c0, _cr, _rmatch[:34],
+                    )
 
         return attn_metadata
 
@@ -11310,7 +11367,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             dn_spec = self.model.get_deltanet_state_spec()
             if dn_spec.layers:
                 self._deltanet_state_mgr = DeltaNetStateCacheManager(
-                    dn_spec, num_slots=self.max_num_reqs, device=self.device
+                    # +1 reserved scratch slot (index == max_num_reqs) for decode padding
+                    # rows. See the state_slots build in the decode attn-metadata path:
+                    # padding rows write their (discarded) state to this slot so the
+                    # index_copy_ write-back in DeltaNet _forward_decode can never clobber a
+                    # real request's slot (which caused batch>1 cross-sequence corruption).
+                    dn_spec, num_slots=self.max_num_reqs + 1, device=self.device
                 )
                 self._deltanet_state_mgr.bind(self.model)
 

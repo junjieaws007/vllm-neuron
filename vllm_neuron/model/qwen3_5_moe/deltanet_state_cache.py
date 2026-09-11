@@ -11,6 +11,8 @@ allocate and bind so the state survives prefill -> decode without recompilation.
 """
 from dataclasses import dataclass
 
+import bisect
+
 import torch
 
 
@@ -87,6 +89,16 @@ class DeltaNetStateCacheManager:
             self.recurrent_states[layer.name] = torch.zeros(
                 layer.recurrent_state_shape(num_slots), dtype=layer.recurrent_dtype, device=device
             )
+        # Stable per-request slot allocation. The request's slot must be identical from its
+        # (single-request) prefill through the full decode batch. The transient
+        # input_batch.req_id_to_index is NOT stable across that transition under
+        # prefill-priority scheduling (a request prefills at batch index 0 but decodes at
+        # index i), which would scatter every prefill's state to slot 0. So assign each
+        # request a stable slot on first use and hold it until it finishes.
+        # Real slots are [0, num_slots-1); the last slot (num_slots-1 == max_num_reqs) is the
+        # reserved padding scratch used by the runner for decode-padding rows.
+        self._req_slot: dict[str, int] = {}
+        self._free_slots: list[int] = list(range(num_slots - 1))
 
     def bind(self, model) -> None:
         """Attach each layer's (conv_state, recurrent_state) cache to the linear_attn module."""
@@ -103,5 +115,28 @@ class DeltaNetStateCacheManager:
         for name in self.conv_states:
             self.conv_states[name].index_fill_(0, slots, 0.0)
             self.recurrent_states[name].index_fill_(0, slots, 0.0)
+
+    def slot_for(self, req_id: str) -> int:
+        """Return this request's stable slot, allocating the lowest free slot on first use.
+
+        The same slot is returned for every forward (prefill and decode) until ``release``,
+        so a request's prefill state and decode gathers target the SAME cache slot.
+        """
+        s = self._req_slot.get(req_id)
+        if s is None:
+            if not self._free_slots:
+                raise RuntimeError(
+                    f"DeltaNet state cache exhausted: no free slot for req {req_id} "
+                    f"(num_slots={self.num_slots})"
+                )
+            s = self._free_slots.pop(0)
+            self._req_slot[req_id] = s
+        return s
+
+    def release(self, req_id: str) -> None:
+        """Return a finished request's slot to the free pool (kept sorted for lowest-first reuse)."""
+        s = self._req_slot.pop(req_id, None)
+        if s is not None:
+            bisect.insort(self._free_slots, s)
 
 
