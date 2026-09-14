@@ -35,7 +35,7 @@ def build_llm(args):
             "quantization": "bf16",
             "on_device_sampling_config": {},
             "num_batched_tokens_buckets": [256],
-            "num_seqs_buckets": [1],
+            "num_seqs_buckets": [args.concurrency],
             "ep_degree": 64,
         },
     }
@@ -53,7 +53,7 @@ def build_llm(args):
         model=args.model_checkpoint,
         max_model_len=256,
         max_num_batched_tokens=256,
-        max_num_seqs=1,
+        max_num_seqs=args.concurrency,
         block_size=128,
         tensor_parallel_size=64,
         enable_chunked_prefill=False,
@@ -82,6 +82,54 @@ def _metrics_ttft_tpot(out, n_out):
     return ttft, tpot, e2e
 
 
+def run_batched(llm, args, sp, sp1, prompt_list):
+    """Batched throughput: submit `--concurrency` prompts in one generate().
+
+    Uniform wall-clock method (works at any batch size): a max_tokens=1 pass
+    measures batch TTFT (prefill of all seqs + 1 token); a full pass measures
+    E2E; TPOT and aggregate throughput are derived. Averaged over --iters.
+    """
+    conc = args.concurrency
+    conc_prompts = [prompt_list[i % len(prompt_list)] for i in range(conc)]
+
+    print(f"\n=== Perf warmup (discarded), batch={conc} ===", flush=True)
+    _ = llm.generate(conc_prompts, sp, use_tqdm=False)
+    print("=== Warmup done ===", flush=True)
+
+    ttfts, tpots, e2es, aggs = [], [], [], []
+    for it in range(args.iters):
+        t0 = time.perf_counter()
+        _ = llm.generate(conc_prompts, sp1, use_tqdm=False)     # batch TTFT (max_tokens=1)
+        ttft = time.perf_counter() - t0
+
+        t1 = time.perf_counter()
+        outs = llm.generate(conc_prompts, sp, use_tqdm=False)   # full pass -> E2E
+        e2e = time.perf_counter() - t1
+
+        total_out = sum(len(o.outputs[0].token_ids) for o in outs)
+        n_out_max = max(len(o.outputs[0].token_ids) for o in outs)
+        tpot = (e2e - ttft) / (n_out_max - 1) if n_out_max > 1 else float("nan")
+        agg_tps = total_out / e2e if e2e > 0 else float("nan")
+        decode_tps = conc / tpot if (tpot == tpot and tpot > 0) else float("nan")
+        print(
+            f"  iter{it} batch={conc}: TTFT={ttft*1000:.1f} ms | TPOT={tpot*1000:.1f} ms/tok "
+            f"| E2E={e2e*1000:.1f} ms | agg throughput={agg_tps:.1f} tok/s "
+            f"(decode {decode_tps:.1f} tok/s over {conc} seqs, {total_out} tok total)",
+            flush=True,
+        )
+        ttfts.append(ttft); tpots.append(tpot); e2es.append(e2e); aggs.append(agg_tps)
+
+    valid_tpot = [t for t in tpots if t == t]  # drop NaN
+    print(f"\n=== NEURON PERF SUMMARY (wallclock, batched) — batch={conc}, "
+          f"{args.iters} iters, max_tokens={args.max_tokens} ===", flush=True)
+    print(f"  mean TTFT (batch prefill) = {st.mean(ttfts)*1000:.1f} ms", flush=True)
+    if valid_tpot:
+        print(f"  mean TPOT = {st.mean(valid_tpot)*1000:.1f} ms/tok -> "
+              f"{conc/st.mean(valid_tpot):.1f} tok/s decode (batch)", flush=True)
+    print(f"  mean E2E  = {st.mean(e2es)*1000:.1f} ms", flush=True)
+    print(f"  mean aggregate throughput = {st.mean(aggs):.1f} tok/s", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--model-checkpoint", type=str, default="Qwen/Qwen3.5-397B-A17B")
@@ -89,21 +137,40 @@ def main():
                         help="Override num_hidden_layers (for faster compilation during bring-up)")
     parser.add_argument("--max-tokens", type=int, default=64, help="Output tokens per request")
     parser.add_argument("--iters", type=int, default=3, help="Measured iterations over the prompt set")
+    parser.add_argument("--concurrency", type=int, default=1,
+                        help="Batch size: submit this many prompts in one generate() (decode batch). "
+                             "1 = per-request latency mode; >1 = batched throughput mode "
+                             "(requires max_num_seqs>=concurrency and the matching num_seqs bucket).")
+    parser.add_argument("--num-prompts", type=int, default=None,
+                        help="How many built-in prompts to use, cycled to fill --concurrency (default: all).")
     args = parser.parse_args()
 
     llm = build_llm(args)
     sp = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, top_p=1.0)
     sp1 = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0)
 
+    # Prompts to run (chosen via --num-prompts from the built-ins); cycled to fill
+    # --concurrency in batched mode.
+    prompt_list = (
+        PROMPTS if args.num_prompts is None
+        else [PROMPTS[i % len(PROMPTS)] for i in range(args.num_prompts)]
+    )
+
+    # Batched throughput mode (--concurrency > 1).
+    if args.concurrency > 1:
+        run_batched(llm, args, sp, sp1, prompt_list)
+        return
+
+    # ---- per-request (batch 1) latency mode ----
     # ---- Warmup (compile / first-run; discarded) ----
     print("\n=== Perf warmup (discarded) ===", flush=True)
-    _ = llm.generate(PROMPTS, sp)
+    _ = llm.generate(prompt_list, sp)
     print("=== Warmup done ===", flush=True)
 
     rows = []
     metric_src = None
     for it in range(args.iters):
-        for idx, p in enumerate(PROMPTS):
+        for idx, p in enumerate(prompt_list):
             t0 = time.perf_counter()
             outs = llm.generate([p], sp, use_tqdm=False)
             wall_e2e = time.perf_counter() - t0
