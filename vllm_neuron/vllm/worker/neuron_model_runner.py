@@ -6001,6 +6001,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self,
         bucket_size: int,
         kv_segment_size: int,
+        num_reqs: int = 1,
         device: torch.device | None = None,
     ) -> dict:
         """Build synthetic inputs for prefill warmup.
@@ -6017,15 +6018,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if device is None:
             device = self.device
         cached_seq_len = 0
-        num_reqs = 1
         num_tokens = bucket_size
+        # Batched prefill (num_reqs>1) packs num_reqs rows of T_pad = bucket_size // num_reqs
+        # tokens each into the flat [bucket_size] token stream, matching the runtime layout.
+        # num_reqs=1 is the classic single-sequence prefill warmup.
+        t_pad = num_tokens // num_reqs
 
-        # Create synthetic inputs: 1 request with bucket_size tokens
+        # Create synthetic inputs
         input_ids = torch.arange(1, num_tokens + 1, dtype=torch.int32).to(device)
-        # Positions start from cached_seq_len (simulating continuation after cached prefix)
-        positions = torch.arange(
-            cached_seq_len, cached_seq_len + num_tokens, dtype=torch.long
-        )
+        # Per-row positions restart at 0 (each row is an independent sequence), tiled across
+        # the num_reqs rows so the flat stream mirrors runtime [0..T_pad-1] per row.
+        positions = torch.arange(t_pad, dtype=torch.long).repeat(num_reqs)
         if self.uses_mrope:
             rotary_position_ids = (
                 positions.unsqueeze(0).expand(3, -1).contiguous().to(device)
@@ -6033,8 +6036,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         else:
             rotary_position_ids = None
         positions = positions.to(device)
-        # Sample from last token only
-        logits_indices = torch.tensor([num_tokens - 1], dtype=torch.long).to(device)
+        # Sample from each row's last token (last position of each T_pad segment).
+        logits_indices = torch.tensor(
+            [k * t_pad + (t_pad - 1) for k in range(num_reqs)], dtype=torch.long
+        ).to(device)
 
         attn_metadata = self._build_warmup_attention_metadata(
             num_tokens=num_tokens,
@@ -6218,7 +6223,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         _to_cpu(model_output)
 
-    def warmup_prefill(self, bucket_size: int, kv_segment_size: int) -> None:
+    def warmup_prefill(
+        self, bucket_size: int, kv_segment_size: int, num_reqs: int = 1
+    ) -> None:
         """
         Warm up the model for prefill with a specific bucket size and KV segment size.
 
@@ -6227,8 +6234,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         draft model's initial pass if speculative decoding is enabled.
 
         Args:
-            bucket_size: The number of active tokens to warm up (prefill bucket size)
+            bucket_size: The number of active tokens to warm up (prefill bucket size).
+                For batched prefill (num_reqs>1) this is the TOTAL token count
+                (num_reqs * T_pad) packed into the step.
             kv_segment_size: Size of each KV segment bucket for warmup
+            num_reqs: Number of prompt sequences packed into the step (batch-dim
+                prefill). 1 = classic single-sequence prefill.
         """
         if self.model is None:
             raise RuntimeError("Model not loaded. Call load_model() first.")
@@ -6237,12 +6248,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 "KV cache not initialized. Call initialize_kv_cache() first."
             )
         logger.info(
-            "Warming up prefill: bucket_size=%s, kv_segment_size=%s",
+            "Warming up prefill: bucket_size=%s, kv_segment_size=%s, num_reqs=%s",
             bucket_size,
             kv_segment_size,
+            num_reqs,
         )
         warmup_kwargs = self._build_prefill_synthetic_inputs(
-            bucket_size, kv_segment_size
+            bucket_size, kv_segment_size, num_reqs=num_reqs
         )
         if self._tensor_replacer is not None:
             set_active_context(
