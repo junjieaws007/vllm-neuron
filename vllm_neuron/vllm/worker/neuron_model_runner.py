@@ -932,7 +932,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self._current_inputs_embeds: torch.Tensor | None = None
         self._current_is_token_ids: torch.Tensor | None = None
         self.max_num_batched_tokens = get_max_num_batched_tokens(
-            vllm_config.scheduler_config.max_num_batched_tokens, self.max_model_len
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            self.max_model_len,
+            self.neuron_config.max_prefills_per_batch,
         )
 
         self.on_device_sampling: bool = (

@@ -272,7 +272,9 @@ class NeuronScheduler(Scheduler):
             apply_xgrammar_special_tokens_patch()
 
         max_num_batched_tokens = get_max_num_batched_tokens(
-            vllm_config.scheduler_config.max_num_batched_tokens, self.max_model_len
+            vllm_config.scheduler_config.max_num_batched_tokens,
+            self.max_model_len,
+            int(neuron_config.get("max_prefills_per_batch", 1)),
         )
 
         # The two axes are independent, but only when the user says so. Resolve
