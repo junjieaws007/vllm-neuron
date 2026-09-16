@@ -5974,6 +5974,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 "kv_segment_size": kv_segment_size,
                 "full_block_table_tensor": full_block_table_tensor,
             }
+            # Match runtime: warmup must trace the same graph, so prefill_num_seqs here must
+            # equal the runtime batched-prefill fan-out (num_reqs for prefill, else 1).
+            attn_metadata_i["prefill_num_seqs"] = num_reqs if is_prefill else 1
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
 
@@ -5987,7 +5990,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if mgr is not None:
             state_slots = torch.arange(num_reqs, dtype=torch.int32, device=device)
             for dn_layer in mgr.spec.layers:
-                attn_metadata[dn_layer.name] = {"state_slots": state_slots}
+                attn_metadata[dn_layer.name] = {
+                    "state_slots": state_slots,
+                    "prefill_num_seqs": num_reqs if is_prefill else 1,
+                }
 
         return attn_metadata
 
