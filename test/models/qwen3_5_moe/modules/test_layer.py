@@ -2583,3 +2583,225 @@ def test_4layers_prefill_decode_vs_gpu_b128(world_size):
                 print(f"    bad idx {i}: {_dec(ids)!r}", flush=True)
     finally:
         executor.shutdown()
+
+
+# =============================================================================
+# Batched-prefill (Option A) validation: one batched prefill forward vs looped
+# single-sequence prefill. Exercises the model-side batched-prefill changes
+# (per-row delta_mask, folded+chunked full-attention, DeltaNet flat<->[B_seq,T_pad]
+# reshape) WITHOUT the runner/scheduler. The looped single-seq path is the
+# known-good reference (same code the passing b128 test uses).
+# =============================================================================
+class BatchedPrefillCompareWrapper(PrefillDecode4LayerB128Wrapper):
+    """Adds a batched-prefill entrypoint alongside the inherited single-seq _prefill.
+
+    forward(x, arg, mode):
+      mode == 0 : single-seq prefill of ONE sequence into slot `arg` [1] (inherited
+                  _prefill — the reference; sets no prefill_num_seqs => model B_seq=1).
+      mode == 1 : batched prefill of B sequences. x = input_ids flat [B*T_pad]
+                  (each row real tokens + zero pad to T_pad); arg = slots int32 [B].
+                  Sets prefill_num_seqs=B on every layer meta. Returns
+                  (stacked[L, B*T_pad, H], next_embed[B, H], next_token[B]).
+    """
+
+    def _prefill_batched(self, input_ids_flat, slots):
+        rank = torch.tensor(self.rank, device=input_ids_flat.device)
+        dev = input_ids_flat.device
+        B = slots.shape[0]
+        T = self.pad_len
+        real_len = self.prefill_len
+        bps = self.blocks_per_seq
+
+        hidden = self.embed_tokens(input_ids_flat, scatter_tokens=False, rank=rank)  # [B*T, H]
+
+        # Per-row positions: [0..real_len-1, real_len-1 repeated] (pad with last real pos),
+        # tiled across the B rows -> flat [B*T]. Matches the single-seq _prefill convention.
+        _arange = torch.arange(real_len, device=dev, dtype=torch.int32)
+        row_pos = (
+            torch.cat([_arange, _arange[-1:].repeat(T - real_len)]) if T > real_len else _arange
+        )  # [T]
+        positions = row_pos.repeat(B)  # [B*T]
+        position_embeddings = self.rotary_emb(positions, device=hidden.device, dtype=hidden.dtype)
+
+        # Per-row delta mask [B, T] (uniform real_len here; DeltaNet reads real_len per row
+        # via attention_mask.sum(dim=1)).
+        attention_mask = (
+            (torch.arange(T, device=dev) <= (real_len - 1)).to(torch.float32).view(1, T).repeat(B, 1)
+        )  # [B, T]
+
+        # Per-row KV slot_mapping [B*T] and block_table [B, bps]: sequence s owns blocks
+        # [slots[s]*bps : slots[s]*bps + bps]; token (s,t) -> base_slot(s)*block_size + t.
+        slots_l = slots.to(torch.long)
+        base = (slots_l * bps * self.block_size).unsqueeze(1)  # [B,1]
+        slot_mapping = (base + torch.arange(T, device=dev, dtype=torch.long).unsqueeze(0)).reshape(-1)  # [B*T]
+        block_table = (
+            slots_l.unsqueeze(1) * bps + torch.arange(bps, device=dev, dtype=torch.long).unsqueeze(0)
+        ).to(torch.int32)  # [B, bps]
+
+        attn_metadata = {
+            "layers.3.self_attn": {
+                "slot_mapping": slot_mapping,
+                "block_size": self.block_size,
+                "block_table_tensor": block_table,
+                "max_query_len": T,
+                "decode_token_threshold": 0,
+                "cached_seq_len": torch.zeros(1, 1, dtype=torch.int32, device=dev),
+                "kv_segment_size": None,
+                "prefill_num_seqs": B,
+            }
+        }
+        state_slots = slots.to(torch.int32).view(-1)  # [B]
+        for _i in range(3):
+            attn_metadata[f"layers.{_i}.linear_attn"] = {
+                "state_slots": state_slots,
+                "prefill_num_seqs": B,
+            }
+
+        # Fresh transient DeltaNet state per dispatch (see inherited _prefill note).
+        for layer in self.layers:
+            la = getattr(layer, "linear_attn", None)
+            if la is not None:
+                la.conv_state = None
+                la.recurrent_state = None
+
+        all_hidden = []
+        for layer in self.layers:
+            hidden = layer(
+                hidden, positions=positions, position_embeddings=position_embeddings,
+                attn_metadata=attn_metadata, rank=rank, is_decode=False, attention_mask=attention_mask,
+            )
+            all_hidden.append(hidden)
+        stacked = torch.stack(all_hidden, dim=0)  # [L, B*T, H]
+
+        # Each row's last real token -> next token.
+        idx = torch.arange(B, device=dev, dtype=torch.long) * T + (real_len - 1)  # [B]
+        last_hidden = hidden.index_select(0, idx)  # [B, H]
+        next_token = self.lm_head(self.norm_final(last_hidden)).argmax(dim=-1)  # [B]
+        next_embed = self.embed_tokens(next_token, scatter_tokens=False, rank=rank)
+        return stacked, next_embed, next_token
+
+    def forward(self, x, arg, mode):
+        if mode == 1:
+            return self._prefill_batched(x, arg)
+        return self._prefill(x, arg)  # mode 0: single-seq reference
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_4layers_batched_prefill_vs_looped(world_size):
+    """Validate Option A batched prefill against looped single-seq prefill (no runner).
+
+    Runs B distinct prompts (same padded length) two ways on the SAME compiled model:
+      - reference: B single-seq prefill dispatches (mode 0), each seeding its own slot;
+      - batched:   ONE batched-prefill dispatch (mode 1) over all B rows.
+    Then compares per-layer hidden states row-by-row (batched row s vs single-seq s) and
+    the next-token per row. B > 16 exercises the <=16 flash-batch chunking.
+    """
+    dt = torch.bfloat16
+    num_layers = 4
+    B = 32                # > 16 -> 2 flash chunks per full-attn layer
+    block_size = 128
+    pad_len = 128         # T_pad
+    real_len = 16         # uniform real prompt length (< pad_len -> exercises padding)
+
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    base_prompts = [
+        "The quick brown fox jumps over the lazy dog and then keeps running",
+        "In a distant galaxy far away there lived a curious little robot named",
+        "Numbers are fun: one two three four five six seven eight nine ten eleven",
+        "She opened the ancient book and discovered a map leading to a hidden",
+    ]
+    # Tile to B rows, tokenize, truncate/pad each to exactly real_len tokens.
+    def _ids_for(p):
+        ids = tokenizer(p, return_tensors="pt").input_ids[0].to(torch.int32)
+        if ids.shape[0] >= real_len:
+            return ids[:real_len]
+        return torch.cat([ids, torch.zeros(real_len - ids.shape[0], dtype=torch.int32)])
+    row_ids = [_ids_for(base_prompts[i % len(base_prompts)]) for i in range(B)]  # each [real_len]
+
+    def model_load():
+        rank = dist.get_rank()
+        from vllm.config import get_current_vllm_config
+        vc = get_current_vllm_config()
+        vc.parallel_config.enable_expert_parallel = True
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = num_layers
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64, "num_seqs_buckets": [B]})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        layers = []
+        attn_tp_size = min(64, config.num_attention_heads)
+        is_attn_replica = rank >= attn_tp_size
+        for i in range(num_layers):
+            layer = Qwen3_5MoeDecoderLayer(config, layer_idx=i).to(dt).eval()
+            if i == 3 and is_attn_replica:
+                _load_layer_weights_idx(layer, rank=rank, layer_idx=i, skip_attn=True)
+                with torch.no_grad():
+                    for name, param in layer.named_parameters():
+                        if "self_attn" in name:
+                            param.zero_()
+            else:
+                _load_layer_weights_idx(layer, rank=rank, layer_idx=i)
+            layers.append(layer)
+        embed_tokens, norm_final, lm_head = _build_and_load_head(config, rank, dt)
+        wrapped = BatchedPrefillCompareWrapper(
+            layers, config=config, prefill_len=real_len, block_size=block_size,
+            embed_tokens=embed_tokens, norm_final=norm_final, lm_head=lm_head,
+            pad_len=pad_len, batch=B,
+        )
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
+
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    try:
+        # ---- Reference: B single-seq prefills (mode 0), one per row/slot ----
+        ref_stacked = []   # ref_stacked[s] = [L, T, H]
+        ref_tokens = []
+        for s in range(B):
+            slot = torch.tensor([s], dtype=torch.int32)
+            executor.dispatch(row_ids[s], slot, 0)
+            st, _emb, tok = executor.collect(timeout=1200)[0]
+            ref_stacked.append(st.float())                 # [L, T, H]
+            ref_tokens.append(int(tok.reshape(-1)[0].item()))
+
+        # ---- Batched: ONE batched-prefill dispatch (mode 1) ----
+        row_padded = [
+            torch.cat([r, torch.zeros(pad_len - real_len, dtype=torch.int32)]) for r in row_ids
+        ]  # each [T]
+        input_ids_flat = torch.cat(row_padded, dim=0)      # [B*T]
+        slots = torch.arange(B, dtype=torch.int32)
+        executor.dispatch(input_ids_flat, slots, 1)
+        bat_stacked, _bat_emb, bat_tokens = executor.collect(timeout=1200)[0]
+        bat_stacked = bat_stacked.float()                  # [L, B*T, H]
+        bat_tokens = bat_tokens.reshape(-1).cpu()
+
+        # ---- Compare per row / per layer over real tokens ----
+        print(f"\n  [BATCHED-PREFILL] B={B} T_pad={pad_len} real_len={real_len} layers={num_layers}", flush=True)
+        worst_rel = 0.0
+        tok_match = 0
+        for s in range(B):
+            row = bat_stacked[:, s * pad_len : s * pad_len + real_len, :]   # [L, real_len, H]
+            ref = ref_stacked[s][:, :real_len, :]                          # [L, real_len, H]
+            for l in range(num_layers):
+                a = row[l]
+                b = ref[l]
+                absmax = (a - b).abs().max().item()
+                rel = absmax / b.abs().max().clamp(min=1e-6).item()
+                worst_rel = max(worst_rel, rel)
+                if rel > 0.05:
+                    print(f"    row {s} L{l}: rel_max={rel:.4f} abs_max={absmax:.6f}", flush=True)
+            if int(bat_tokens[s]) == ref_tokens[s]:
+                tok_match += 1
+        print(f"  [BATCHED-PREFILL] worst per-row/layer rel_max={worst_rel:.4f} | "
+              f"next-token match {tok_match}/{B}", flush=True)
+
+        assert tok_match == B, (
+            f"batched prefill next-token mismatch: {tok_match}/{B} match looped single-seq "
+            f"(batched={bat_tokens.tolist()}, ref={ref_tokens})"
+        )
+        assert worst_rel < 0.05, (
+            f"batched prefill hidden-state divergence: worst rel_max={worst_rel:.4f} "
+            f"exceeds 5% vs looped single-seq prefill"
+        )
+    finally:
+        executor.shutdown()

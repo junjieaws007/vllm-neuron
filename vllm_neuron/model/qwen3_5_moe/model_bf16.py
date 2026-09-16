@@ -415,17 +415,28 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             batch_size, self.num_v_heads_per_rank, self.head_k_dim, self.head_v_dim, device=device, dtype=dtype
         )
 
-    def forward(self, hidden_states: torch.Tensor, is_decode: bool = False, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None) -> torch.Tensor:
-        squeeze_out = hidden_states.dim() == 2
-        if squeeze_out:
-            hidden_states = hidden_states.unsqueeze(0)
+    def forward(self, hidden_states: torch.Tensor, is_decode: bool = False, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None, num_prefill_seqs: int = 1) -> torch.Tensor:
+        input_2d = hidden_states.dim() == 2
+        if input_2d:
+            if (not is_decode) and num_prefill_seqs > 1:
+                # Batched prefill: flat [N=B_seq*T_pad, H] -> [B_seq, T_pad, H] so the causal
+                # conv and recurrent scan run per-sequence (each row's padding is masked via
+                # attention_mask; conv_state/recurrent_state are written per-row to state_slots).
+                _n, _h = hidden_states.shape
+                hidden_states = hidden_states.reshape(num_prefill_seqs, _n // num_prefill_seqs, _h)
+            else:
+                hidden_states = hidden_states.unsqueeze(0)
         B, T, _ = hidden_states.shape
 
         if is_decode:
             out = self._forward_decode(hidden_states, state_slots=state_slots)
         else:
             out = self._forward_prefill(hidden_states, attention_mask=attention_mask, state_slots=state_slots)
-        return out.squeeze(0) if squeeze_out else out
+        if input_2d:
+            # Restore flat token layout [N, H_out] to match the residual add in the decoder
+            # layer (equals squeeze(0) when B_seq==1; flattens [B_seq,T_pad,H] otherwise).
+            out = out.reshape(-1, out.shape[-1])
+        return out
 
     def _forward_prefill(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None) -> torch.Tensor:
         """Multi-token forward (prefill). Updates conv_state and recurrent_state."""
@@ -483,7 +494,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # boundary positions) leak into the recurrent state and drift with padding length.
         # Zeroing q/k/v here makes padded prefill match the no-padding case (delta rule F.pad zeros).
         if attention_mask is not None and attention_mask.shape[1] == T:
-            mixed_qkv_conv = mixed_qkv_conv * attention_mask.reshape(1, T, 1).to(mixed_qkv_conv.dtype)
+            _cm = attention_mask if attention_mask.dim() == 3 else attention_mask[:, :, None]  # [B, T, 1]
+            mixed_qkv_conv = mixed_qkv_conv * _cm.to(mixed_qkv_conv.dtype)
         # DEBUG: capture the post-conv q/k/v (the actual delta-rule input) for the first N
         # positions, to compare across paddings and localize the rec diff (inputs vs delta numerics).
         if getattr(self, "qkv_conv_debug", None) is not None:
@@ -849,12 +861,60 @@ class Qwen3_5MoeAttention(nn.Module):
             v_flat.to(self.v_cache.dtype),
         )
 
+        num_prefill_seqs = attn_metadata[layer_name].get("prefill_num_seqs", 1)
+
         if kv_segment_size:
+            if num_prefill_seqs > 1:
+                raise NotImplementedError(
+                    "Batched prefill (prefill_num_seqs > 1) is not supported with "
+                    "segmented/prefix-cached attention yet; only the plain flash path is."
+                )
             attn_output = NF.segmented_attention(
                 q, k_cache=self.k_cache, v_cache=self.v_cache,
                 block_tables=block_table, prior_tokens=cached_seq_len,
                 block_size=block_size, kv_segment_size=kv_segment_size,
                 scale=self.scaling, tp_q=True, tp_out=True,
+            )
+            # [H, D, T] -> [T, H*D]
+            attn_flat = attn_output.permute(2, 0, 1).reshape(
+                -1, self.num_attention_heads_per_rank * self.head_dim
+            )
+        elif num_prefill_seqs > 1:
+            # Batched prefill: fold B_seq into the flash batch dim so each sequence attends
+            # only within its own T_pad tokens (right-pad + causal masks intra-row padding;
+            # separate flash batch rows cannot leak across sequences). The attention_cte
+            # flash kernel caps batch at 16, so chunk the folded [B_seq*H_pr] batch into
+            # <=16-row calls (unrolls statically since B_seq/H_pr are Python ints).
+            k = k.repeat_interleave(self.num_key_value_groups, dim=0)
+            v = v.repeat_interleave(self.num_key_value_groups, dim=0)
+            H_pr = self.num_attention_heads_per_rank
+            D = self.head_dim
+            B_seq = num_prefill_seqs
+            T_pad = tokens // B_seq
+            # q,k: [H_pr, N, D] -> [B_seq*H_pr, D, T_pad] (tp_q/tp_k=False layout).
+            # Token n = s*T_pad + t, so reshape(H_pr,B_seq,T_pad,D) then fold seq into batch.
+            q_f = q.reshape(H_pr, B_seq, T_pad, D).permute(1, 0, 3, 2).reshape(B_seq * H_pr, D, T_pad)
+            k_f = k.reshape(H_pr, B_seq, T_pad, D).permute(1, 0, 3, 2).reshape(B_seq * H_pr, D, T_pad)
+            # v is always [B, S, D]
+            v_f = v.reshape(H_pr, B_seq, T_pad, D).permute(1, 0, 2, 3).reshape(B_seq * H_pr, T_pad, D)
+            rows = B_seq * H_pr
+            MAX_FLASH_BATCH = 16
+            chunk_outs = []
+            for _start in range(0, rows, MAX_FLASH_BATCH):
+                _end = min(_start + MAX_FLASH_BATCH, rows)
+                chunk_outs.append(
+                    NF.flash_attention(
+                        q_f[_start:_end], k_f[_start:_end], v_f[_start:_end],
+                        scale=self.scaling, tp_q=False, tp_out=True,
+                    )
+                )
+            # each chunk: [chunk, D, T_pad]; concat -> [B_seq*H_pr, D, T_pad]
+            attn_output = torch.cat(chunk_outs, dim=0)
+            # unfold to flat [N, H_pr*D] with token order n = s*T_pad + t, feature = h*D + d
+            attn_flat = (
+                attn_output.reshape(B_seq, H_pr, D, T_pad)
+                .permute(0, 3, 1, 2)
+                .reshape(tokens, H_pr * D)
             )
         else:
             k = k.repeat_interleave(self.num_key_value_groups, dim=0)
@@ -865,13 +925,13 @@ class Qwen3_5MoeAttention(nn.Module):
             attn_output = NF.flash_attention(
                 q_flash, k_flash, v_flash, scale=self.scaling, tp_q=False, tp_out=True,
             )
+            # [H, D, T] -> [T, H*D]
+            attn_flat = attn_output.permute(2, 0, 1).reshape(
+                -1, self.num_attention_heads_per_rank * self.head_dim
+            )
 
-        attn_output = attn_output.unsqueeze(0)
-        # Apply output gate: sigmoid(gate) * attn_output
-        # attn_output is [H, D, T] from flash_attention, reshape to [T, H*D] for gate
-        attn_output = attn_output.squeeze(0)
-        attn_output = attn_output.permute(2, 0, 1).reshape(-1, self.num_attention_heads_per_rank * self.head_dim)
-        attn_output = attn_output * torch.sigmoid(gate)
+        # Apply output gate: sigmoid(gate) * attn_output, then o_proj
+        attn_output = attn_flat * torch.sigmoid(gate)
         attn_output = attn_output.unsqueeze(0)
         attn_output = NF.o_proj(attn_output, self.o_proj_weight)
         attn_output = attn_output.squeeze(0)
@@ -1181,11 +1241,12 @@ class Qwen3_5MoeExperts(nn.Module):
         positions: torch.Tensor,
         is_decode: bool,
         rank: torch.Tensor,
+        num_prefill_seqs: int = 1,
     ) -> torch.Tensor:
         if is_decode:
             return self.forward_decode(hidden_states, rank)
         else:
-            return self.forward_prefill(hidden_states, positions, rank)
+            return self.forward_prefill(hidden_states, positions, rank, num_prefill_seqs=num_prefill_seqs)
 
     def forward_decode(self, hidden_states: torch.Tensor, rank: torch.Tensor):
         if self.ep_degree > 1:
@@ -1254,6 +1315,7 @@ class Qwen3_5MoeExperts(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
         rank: torch.Tensor,
+        num_prefill_seqs: int = 1,
     ):
         # Pre-MLP RMSNorm
         hidden_states = self.post_attention_layernorm(hidden_states)
@@ -1319,9 +1381,17 @@ class Qwen3_5MoeExperts(nn.Module):
         # the real-token MoE output. Excluding them matches HF (which gathers only real tokens).
         padding_mask = None
         if positions is not None:
-            last_real_idx = torch.argmax(positions)
-            token_indices = torch.arange(positions.shape[0], device=positions.device)
-            padding_mask = token_indices <= last_real_idx
+            # PER-ROW padding mask for batched prefill. positions is flat [N=B_seq*T_pad];
+            # reshape to [B_seq, T_pad] and take each row's last real index (argmax = FIRST
+            # occurrence of the max, i.e. the runner pads with the last real position). A single
+            # global argmax would mark only row 0's real tokens and mask ALL other rows as
+            # padding -> their tokens get dropped from routing (row-0-only-correct corruption).
+            # Reduces to the single-sequence [N] mask when B_seq == 1.
+            _pos = positions.reshape(-1)
+            _tpad = _pos.shape[0] // num_prefill_seqs
+            _last = torch.argmax(_pos.reshape(num_prefill_seqs, _tpad), dim=1)  # [B_seq]
+            _tok = torch.arange(_tpad, device=_pos.device)
+            padding_mask = (_tok.unsqueeze(0) <= _last.unsqueeze(1)).reshape(-1)  # [N], per-row
 
         (
             expert_affinities_masked,
@@ -1447,10 +1517,12 @@ class Qwen3_5MoeMLP(nn.Module):
         positions: torch.Tensor,
         is_decode: bool,
         rank: torch.Tensor,
+        num_prefill_seqs: int = 1,
     ) -> torch.Tensor:
         hidden_states = hidden_states.to(self.dtype)
         return self.experts(
-            hidden_states, positions=positions, is_decode=is_decode, rank=rank
+            hidden_states, positions=positions, is_decode=is_decode, rank=rank,
+            num_prefill_seqs=num_prefill_seqs,
         )
 
 
@@ -1497,6 +1569,19 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         # Self Attention / Linear Attention (all ranks have full T, no SP)
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
+
+        # Batched-prefill fan-out count (B_seq). Read once from this layer's own metadata so
+        # BOTH the attention/DeltaNet and the MoE get it; 1 for decode / single-seq prefill
+        # (backward-compatible).
+        num_prefill_seqs = 1
+        if attn_metadata is not None and not is_decode:
+            _mk = f"layers.{self.layer_idx}." + (
+                "linear_attn" if self.layer_type == "linear_attention" else "self_attn"
+            )
+            _meta = attn_metadata.get(_mk)
+            if _meta is not None:
+                num_prefill_seqs = _meta.get("prefill_num_seqs", 1)
+
         if self.layer_type == "linear_attention":
             state_slots = None
             if attn_metadata is not None:
@@ -1506,6 +1591,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             hidden_states = self.linear_attn(
                 hidden_states, is_decode=is_decode,
                 attention_mask=attention_mask, state_slots=state_slots,
+                num_prefill_seqs=num_prefill_seqs,
             )
         else:
             hidden_states = self.self_attn(
@@ -1520,6 +1606,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = self.mlp(
             hidden_states, positions=positions, is_decode=is_decode, rank=rank,
+            num_prefill_seqs=num_prefill_seqs,
         )
         hidden_states = residual + hidden_states
 
@@ -1612,14 +1699,24 @@ class Qwen3_5MoeModel(nn.Module):
         if is_prefill and delta_mask is None:
             _pos_flat = positions.reshape(-1)
             _T = _pos_flat.shape[0]
-            # The runner pads `positions` with the LAST REAL position (not 0), e.g.
-            # [0,1,...,k-1, k-1,k-1,...], so `(positions>0)` cannot distinguish padding
-            # from real position k-1. Use argmax to find the last real index — argmax
-            # returns the FIRST occurrence of the max, which is exactly index k-1 — then
-            # mask everything after it. This matches the MoE padding_mask derivation.
-            _last_real_idx = torch.argmax(_pos_flat)
-            _token_indices = torch.arange(_T, device=_pos_flat.device)
-            delta_mask = (_token_indices <= _last_real_idx).to(torch.float32).view(1, -1)
+            # Batched prefill packs B_seq right-padded sequences into the flat token dim
+            # (N = B_seq * T_pad). Build a PER-ROW padding mask: reshape to [B_seq, T_pad]
+            # and find each row's last real index. The runner pads `positions` with the LAST
+            # REAL position (not 0), e.g. [0,1,...,k-1, k-1,k-1,...], so `(positions>0)` can't
+            # distinguish padding from real position k-1. Use argmax (per row) to find the
+            # last real index — argmax returns the FIRST occurrence of the max, exactly index
+            # k-1 — then mask everything after it. Reduces to the single-sequence [1, T] mask
+            # when B_seq == 1. This matches the MoE padding_mask derivation. (arange compare,
+            # not `arange == 0`, to avoid the neuronx-cc "Unexpected identity matrix type"
+            # iota lowering.)
+            _bseq = attn_metadata[first_layer_name].get("prefill_num_seqs", 1)
+            _t_pad = _T // _bseq
+            _pos_rows = _pos_flat.reshape(_bseq, _t_pad)
+            _last_real_idx = torch.argmax(_pos_rows, dim=1)  # [B_seq]
+            _token_indices = torch.arange(_t_pad, device=_pos_flat.device)
+            delta_mask = (
+                _token_indices.unsqueeze(0) <= _last_real_idx.unsqueeze(1)
+            ).to(torch.float32)  # [B_seq, T_pad]
 
         for decoder_layer in self.layers:
             hidden_states = decoder_layer(
