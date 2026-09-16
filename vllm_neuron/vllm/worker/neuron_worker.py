@@ -3045,6 +3045,12 @@ class NeuronWorker(WorkerBase):
     def _warmup_prefill(self) -> None:
         """Run prefill warmup for all bucket and KV segment size combinations."""
         num_batched_tokens_buckets, effective_kv_buckets = self._prefill_buckets()
+        # Batched prefill fan-out: compile the prefill NEFF for B rows per step (each
+        # bucket_size total token count is split into B rows of bucket_size // B). 1 = classic
+        # single-sequence prefill.
+        pf_num_seqs = (
+            getattr(self.model_runner.neuron_config, "max_prefills_per_batch", 1) or 1
+        )
 
         logger.info(
             "Warming up model for %s num_batched_tokens_buckets: %s",
@@ -3067,7 +3073,9 @@ class NeuronWorker(WorkerBase):
                     kv_seg_size,
                 )
                 try:
-                    self.model_runner.warmup_prefill(bucket_size, kv_seg_size)
+                    self.model_runner.warmup_prefill(
+                        bucket_size, kv_seg_size, num_reqs=pf_num_seqs
+                    )
                     logger.info(
                         "  Successfully warmed up for prefill bucket %s "
                         "with kv_segment_size %s",

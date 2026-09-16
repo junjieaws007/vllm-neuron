@@ -162,6 +162,10 @@ class NeuronConfig:
     # Bucket configurations for scheduling
     num_batched_tokens_buckets: list[int] | None = None
     num_seqs_buckets: list[int] | None = None
+    # Batch-dim (batched) prefill: max prompt sequences packed into one prefill step. 1 =
+    # classic one-prefill-per-step. >1 packs B rows of T_pad = max_num_batched_tokens // B
+    # tokens into a single [B*T_pad] prefill forward (see scheduler / model prefill_num_seqs).
+    max_prefills_per_batch: int = 1
     # Decode context-length bucketing. When set, decode is compiled per
     # (batch_bucket, ctx_bucket) pair plus a max_model_len fallback NEFF.
     # See docs/design/vllm/decode-context-length-bucketing.md.
@@ -281,6 +285,7 @@ class NeuronConfig:
             modules_to_not_convert=config_dict.get("modules_to_not_convert"),
             num_batched_tokens_buckets=config_dict.get("num_batched_tokens_buckets"),
             num_seqs_buckets=config_dict.get("num_seqs_buckets"),
+            max_prefills_per_batch=int(config_dict.get("max_prefills_per_batch", 1)),
             decode_context_length_buckets=config_dict.get(
                 "decode_context_length_buckets"
             ),

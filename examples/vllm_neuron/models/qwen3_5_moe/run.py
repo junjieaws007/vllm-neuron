@@ -60,13 +60,22 @@ def main():
     )
     args = parser.parse_args()
 
+    # Batched (batch-dim) prefill: when concurrency > 1, pack B = concurrency prompts into one
+    # prefill step. Each row is padded to T_pad (= max_model_len), so the per-step prefill token
+    # bucket is B * T_pad. B = 1 keeps classic single-sequence prefill. Requires every prompt
+    # <= T_pad and exactly B prompts submitted together (fixed-B bring-up).
+    _pf_tpad = 256
+    _pf_batch = args.concurrency if (args.concurrency and args.concurrency > 1) else 1
+    _prefill_total = _pf_tpad * _pf_batch
+
     additional_config = {
         "neuron_config": {
             "quantization": "bf16",
             "on_device_sampling_config": {},
-            "num_batched_tokens_buckets": [256],
+            "num_batched_tokens_buckets": [_prefill_total],
             "num_seqs_buckets": [128],
             "ep_degree": 64,
+            "max_prefills_per_batch": _pf_batch,
         },
         # NRT profiling via vLLM's profiler interface (see
         # doc/vllm_neuron/source/design/vllm/neuron-profiling.md).
@@ -98,8 +107,8 @@ def main():
 
     llm = LLM(
         model=args.model_checkpoint,
-        max_model_len=256,
-        max_num_batched_tokens=256,
+        max_model_len=_pf_tpad,
+        max_num_batched_tokens=_prefill_total,
         max_num_seqs=128,
         block_size=128,
         tensor_parallel_size=64,

@@ -1932,20 +1932,23 @@ class NeuronScheduler(Scheduler):
                 )
 
         # Batched prefill: promote every prefill row to a COMMON T_pad so the model can reshape
-        # the flat [N] token stream into [prefill_num_seqs, T_pad] (all rows must be equal length).
-        # Uses the largest per-request prefill bucket assigned this step. No-op for a single
-        # prefill request (backward-compatible with classic one-prefill-per-step).
-        if len(prefill_req_ids) > 1:
-            common_tpad = max(
-                scheduler_output.num_scheduled_tokens_padded[r] for r in prefill_req_ids
-            )
+        # the flat [N] token stream into [prefill_num_seqs, T_pad] (all rows equal length). The
+        # per-STEP total B*T_pad must equal a compiled num_batched_tokens bucket (the prefill
+        # NEFF is keyed by total tokens), so derive T_pad = (largest total bucket) //
+        # max_prefills_per_batch. Assumes this step scheduled exactly max_prefills_per_batch
+        # prefills, each with a real length <= T_pad (fixed-B bring-up). No-op for a single
+        # prefill (classic one-prefill-per-step).
+        if len(prefill_req_ids) > 1 and self.max_prefills_per_batch > 1:
+            total_bucket = self.num_batched_tokens_buckets[-1]
+            common_tpad = total_bucket // self.max_prefills_per_batch
             for r in prefill_req_ids:
                 scheduler_output.num_scheduled_tokens_padded[r] = common_tpad
             logger.debug(
-                "BATCHED_PREFILL: promoted %d prefills to common T_pad=%d (total tokens=%d)",
+                "BATCHED_PREFILL: %d prefills -> T_pad=%d (total bucket=%d, B=%d)",
                 len(prefill_req_ids),
                 common_tpad,
-                common_tpad * len(prefill_req_ids),
+                total_bucket,
+                self.max_prefills_per_batch,
             )
 
         # Log batch summary
