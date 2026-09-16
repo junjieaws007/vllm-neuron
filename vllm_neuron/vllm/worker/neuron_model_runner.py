@@ -5529,6 +5529,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         decode_token_threshold = 1 + max_num_draft_tokens
         is_decode = max_query_len <= decode_token_threshold
 
+        # Batched (batch-dim) prefill fan-out: number of independent prompt sequences packed
+        # into this prefill step. The model reshapes the flat [N] token stream into
+        # [prefill_num_seqs, T_pad] internally (per-row DeltaNet/attention/MoE), so this MUST
+        # equal the number of packed rows and every row must be padded to the SAME T_pad
+        # (the scheduler enforces a common prefill token bucket across the batch). 1 for decode
+        # and for single-sequence prefill (backward-compatible).
+        prefill_num_seqs = 1 if is_decode else self.input_batch.num_reqs
+
         for kv_cache_group_id, kv_cache_group_spec in enumerate(
             self.kv_cache_config.kv_cache_groups
         ):
@@ -5706,6 +5714,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 "decode_token_threshold": decode_token_threshold,
                 "cached_seq_len": cached_seq_len_tensor,
                 "kv_segment_size": kv_segment_size,
+                "prefill_num_seqs": prefill_num_seqs,
                 # Full (untrimmed) block_table_tensor for use cases that
                 # need to compute slot indices into the *full* KV cache,
                 # not the SWA-windowed view. Currently used by
@@ -5743,7 +5752,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 slot_list, dtype=torch.int32, device=self.device
             )
             for dn_layer in mgr.spec.layers:
-                attn_metadata[dn_layer.name] = {"state_slots": state_slots}
+                attn_metadata[dn_layer.name] = {
+                    "state_slots": state_slots,
+                    "prefill_num_seqs": prefill_num_seqs,
+                }
 
             # DEBUG (gated): prefill-side — which slot(s) each prefill targets. The model scatters
             # state_slots[:B] (B = prefill forward batch). If num_reqs>1 here while the forward is

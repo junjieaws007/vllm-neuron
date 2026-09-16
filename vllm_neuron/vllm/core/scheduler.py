@@ -317,8 +317,14 @@ class NeuronScheduler(Scheduler):
                 self.num_batched_tokens_buckets,
             )
 
-        # Prefill batch size limit (currently 1, may expand in future)
-        self.max_prefills_per_batch: int = 1
+        # Prefill batch size limit. 1 = classic one-prefill-per-step (default). When set >1
+        # (batched/batch-dim prefill), up to this many prompt sequences are packed into one
+        # prefill step and forwarded together; the model reshapes the flat [N] token stream into
+        # [prefill_num_seqs, T_pad]. Requires a uniform T_pad across the batch (enforced in
+        # _apply_padding_and_log_stats) and a matching compiled prefill token bucket.
+        self.max_prefills_per_batch: int = int(
+            neuron_config.get("max_prefills_per_batch", 1)
+        )
 
         # Parse num_seqs_buckets for decode batch size buckets
         if "num_seqs_buckets" in neuron_config:
@@ -1795,11 +1801,13 @@ class NeuronScheduler(Scheduler):
         self,
         scheduler_output: "SchedulerOutput",
     ) -> "SchedulerOutput":
-        """Apply padding to scheduler output for the prefill request.
+        """Apply padding to scheduler output for prefill request(s).
 
-        Since max_prefills_per_batch=1, there's at most one prefill request.
-        We determine prefill status from SchedulerOutput data (which has
-        pre-increment num_computed_tokens) rather than request state.
+        Pads each prefill request's token count up to a compiled bucket, and (for batched
+        prefill, max_prefills_per_batch>1) promotes all prefills to a common T_pad so the
+        model can reshape the flat [N] stream into [prefill_num_seqs, T_pad]. We determine
+        prefill status from SchedulerOutput data (which has pre-increment num_computed_tokens)
+        rather than request state.
 
         Populates num_scheduled_tokens_padded for the prefill request while
         keeping num_scheduled_tokens as actual (unpadded) token counts.
@@ -1836,6 +1844,8 @@ class NeuronScheduler(Scheduler):
         prefill_count = 0
         decode_count = 0
         total_padding_this_batch = 0
+        # Req ids padded as prefill this step (for the uniform-T_pad promotion below).
+        prefill_req_ids: list[str] = []
 
         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
             request = self.requests.get(req_id)
@@ -1883,6 +1893,7 @@ class NeuronScheduler(Scheduler):
                     continue
 
                 prefill_count += 1
+                prefill_req_ids.append(req_id)
                 padded_tokens = self._calculate_padded_count(num_tokens)
                 padding_added = padded_tokens - num_tokens
 
@@ -1919,6 +1930,23 @@ class NeuronScheduler(Scheduler):
                 logger.debug(
                     "Decode request %s: %d tokens (no padding)", req_id, num_tokens
                 )
+
+        # Batched prefill: promote every prefill row to a COMMON T_pad so the model can reshape
+        # the flat [N] token stream into [prefill_num_seqs, T_pad] (all rows must be equal length).
+        # Uses the largest per-request prefill bucket assigned this step. No-op for a single
+        # prefill request (backward-compatible with classic one-prefill-per-step).
+        if len(prefill_req_ids) > 1:
+            common_tpad = max(
+                scheduler_output.num_scheduled_tokens_padded[r] for r in prefill_req_ids
+            )
+            for r in prefill_req_ids:
+                scheduler_output.num_scheduled_tokens_padded[r] = common_tpad
+            logger.debug(
+                "BATCHED_PREFILL: promoted %d prefills to common T_pad=%d (total tokens=%d)",
+                len(prefill_req_ids),
+                common_tpad,
+                common_tpad * len(prefill_req_ids),
+            )
 
         # Log batch summary
         if prefill_count > 0 and total_padding_this_batch > 0:
