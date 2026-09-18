@@ -2080,18 +2080,39 @@ class NeuronScheduler(Scheduler):
             else:
                 self.holdback_queue.append(req)
 
-        # Step 2: Selectively restore based on can_schedule(). Skip a waiter that
-        # only lacks a LoRA slot, so it does not block the waiters behind it.
-        while self.holdback_queue:
-            req = self.holdback_queue[0]
-            if not self.can_schedule(req):
-                # Stop to preserve priority order
-                break
-            self.holdback_queue.popleft()
-            if self._fits_lora_slots(req, active_loras):
-                self.waiting.append(req)
-            else:
-                lora_blocked.append(req)
+        # Step 2: Selectively restore based on can_schedule().
+        # Batched (batch-dim) prefill: accumulate a FULL batch before admitting any prefill, so
+        # every prefill step has exactly max_prefills_per_batch rows (the compiled prefill NEFF
+        # is fixed at prefill_num_seqs = max_prefills_per_batch). The async engine streams
+        # requests in a few at a time, so while fewer than a full batch have arrived we admit
+        # NOTHING and let the engine keep draining new requests into the holdback across the
+        # (idle) steps until the batch fills.
+        # NOTE: a strict full-batch gate means a run that submits fewer than
+        # max_prefills_per_batch prompts total (or a trailing partial batch) waits indefinitely.
+        # Intended for the fixed-B bring-up; partial/tail handling is a follow-up.
+        _wait_for_full_prefill_batch = (
+            self.max_prefills_per_batch > 1
+            and len(self.holdback_queue) < self.max_prefills_per_batch
+        )
+        if _wait_for_full_prefill_batch:
+            logger.debug(
+                "Batched prefill: accumulating %d/%d prompts before admitting a full batch",
+                len(self.holdback_queue),
+                self.max_prefills_per_batch,
+            )
+        else:
+            # Skip a waiter that only lacks a LoRA slot, so it does not block
+            # the waiters behind it.
+            while self.holdback_queue:
+                req = self.holdback_queue[0]
+                if not self.can_schedule(req):
+                    # Stop to preserve priority order
+                    break
+                self.holdback_queue.popleft()
+                if self._fits_lora_slots(req, active_loras):
+                    self.waiting.append(req)
+                else:
+                    lora_blocked.append(req)
 
         # Step 3: Separate prefill/decode. Upstream can promote ready
         # structured-output grammar requests in this step.
