@@ -6054,9 +6054,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             kv_segment_size=kv_segment_size,
         )
 
-        # Create dummy sampling params for warmup
+        # Create dummy sampling params for warmup. One row per sampled sequence so the
+        # compiled graph's sampling_params batch matches runtime (batched prefill samples
+        # one token per request -> num_reqs rows). num_reqs=1 keeps the classic [1,3] shape.
         dummy_sampling_params = torch.tensor(
-            [[0, 1.0, 1.0]],  # [top_k, top_p, temperature]
+            [[0, 1.0, 1.0]] * num_reqs,  # [top_k, top_p, temperature] per request
             dtype=torch.float32,
             device=device,
         )
@@ -6130,6 +6132,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         self,
         bucket_size: int,
         kv_segment_size: int,
+        num_reqs: int = 1,
         device: torch.device | None = None,
     ) -> None:
         """
@@ -6152,7 +6155,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             kv_segment_size,
         )
         kwargs = self._build_prefill_synthetic_inputs(
-            bucket_size, kv_segment_size, device=device
+            bucket_size, kv_segment_size, num_reqs=num_reqs, device=device
         )
         if self.lora_enabled:
             kwargs["adapter_ids"] = (

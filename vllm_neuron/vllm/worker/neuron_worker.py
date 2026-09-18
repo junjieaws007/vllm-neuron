@@ -2865,16 +2865,24 @@ class NeuronWorker(WorkerBase):
         captures both the target and drafter graphs together against
         ``self.device``."""
         total = len(buckets)
+        # Batched prefill: capture the prefill graph for B rows per step (matches
+        # warmup_prefill and the runtime batched prefill layout). 1 = single-sequence prefill.
+        pf_num_seqs = (
+            getattr(self.model_runner.neuron_config, "max_prefills_per_batch", 1) or 1
+        )
         for i, (bucket_size, kv_seg_size) in enumerate(buckets, 1):
             logger.info(
-                "\n[%s/%s] Extracting for prefill: bucket_size=%s, kv_segment_size=%s",
+                "\n[%s/%s] Extracting for prefill: bucket_size=%s, kv_segment_size=%s, num_reqs=%s",
                 i,
                 total,
                 bucket_size,
                 kv_seg_size,
+                pf_num_seqs,
             )
             try:
-                self.model_runner.extract_prefill_graphs(bucket_size, kv_seg_size)
+                self.model_runner.extract_prefill_graphs(
+                    bucket_size, kv_seg_size, num_reqs=pf_num_seqs
+                )
                 logger.info(
                     "  Successfully extracted graph for prefill bucket %s "
                     "with kv_segment_size %s",
