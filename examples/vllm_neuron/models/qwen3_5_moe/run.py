@@ -58,14 +58,42 @@ def main():
              "rounded up to a num_seqs bucket). Requires max_num_seqs >= concurrency and the "
              "matching bucket in num_seqs_buckets (e.g. 128).",
     )
+    parser.add_argument(
+        "--prefill-batch",
+        type=int,
+        default=None,
+        help="Number of prompts prefilled together per batched-prefill step "
+             "(= max_prefills_per_batch). Defaults to --concurrency (prefill the whole batch "
+             "at once). Set smaller (e.g. 64/32) to prefill in chunks and cut the prefill "
+             "activation HBM (bucket = prefill_batch * T_pad); decode still runs at "
+             "--concurrency. Must divide --concurrency evenly (the scheduler admits exactly "
+             "this many at a time, so a non-dividing remainder would stall).",
+    )
     args = parser.parse_args()
 
-    # Batched (batch-dim) prefill: when concurrency > 1, pack B = concurrency prompts into one
-    # prefill step. Each row is padded to T_pad (= max_model_len), so the per-step prefill token
-    # bucket is B * T_pad. B = 1 keeps classic single-sequence prefill. Requires every prompt
-    # <= T_pad and exactly B prompts submitted together (fixed-B bring-up).
+    # Batched (batch-dim) prefill: when concurrency > 1, pack B prompts into one prefill step.
+    # Each row is padded to T_pad (= max_model_len), so the per-step prefill token bucket is
+    # B * T_pad. B = 1 keeps classic single-sequence prefill. Requires every prompt <= T_pad.
+    # B defaults to --concurrency (prefill the whole batch at once); --prefill-batch overrides
+    # it to prefill in smaller chunks (decode still runs at --concurrency) to cut prefill HBM.
     _pf_tpad = 256
-    _pf_batch = args.concurrency if (args.concurrency and args.concurrency > 1) else 1
+    _conc = args.concurrency if (args.concurrency and args.concurrency > 1) else 1
+    if args.prefill_batch is not None:
+        if args.prefill_batch < 1:
+            raise ValueError(f"--prefill-batch must be >= 1, got {args.prefill_batch}")
+        if args.prefill_batch > _conc:
+            raise ValueError(
+                f"--prefill-batch ({args.prefill_batch}) must be <= --concurrency ({_conc})"
+            )
+        if _conc % args.prefill_batch != 0:
+            raise ValueError(
+                f"--concurrency ({_conc}) must be divisible by --prefill-batch "
+                f"({args.prefill_batch}); the scheduler admits exactly prefill_batch prompts "
+                f"per step, so a non-dividing remainder would stall."
+            )
+        _pf_batch = args.prefill_batch
+    else:
+        _pf_batch = _conc
     _prefill_total = _pf_tpad * _pf_batch
 
     additional_config = {
@@ -257,11 +285,21 @@ def main():
             all_match = all_match and ok
             print(f"  prompt idx {ref_idx} x{len(items)}: "
                   f"{'MATCH' if ok else f'MISMATCH at idx {[i for i, _ in bad]}'}", flush=True)
+            # Always show the prompt + reference output (even on MATCH), so it can be
+            # compared against the single-seq ground truth for the same prompt.
+            print(f"    prompt: {conc_prompts[ref_idx]!r}", flush=True)
+            print(f"    ref idx {ref_idx}: {ref_text!r}", flush=True)
             if not ok:
-                print(f"    ref idx {ref_idx}: {ref_text!r}", flush=True)
                 for i, txt in bad:
                     print(f"    bad idx {i}: {txt!r}", flush=True)
         print(f"  RESULT: {'ALL IDENTICAL' if all_match else 'DIVERGENCE DETECTED'}", flush=True)
+
+        # Full per-row dump: every row's prompt + output text, so each batched row can be
+        # checked against the single-seq output for the SAME prompt (identical prompt +
+        # greedy => every row must equal the single-seq ground truth, not just each other).
+        print(f"\n=== Batched per-row outputs (all {len(conc_outs)} rows) ===", flush=True)
+        for i, o in enumerate(conc_outs):
+            print(f"  idx {i:>3}: prompt={conc_prompts[i]!r} -> {o.outputs[0].text!r}", flush=True)
 
 
 if __name__ == "__main__":

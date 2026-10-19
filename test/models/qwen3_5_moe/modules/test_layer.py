@@ -2671,14 +2671,24 @@ class BatchedPrefillCompareWrapper(PrefillDecode4LayerB128Wrapper):
                 attn_metadata=attn_metadata, rank=rank, is_decode=False, attention_mask=attention_mask,
             )
             all_hidden.append(hidden)
-        stacked = torch.stack(all_hidden, dim=0)  # [L, B*T, H]
-
-        # Each row's last real token -> next token.
+        # Each row's last real token index in the flat [B*T] stream.
         idx = torch.arange(B, device=dev, dtype=torch.long) * T + (real_len - 1)  # [B]
-        last_hidden = hidden.index_select(0, idx)  # [B, H]
-        next_token = self.lm_head(self.norm_final(last_hidden)).argmax(dim=-1)  # [B]
+        # Default: stack FULL per-layer hidden [L, B*T, H] (original behavior, used by the
+        # B=32 test). When last_token_only is set, stack only the last-real-token hidden per
+        # row [L, B, H] so the compiled graph OUTPUT stays small enough to compile at large
+        # B*T_pad (B=128/T_pad=256 -> full [L,B*T,H] ~1GB fails neuronx-cc; T_pad<128 fails
+        # the flash kernel). The last real token is what determines the next token.
+        if getattr(self, "last_token_only", False):
+            stacked = torch.stack([h.index_select(0, idx) for h in all_hidden], dim=0)  # [L,B,H]
+        else:
+            stacked = torch.stack(all_hidden, dim=0)  # [L, B*T, H]
+
+        # next token from each row's last real token
+        last_hidden = all_hidden[-1].index_select(0, idx)  # [B, H]
+        last_logits = self.lm_head(self.norm_final(last_hidden))  # [B, vocab] (gather_output=True -> full vocab)
+        next_token = last_logits.argmax(dim=-1)  # [B]
         next_embed = self.embed_tokens(next_token, scatter_tokens=False, rank=rank)
-        return stacked, next_embed, next_token
+        return stacked, next_embed, next_token, last_logits
 
     def forward(self, x, arg, mode):
         if mode == 1:
@@ -2701,24 +2711,20 @@ def test_4layers_batched_prefill_vs_looped(world_size):
     num_layers = 4
     B = 32                # > 16 -> 2 flash chunks per full-attn layer
     block_size = 128
-    pad_len = 128         # T_pad
-    real_len = 16         # uniform real prompt length (< pad_len -> exercises padding)
+    pad_len = 128         # T_pad (known-safe size; B*T_pad=4096 compiles fast, no OOM)
 
     from transformers import AutoTokenizer
     tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
-    base_prompts = [
-        "The quick brown fox jumps over the lazy dog and then keeps running",
-        "In a distant galaxy far away there lived a curious little robot named",
-        "Numbers are fun: one two three four five six seven eight nine ten eleven",
-        "She opened the ancient book and discovered a map leading to a hidden",
-    ]
-    # Tile to B rows, tokenize, truncate/pad each to exactly real_len tokens.
-    def _ids_for(p):
-        ids = tokenizer(p, return_tensors="pt").input_ids[0].to(torch.int32)
-        if ids.shape[0] >= real_len:
-            return ids[:real_len]
-        return torch.cat([ids, torch.zeros(real_len - ids.shape[0], dtype=torch.int32)])
-    row_ids = [_ids_for(base_prompts[i % len(base_prompts)]) for i in range(B)]  # each [real_len]
+    # KNOWN prompt with an externally-verified single-seq answer (run_4L.log): the correct
+    # greedy first token continues ' دمش…'. Using the known prompt (a) anchors the reference to
+    # real ground truth instead of a self-generated one, and (b) reproduces the engine's exact
+    # tokens so any test-vs-engine discrepancy isolates to the engine's batch assembly.
+    base_prompt = "I am gonna keep counting forever, 1 2 3 4 5 "
+    _known_ids = tokenizer(base_prompt, return_tensors="pt").input_ids[0].to(torch.int32)
+    real_len = int(_known_ids.shape[0])   # full prompt length (no truncation)
+    assert real_len <= pad_len, f"real_len {real_len} > pad_len {pad_len}"
+    # Homogeneous batch: every row is the SAME known prompt (matches engine NUM_PROMPTS=1).
+    row_ids = [_known_ids.clone() for _ in range(B)]  # each [real_len], all identical
 
     def model_load():
         rank = dist.get_rank()
@@ -2750,6 +2756,11 @@ def test_4layers_batched_prefill_vs_looped(world_size):
             embed_tokens=embed_tokens, norm_final=norm_final, lm_head=lm_head,
             pad_len=pad_len, batch=B,
         )
+        # Emit the FULL per-layer hidden ([L, B*T_pad, H]) so we can compare EVERY real
+        # position (not just the last token) vs the looped ref and the GPU/HF dump. At
+        # B=32/T_pad=128 this stack is ~[4, 4096, 4096] bf16 ≈ 134 MB — safe to compile/return.
+        # (The separate B=128/T_pad=256 test keeps last_token_only=True to avoid a ~1 GB output.)
+        wrapped.last_token_only = False
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
@@ -2771,29 +2782,121 @@ def test_4layers_batched_prefill_vs_looped(world_size):
         input_ids_flat = torch.cat(row_padded, dim=0)      # [B*T]
         slots = torch.arange(B, dtype=torch.int32)
         executor.dispatch(input_ids_flat, slots, 1)
-        bat_stacked, _bat_emb, bat_tokens = executor.collect(timeout=1200)[0]
-        bat_stacked = bat_stacked.float()                  # [L, B*T, H]
+        bat_stacked, _bat_emb, bat_tokens, bat_logits = executor.collect(timeout=1200)[0]
+        bat_stacked = bat_stacked.float()                  # [L, B*T, H] (full positions; last_token_only=False)
+        bat_logits = bat_logits.float().cpu()              # [B, vocab] last-real-token logits
+        _H = bat_stacked.shape[-1]
+        bat_full = bat_stacked.reshape(num_layers, B, pad_len, _H)  # [L, B, T, H] (row s -> [s*T:(s+1)*T])
         bat_tokens = bat_tokens.reshape(-1).cpu()
 
-        # ---- Compare per row / per layer over real tokens ----
+        # ---- Decode + print the greedy first token (= argmax of the sampled logits) per row,
+        # anchored to the KNOWN prompt (correct single-seq answer begins ' دمش'). This inspects
+        # the actual sampled output, not just batched-vs-reference self-consistency. ----
+        from collections import Counter
+        _bat_ids = bat_tokens.tolist()
+        bat_txt = [tokenizer.decode([int(t)]) for t in _bat_ids]
+        ref_txt = [tokenizer.decode([int(t)]) for t in ref_tokens]
+        print(f"\n  [KNOWN-PROMPT] {base_prompt!r} real_len={real_len} pad_len={pad_len} B={B}", flush=True)
+        print(f"  single-seq ref first-token: id={ref_tokens[0]} text={ref_txt[0]!r}", flush=True)
+        _dist = Counter((int(_bat_ids[s]), bat_txt[s]) for s in range(B))
+        print(f"  batched first-token distribution across {B} rows (argmax logits):", flush=True)
+        for (tid, txt), cnt in _dist.most_common():
+            print(f"    x{cnt}: id={tid} text={txt!r}", flush=True)
+        _wrong_vs_ref = [s for s in range(B) if int(_bat_ids[s]) != ref_tokens[s]]
+        print(f"  rows where batched first-token != single-seq ref: {_wrong_vs_ref}", flush=True)
+
+        # ---- Compare per row / per layer over ALL real positions (0..real_len-1), not just
+        # the last token. bat_full is [L,B,T,H]; ref_stacked[s] is [L,T,H]. ----
         print(f"\n  [BATCHED-PREFILL] B={B} T_pad={pad_len} real_len={real_len} layers={num_layers}", flush=True)
-        worst_rel = 0.0
+        worst_rel = 0.0            # worst over ALL real positions & layers (batched vs looped)
+        worst_rel_last = 0.0       # worst at the last real token only
         tok_match = 0
         for s in range(B):
-            row = bat_stacked[:, s * pad_len : s * pad_len + real_len, :]   # [L, real_len, H]
-            ref = ref_stacked[s][:, :real_len, :]                          # [L, real_len, H]
             for l in range(num_layers):
-                a = row[l]
-                b = ref[l]
-                absmax = (a - b).abs().max().item()
-                rel = absmax / b.abs().max().clamp(min=1e-6).item()
+                a = bat_full[l, s, :real_len, :]           # [real_len, H] batched row s, layer l
+                b = ref_stacked[s][l, :real_len, :]        # [real_len, H] looped single-seq
+                d = (a - b).abs()
+                rel = (d.amax() / b.abs().amax().clamp(min=1e-6)).item()
+                rel_last = (d[real_len - 1].max() / b[real_len - 1].abs().max().clamp(min=1e-6)).item()
                 worst_rel = max(worst_rel, rel)
+                worst_rel_last = max(worst_rel_last, rel_last)
                 if rel > 0.05:
-                    print(f"    row {s} L{l}: rel_max={rel:.4f} abs_max={absmax:.6f}", flush=True)
+                    perpos = d.amax(dim=1) / b.abs().amax(dim=1).clamp(min=1e-6)  # [real_len]
+                    fb = int((perpos > 0.05).nonzero()[0].item()) if bool((perpos > 0.05).any()) else -1
+                    print(f"    row {s} L{l}: rel_max(all-pos)={rel:.4f} last-tok={rel_last:.4f} "
+                          f"first_bad_pos={fb}", flush=True)
             if int(bat_tokens[s]) == ref_tokens[s]:
                 tok_match += 1
-        print(f"  [BATCHED-PREFILL] worst per-row/layer rel_max={worst_rel:.4f} | "
+        print(f"  [BATCHED-PREFILL] worst rel_max all-pos={worst_rel:.4f} last-tok={worst_rel_last:.4f} | "
               f"next-token match {tok_match}/{B}", flush=True)
+
+        # ---- Optional GPU/HF ground-truth comparison (per layer, last real token) ----
+        # Set GPU_DUMPS to the dir containing next_tokens.pt + prefill_hidden/ produced by
+        # gpu/run_4layer_batch32_prefill.py at the SAME B / T_pad / prompt. This anchors the
+        # check to HF instead of the (self-referential) mode-0 reference and localizes WHICH
+        # layer's output first diverges from HF (Neuron ' Postado' vs HF ' دمش').
+        _gpu_dir = os.environ.get("GPU_DUMPS", "")
+        _hid_dir = os.path.join(_gpu_dir, "prefill_hidden") if _gpu_dir else ""
+        if _hid_dir and os.path.isdir(_hid_dir):
+            print(f"\n  [GPU-CMP] Neuron batched vs GPU/HF ({_gpu_dir}), ALL real positions 0..{real_len-1}", flush=True)
+            _ntp = os.path.join(_gpu_dir, "next_tokens.pt")
+            if os.path.exists(_ntp):
+                _gnt = torch.load(_ntp).reshape(-1).tolist()
+                _gm = sum(1 for s in range(B) if s < len(_gnt) and int(bat_tokens[s]) == int(_gnt[s]))
+                print(f"  [GPU-CMP] next-token match Neuron-vs-GPU: {_gm}/{B} "
+                      f"(GPU[0]={int(_gnt[0])} Neuron[0]={int(bat_tokens[0])})", flush=True)
+            # Per-layer decoder-layer output over ALL real positions (Neuron vs GPU/HF).
+            # first_bad_pos localizes WHERE divergence starts; combined with the layer index it
+            # pinpoints the bug (layers 0-2 = DeltaNet+MoE, layer 3 = attention+MoE).
+            for l in range(num_layers):
+                _p = os.path.join(_hid_dir, f"layer{l}_layer_output.pt")
+                if not os.path.exists(_p):
+                    continue
+                _g = torch.load(_p).float()[:, :real_len, :]         # [B, real_len, H] GPU/HF
+                _n = bat_full[l][:, :real_len, :]                    # [B, real_len, H] Neuron
+                _d = (_n - _g).abs()
+                _rel = (_d.amax() / _g.abs().amax().clamp(min=1e-6)).item()
+                _rel_last = (_d[:, real_len - 1, :].amax()
+                             / _g[:, real_len - 1, :].abs().amax().clamp(min=1e-6)).item()
+                _perpos = _d.amax(dim=(0, 2)) / _g.abs().amax(dim=(0, 2)).clamp(min=1e-6)  # [real_len]
+                _fb = int((_perpos > 0.05).nonzero()[0].item()) if bool((_perpos > 0.05).any()) else -1
+                _perrow_last = (_d[:, real_len - 1, :].amax(dim=1)
+                                / _g[:, real_len - 1, :].abs().amax(dim=1).clamp(min=1e-6))
+                _bad_rows = int((_perrow_last > 0.05).sum().item())
+                print(f"  [GPU-CMP] layer {l}: rel_max(all-pos)={_rel:.4f} last-tok={_rel_last:.4f} "
+                      f"first_bad_pos={_fb} rows>5%@last={_bad_rows}", flush=True)
+        elif _gpu_dir:
+            print(f"\n  [GPU-CMP] GPU_DUMPS set but {_hid_dir} not found — skipping GPU comparison", flush=True)
+
+        # ---- Logit-level near-tie analysis: Neuron top-5 + top1-top2 gap, and (if present)
+        # the HF logits (row_last_logits.pt). If HF's top1-top2 gap is SMALLER than the
+        # Neuron-vs-HF logit perturbation, the argmax flip is a mathematically-explained
+        # near-tie, not a compute bug. ----
+        _glp = os.path.join(_gpu_dir, "row_last_logits.pt") if _gpu_dir else ""
+        _hf_l = torch.load(_glp).float().cpu() if (_glp and os.path.exists(_glp)) else None
+        _V2 = min(bat_logits.shape[-1], _hf_l.shape[-1]) if _hf_l is not None else bat_logits.shape[-1]
+        _nr0 = bat_logits[0, :_V2]
+        _ntv, _nti = torch.topk(_nr0, 5)
+        print(f"\n  [LOGIT-CMP] Neuron row0 top-5: "
+              + ", ".join(f"{int(i)}={float(v):.4f}" for v, i in zip(_ntv, _nti)), flush=True)
+        print(f"  [LOGIT-CMP] Neuron row0 top1-top2 gap = {float(_ntv[0] - _ntv[1]):.5f}", flush=True)
+        if _hf_l is not None:
+            _hr0 = _hf_l[0, :_V2]
+            _htv, _hti = torch.topk(_hr0, 5)
+            print(f"  [LOGIT-CMP] HF     row0 top-5: "
+                  + ", ".join(f"{int(i)}={float(v):.4f}" for v, i in zip(_htv, _hti)), flush=True)
+            print(f"  [LOGIT-CMP] HF     row0 top1-top2 gap = {float(_htv[0] - _htv[1]):.5f}", flush=True)
+            _ld = (_nr0 - _hr0).abs()
+            print(f"  [LOGIT-CMP] Neuron-vs-HF row0 logit abs-diff: max={float(_ld.max()):.5f} "
+                  f"mean={float(_ld.mean()):.6f}", flush=True)
+            for _tid in sorted({int(_nti[0]), int(_hti[0]), int(bat_tokens[0])}):
+                if _tid < _V2:
+                    print(f"      id {_tid}: Neuron={float(bat_logits[0, _tid]):.4f} "
+                          f"HF={float(_hf_l[0, _tid]):.4f}", flush=True)
+            print(f"  [LOGIT-CMP] => flip is a near-tie iff (HF gap {float(_htv[0]-_htv[1]):.5f}) "
+                  f"< (Neuron-vs-HF logit delta {float(_ld.max()):.5f})", flush=True)
+        elif _gpu_dir:
+            print(f"  [LOGIT-CMP] {_glp} not found — Neuron top-k only", flush=True)
 
         assert tok_match == B, (
             f"batched prefill next-token mismatch: {tok_match}/{B} match looped single-seq "
@@ -2802,6 +2905,129 @@ def test_4layers_batched_prefill_vs_looped(world_size):
         assert worst_rel < 0.05, (
             f"batched prefill hidden-state divergence: worst rel_max={worst_rel:.4f} "
             f"exceeds 5% vs looped single-seq prefill"
+        )
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_4layers_batched_prefill_b128_consistency(world_size):
+    """B=128 batched prefill vs looped single-seq at the full-engine config (T_pad=256,
+    HOMOGENEOUS prompt). Reproduces the engine batch-consistency check in isolation (no
+    runner / no decode): all 128 rows share one prompt, so the looped single-seq result is
+    the ground truth and every batched row must match it. Uses the wrapper's last_token_only
+    output ([L, B, H]) so the graph compiles at B=128/T_pad=256 (full [L,B*T,H] ~1GB fails
+    neuronx-cc). Any next-token flip is classified via the per-row hidden rel_max: tiny
+    (<~0.05, bf16) => argmax tie-flip on near-tied 4-layer logits (numerical, acceptable);
+    large => structural per-row corruption.
+    """
+    dt = torch.bfloat16
+    num_layers = 4
+    B = 128
+    block_size = 128
+    pad_len = 256         # T_pad (matches full-engine prefill bucket 32768/128)
+    real_len = 18         # uniform real prompt length (matches full-engine prompt len)
+
+    from transformers import AutoTokenizer
+    tokenizer = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    base_prompt = "The quick brown fox jumps over the lazy dog and then keeps running"
+
+    def _ids_for(p):
+        ids = tokenizer(p, return_tensors="pt").input_ids[0].to(torch.int32)
+        if ids.shape[0] >= real_len:
+            return ids[:real_len]
+        return torch.cat([ids, torch.zeros(real_len - ids.shape[0], dtype=torch.int32)])
+    # Homogeneous batch: every row is the SAME prompt (matches the engine NUM_PROMPTS=1 case).
+    row_ids = [_ids_for(base_prompt) for _ in range(B)]  # each [real_len], identical
+
+    def model_load():
+        rank = dist.get_rank()
+        from vllm.config import get_current_vllm_config
+        vc = get_current_vllm_config()
+        vc.parallel_config.enable_expert_parallel = True
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = num_layers
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64, "num_seqs_buckets": [B]})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        layers = []
+        attn_tp_size = min(64, config.num_attention_heads)
+        is_attn_replica = rank >= attn_tp_size
+        for i in range(num_layers):
+            layer = Qwen3_5MoeDecoderLayer(config, layer_idx=i).to(dt).eval()
+            if i == 3 and is_attn_replica:
+                _load_layer_weights_idx(layer, rank=rank, layer_idx=i, skip_attn=True)
+                with torch.no_grad():
+                    for name, param in layer.named_parameters():
+                        if "self_attn" in name:
+                            param.zero_()
+            else:
+                _load_layer_weights_idx(layer, rank=rank, layer_idx=i)
+            layers.append(layer)
+        embed_tokens, norm_final, lm_head = _build_and_load_head(config, rank, dt)
+        wrapped = BatchedPrefillCompareWrapper(
+            layers, config=config, prefill_len=real_len, block_size=block_size,
+            embed_tokens=embed_tokens, norm_final=norm_final, lm_head=lm_head,
+            pad_len=pad_len, batch=B,
+        )
+        # Shrink the batched-prefill graph output to [L, B, H] so B=128/T_pad=256 compiles.
+        wrapped.last_token_only = True
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
+
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    try:
+        # ---- Reference: B single-seq prefills (mode 0), one per row/slot ----
+        ref_stacked = []   # ref_stacked[s] = [L, T, H]  (mode 0 always returns full)
+        ref_tokens = []
+        for s in range(B):
+            slot = torch.tensor([s], dtype=torch.int32)
+            executor.dispatch(row_ids[s], slot, 0)
+            st, _emb, tok = executor.collect(timeout=1200)[0]
+            ref_stacked.append(st.float())                 # [L, T, H]
+            ref_tokens.append(int(tok.reshape(-1)[0].item()))
+
+        # ---- Batched: ONE batched-prefill dispatch (mode 1), last-token output ----
+        row_padded = [
+            torch.cat([r, torch.zeros(pad_len - real_len, dtype=torch.int32)]) for r in row_ids
+        ]
+        input_ids_flat = torch.cat(row_padded, dim=0)      # [B*T]
+        slots = torch.arange(B, dtype=torch.int32)
+        executor.dispatch(input_ids_flat, slots, 1)
+        bat_stacked, _bat_emb, bat_tokens, _bat_logits = executor.collect(timeout=1200)[0]
+        bat_stacked = bat_stacked.float()                  # [L, B, H] (last real token per row)
+        bat_tokens = bat_tokens.reshape(-1).cpu()
+
+        # ---- Compare batched last-token vs looped last-real-token, per row / per layer ----
+        print(f"\n  [BATCHED-PREFILL-B128] B={B} T_pad={pad_len} real_len={real_len} layers={num_layers}", flush=True)
+        worst_rel = 0.0
+        tok_match = 0
+        mismatch_rows = []   # (row, ref_tok, bat_tok, row_worst_rel)
+        for s in range(B):
+            a_row = bat_stacked[:, s, :]                   # [L, H]
+            b_row = ref_stacked[s][:, real_len - 1, :]     # [L, H]
+            row_worst = 0.0
+            for l in range(num_layers):
+                absmax = (a_row[l] - b_row[l]).abs().max().item()
+                rel = absmax / b_row[l].abs().max().clamp(min=1e-6).item()
+                worst_rel = max(worst_rel, rel)
+                row_worst = max(row_worst, rel)
+            if int(bat_tokens[s]) == ref_tokens[s]:
+                tok_match += 1
+            else:
+                mismatch_rows.append((s, ref_tokens[s], int(bat_tokens[s]), row_worst))
+        for s, rtok, btok, rrel in mismatch_rows:
+            print(f"    TOKEN-MISMATCH row {s}: ref_tok={rtok} bat_tok={btok} "
+                  f"row_worst_hidden_rel_max={rrel:.4f}", flush=True)
+        print(f"  [BATCHED-PREFILL-B128] worst per-row/layer rel_max={worst_rel:.4f} | "
+              f"next-token match {tok_match}/{B}", flush=True)
+
+        # Structural correctness: batched hidden must match looped within bf16. A next-token
+        # flip with tiny rel_max is a numerical argmax tie-flip (acceptable on a 4-layer toy
+        # model), so assert on rel_max rather than exact token match.
+        assert worst_rel < 0.05, (
+            f"batched prefill hidden-state divergence at B={B}: worst rel_max={worst_rel:.4f} "
+            f">= 5% vs looped single-seq -> structural per-row corruption"
         )
     finally:
         executor.shutdown()

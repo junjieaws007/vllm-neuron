@@ -4262,6 +4262,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     logits_indices_list.append(actual_last_token_idx)
 
                 logits_indices = torch.tensor(logits_indices_list, dtype=torch.long)
+                # DIAGNOSTIC (batched prefill): each row's last-real-token flat index must be
+                # i*T_pad + (real_len-1) and ALL distinct. If unique_indices << num_reqs the
+                # index_select collapses many rows onto the same hidden -> identical-garbage
+                # sampling (runner bug); if all distinct/correct the garbage is in the model.
+                if len(req_ids) > 1:
+                    _li = logits_indices.tolist()
+                    _n = len(_li)
+                    _tpad = int(num_scheduled_tokens_padded[0]) if len(num_scheduled_tokens_padded) else 0
+                    # Rows whose index is NOT the expected row-major last-real position.
+                    _bad = [s for s in range(_n)
+                            if _tpad and _li[s] != _li[0] + s * _tpad]
+                    logger.info(
+                        "NEURON_LOGITS_IDX prefill: num_reqs=%d unique=%d T_pad=%d step_ok=%s "
+                        "rows_off_pattern=%s all=%s",
+                        _n, len(set(_li)), _tpad, (not _bad), _bad, _li,
+                    )
                 logger.debug(
                     "Computed logits_indices with padding: "
                     "padded_cu=%s, padding_map=%s, logits_indices=%s",
@@ -4819,6 +4835,32 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             total_padding_added,
             overhead_pct,
         )
+
+        # DIAGNOSTIC (batched prefill): verify the flat stream is row-major and homogeneous.
+        # Each row s must occupy final[s*T_pad : (s+1)*T_pad]; for identical prompts every
+        # row's tokens/positions must be identical and positions must be [0..real-1, pad...].
+        # If rows differ (or layout is interleaved) the model's [B_seq,T_pad] reshape scrambles
+        # -> identical-garbage output for most rows.
+        if len(padded_segments) > 1:
+            _nseg = len(padded_segments)
+            _tpad = final_size // _nseg
+            _ii = final_input_ids.tolist()
+            _pp = final_positions.tolist()
+            _ref_ii = _ii[0:_tpad]
+            _ref_pp = _pp[0:_tpad]
+            # Full scan: every row's segment must be identical to row 0 (homogeneous batch)
+            # and row-major (row s at [s*T_pad:(s+1)*T_pad]). Report ALL rows that differ.
+            _tok_diff = [s for s in range(_nseg)
+                         if _ii[s * _tpad:(s + 1) * _tpad] != _ref_ii]
+            _pos_diff = [s for s in range(_nseg)
+                         if _pp[s * _tpad:(s + 1) * _tpad] != _ref_pp]
+            logger.info(
+                "NEURON_ROWLAYOUT: nseg=%d T_pad=%d final_size=%d row0_ids[:5]=%s "
+                "row0_pos[:20]=%s rows_tokens_differ_from_row0=%s "
+                "rows_positions_differ_from_row0=%s",
+                _nseg, _tpad, final_size, _ref_ii[:5], _ref_pp[:20],
+                _tok_diff, _pos_diff,
+            )
 
         return final_input_ids, final_positions, final_rotary, padding_map
 
