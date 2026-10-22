@@ -25,7 +25,7 @@ from vllm.distributed.parallel_state import get_tp_group
 import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 
-from vllm_neuron.model.interfaces import SupportsMRoPE, SupportsVisionWarmup
+from vllm_neuron.model.interfaces import SupportsEncoderWarmup, SupportsMRoPE
 from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
 from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import DeltaNetStateSpec, DeltaNetStateLayerSpec
 from vllm_neuron.nn.sampler import Sampler
@@ -2117,7 +2117,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 # =============================================================================
 
 
-class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWarmup):
+class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderWarmup):
     """Qwen3.5 MoE multimodal model with vision encoder + text decoder."""
 
     def __init__(self, config: Qwen3_5MoeConfig, vision_config):
@@ -2302,6 +2302,23 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWa
         merged_per_image = [t // merge_factor for t in tokens_per_image]
         valid = fat_tensor[:total_merged]
         return tuple(valid.split(merged_per_image, dim=0))
+
+    def get_encoder(self) -> torch.nn.Module | None:
+        """Return the vision tower compiled and called by the shared encoder warmup."""
+        return self.visual
+
+    def build_encoder_synthetic_inputs(
+        self,
+        bucket: int,
+        encoder_neuron_config: EncoderNeuronConfig,
+        device: torch.device,
+    ) -> dict[str, torch.Tensor]:
+        # neuron-staging's encoder warmup feeds these straight into get_encoder()(**kwargs);
+        # create_warmup_vision_inputs below targets embed_multimodal instead. Port it before
+        # enabling multimodal (encoder_neuron_config); text-only runs never reach this.
+        raise NotImplementedError(
+            "Qwen3.5 multimodal encoder warmup is not ported to SupportsEncoderWarmup yet"
+        )
 
     def create_warmup_vision_inputs(
         self,
