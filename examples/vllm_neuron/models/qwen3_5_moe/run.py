@@ -117,11 +117,10 @@ def main():
 
     kwargs = {}
     if args.multimodal:
-        additional_config["vision_neuron_config"] = {
-            "num_vision_tokens_buckets": [256, 512, 1024],
-            "vision_attention_block_size": 2048,
+        additional_config["encoder_neuron_config"] = {
+            "num_encoder_input_buckets": [256, 512, 1024],
+            "encoder_attention_block_size": 2048,
             "tp_size": -1,
-            "vision_token_merge_factor": 4,
         }
 
     if args.num_layers is not None:

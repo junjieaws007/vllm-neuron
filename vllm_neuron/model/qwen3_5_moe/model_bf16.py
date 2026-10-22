@@ -39,7 +39,7 @@ from vllm_neuron.utils.weight_loader import (
 )
 
 from transformers import PretrainedConfig
-from vllm_neuron.model.neuron_config import NeuronConfig, VisionNeuronConfig
+from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 from vllm_neuron.model.qwen3_vl.vision_encoder_bf16 import Qwen3VLVisionModel
 from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import (
     compute_block_bounds,
@@ -2193,14 +2193,14 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWa
         cls,
         hf_config: PretrainedConfig,
         neuron_config: NeuronConfig,
-        vision_neuron_config: VisionNeuronConfig,
+        encoder_neuron_config: EncoderNeuronConfig,
     ):
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
         from vllm_neuron.model.qwen3_vl.config import Qwen3VLVisionConfig
         hf_vision = getattr(hf_config, "vision_config", None)
         if hf_vision is None and hasattr(hf_config, "text_config"):
             hf_vision = hf_config.vision_config
-        vision_config = Qwen3VLVisionConfig.from_hf_config(hf_vision, vision_neuron_config)
+        vision_config = Qwen3VLVisionConfig.from_hf_config(hf_vision, encoder_neuron_config)
         return cls(config, vision_config=vision_config)
 
     def load_weights(
@@ -2240,14 +2240,14 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWa
         num_grid_per_side = int(vc.num_position_embeddings**0.5)
 
         # 1. Bucket selection
-        configured_block_size = vnc.vision_attention_block_size
-        max_bucket = max(vnc.num_vision_tokens_buckets)
+        configured_block_size = vnc.encoder_attention_block_size
+        max_bucket = max(vnc.num_encoder_input_buckets)
         if total_tokens > max_bucket:
             raise ValueError(
                 f"Vision token count ({total_tokens}) exceeds largest bucket ({max_bucket})."
             )
         _bucket, num_blocks = select_vision_bucket(
-            total_tokens, vnc.num_vision_tokens_buckets, configured_block_size
+            total_tokens, vnc.num_encoder_input_buckets, configured_block_size
         )
         block_size = min(configured_block_size, _bucket)
 
@@ -2306,11 +2306,11 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsVisionWa
     def create_warmup_vision_inputs(
         self,
         bucket: int,
-        vision_neuron_config: VisionNeuronConfig,
+        encoder_neuron_config: EncoderNeuronConfig,
     ) -> dict[str, torch.Tensor]:
         """Construct synthetic inputs for embed_multimodal that exercise the given bucket."""
         vc = self.vision_config
-        block_size = vision_neuron_config.vision_attention_block_size
+        block_size = encoder_neuron_config.encoder_attention_block_size
         patch_dim = (
             vc.in_channels * vc.temporal_patch_size * vc.patch_size * vc.patch_size
         )

@@ -4,7 +4,7 @@
 import torch.nn as nn
 from transformers import PretrainedConfig
 
-from vllm_neuron.model.neuron_config import NeuronConfig, VisionNeuronConfig
+from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 
 
 class Qwen3_5MoeForCausalLM(nn.Module):
@@ -44,10 +44,10 @@ class Qwen3_5MoeForConditionalGeneration(nn.Module):
         self,
         hf_config: PretrainedConfig,
         text_neuron_config: NeuronConfig | None = None,
-        vision_neuron_config: VisionNeuronConfig | None = None,
+        encoder_neuron_config: EncoderNeuronConfig | None = None,
     ) -> None:
         super().__init__()
-        self._model = self._select_implementation(hf_config, text_neuron_config, vision_neuron_config)
+        self._model = self._select_implementation(hf_config, text_neuron_config, encoder_neuron_config)
 
     def forward(self, *args, **kwargs):
         return self._model(*args, **kwargs)
@@ -57,20 +57,20 @@ class Qwen3_5MoeForConditionalGeneration(nn.Module):
         cls,
         hf_config: PretrainedConfig,
         text_neuron_config: NeuronConfig | None = None,
-        vision_neuron_config: VisionNeuronConfig | None = None,
+        encoder_neuron_config: EncoderNeuronConfig | None = None,
     ) -> nn.Module:
-        return cls._select_implementation(hf_config, text_neuron_config, vision_neuron_config)
+        return cls._select_implementation(hf_config, text_neuron_config, encoder_neuron_config)
 
     @classmethod
     def _select_implementation(
         cls,
         hf_config: PretrainedConfig,
         text_neuron_config: NeuronConfig | None,
-        vision_neuron_config: VisionNeuronConfig | None,
+        encoder_neuron_config: EncoderNeuronConfig | None,
     ) -> nn.Module:
-        if vision_neuron_config is None:
+        if encoder_neuron_config is None:
             # No vision config → fall back to text-only CausalLM
             from .model_bf16 import Qwen3_5MoeForCausalLM as TextModel
             return TextModel.from_configs(hf_config, text_neuron_config)
         from .model_bf16 import Qwen3_5MoeForConditionalGeneration as Model
-        return Model.from_configs(hf_config, text_neuron_config, vision_neuron_config)
+        return Model.from_configs(hf_config, text_neuron_config, encoder_neuron_config)
