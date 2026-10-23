@@ -69,6 +69,12 @@ def main():
              "--concurrency. Must divide --concurrency evenly (the scheduler admits exactly "
              "this many at a time, so a non-dividing remainder would stall).",
     )
+    parser.add_argument(
+        "--no-profile",
+        action="store_true",
+        help="Disable NRT profiling. The rank-0 device profile reserves ~4 GB of HBM for "
+             "profiler buffers, which no longer fits next to the 60-layer weights + KV cache.",
+    )
     args = parser.parse_args()
 
     # Batched (batch-dim) prefill: when concurrency > 1, pack B prompts into one prefill step.
@@ -105,15 +111,16 @@ def main():
             "ep_degree": 64,
             "max_prefills_per_batch": _pf_batch,
         },
+    }
+    if not args.no_profile:
         # NRT profiling via vLLM's profiler interface (see
         # doc/vllm_neuron/source/design/vllm/neuron-profiling.md).
         # Toggled at runtime with llm.start_profile() / llm.stop_profile().
-        "neuron_profiler": {
+        additional_config["neuron_profiler"] = {
             "activities": ["device_profile", "system_profile", "host_memory"],
             "neuron_cores": [0],  # rank 0 only -> one NeuronCore -> small footprint
             "output_dir": os.environ.get("NEURON_RT_INSPECT_OUTPUT_DIR"),
-        },
-    }
+        }
 
     kwargs = {}
     if args.multimodal:
@@ -143,7 +150,7 @@ def main():
         enable_prefix_caching=False,
         enable_expert_parallel=True,
         additional_config=additional_config,
-        profiler_config={"profiler": "cuda"},
+        **({} if args.no_profile else {"profiler_config": {"profiler": "cuda"}}),
         **kwargs,
     )
 
@@ -189,7 +196,8 @@ def main():
         # not absolute device latency (use the NRT device profile for that).
         sp_ttft = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0)
 
-        llm.start_profile()
+        if not args.no_profile:
+            llm.start_profile()
         results = []  # (RequestOutput, e2e_wall_seconds)
         t_all0 = time.perf_counter()
         for p in token_prompts:
@@ -197,7 +205,8 @@ def main():
             outs = llm.generate([p], sampling_params, use_tqdm=False)
             results.append((outs[0], time.perf_counter() - t0))
         wall_total = time.perf_counter() - t_all0
-        llm.stop_profile()
+        if not args.no_profile:
+            llm.stop_profile()
 
         # TTFT pass (max_tokens=1), outside the profile so it doesn't pollute the trace.
         ttft_by_idx = {}
@@ -257,11 +266,13 @@ def main():
             _ = llm.generate(conc_prompts, sampling_params, use_tqdm=False)
         print(f"\n=== Batched concurrency run: {conc} prompts submitted together "
               f"(decode batch ~{conc}), max_tokens={args.max_tokens} ===", flush=True)
-        llm.start_profile()
+        if not args.no_profile:
+            llm.start_profile()
         t0 = time.perf_counter()
         conc_outs = llm.generate(conc_prompts, sampling_params, use_tqdm=False)
         wall = time.perf_counter() - t0
-        llm.stop_profile()
+        if not args.no_profile:
+            llm.stop_profile()
         total_out = sum(len(o.outputs[0].token_ids) for o in conc_outs)
         print(f"  {conc} reqs | {total_out} output tokens | wall={wall*1000:.1f} ms "
               f"| aggregate throughput={total_out / wall:.1f} tok/s", flush=True)
