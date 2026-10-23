@@ -75,7 +75,19 @@ def main():
         help="Disable NRT profiling. The rank-0 device profile reserves ~4 GB of HBM for "
              "profiler buffers, which no longer fits next to the 60-layer weights + KV cache.",
     )
+    parser.add_argument(
+        "--num-seqs-bucket",
+        type=int,
+        default=128,
+        help="Decode batch bucket (num_seqs_buckets=[N], max_num_seqs=N). 128 serves the "
+             "batched runs; use 1 to measure true batch-1 decode latency (a single request "
+             "is otherwise padded to the 128 bucket). Must be >= --concurrency.",
+    )
     args = parser.parse_args()
+    if args.concurrency and args.concurrency > args.num_seqs_bucket:
+        raise ValueError(
+            f"--concurrency ({args.concurrency}) exceeds --num-seqs-bucket ({args.num_seqs_bucket})"
+        )
 
     # Batched (batch-dim) prefill: when concurrency > 1, pack B prompts into one prefill step.
     # Each row is padded to T_pad (= max_model_len), so the per-step prefill token bucket is
@@ -107,7 +119,7 @@ def main():
             "quantization": "bf16",
             "on_device_sampling_config": {},
             "num_batched_tokens_buckets": [_prefill_total],
-            "num_seqs_buckets": [128],
+            "num_seqs_buckets": [args.num_seqs_bucket],
             "ep_degree": 64,
             "max_prefills_per_batch": _pf_batch,
         },
@@ -143,7 +155,7 @@ def main():
         model=args.model_checkpoint,
         max_model_len=_pf_tpad,
         max_num_batched_tokens=_prefill_total,
-        max_num_seqs=128,
+        max_num_seqs=args.num_seqs_bucket,
         block_size=128,
         tensor_parallel_size=64,
         enable_chunked_prefill=False,
