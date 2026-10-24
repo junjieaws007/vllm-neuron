@@ -171,6 +171,28 @@ def apply_rotary_pos_emb(
     return q_embed, k_embed
 
 
+def decode_rope_tables(
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    batch_size: int,
+    seq_len: int,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Convert the HF tables [B * S, rotary_dim] into the NF.attention_decode tables
+    # [rotary_half, B, S]. The HF tables hold cat(freqs, freqs), so keep the first half.
+    # NF.attention_decode rotates 2 * rotary_half dims and pairs dim i with dim i + rotary_half.
+    # The full HF table makes it rotate 2 * rotary_dim dims with a different pairing.
+    rotary_dim = cos.shape[-1]
+    rotary_half = rotary_dim // 2
+    cos_kernel = (
+        cos.view(batch_size, seq_len, rotary_dim)[..., :rotary_half].permute(2, 0, 1).contiguous().to(dtype)
+    )
+    sin_kernel = (
+        sin.view(batch_size, seq_len, rotary_dim)[..., :rotary_half].permute(2, 0, 1).contiguous().to(dtype)
+    )
+    return cos_kernel, sin_kernel
+
+
 class Qwen3_5MoeRotaryEmbedding(nn.Module):
     """Rotary Position Embedding with MRoPE (multimodal) and partial rotary factor."""
 
@@ -982,15 +1004,7 @@ class Qwen3_5MoeAttention(nn.Module):
         X = hidden_states.view(B, S_decode, hidden)
 
         cos, sin = position_embeddings
-        rotary_dim = cos.shape[-1]
-        half_d = self.head_dim // 2
-        # Don't pad cos/sin — pass actual rotary_dim and let the kernel handle partial rotation
-        cos_kernel = (
-            cos.view(B, S_decode, rotary_dim).permute(2, 0, 1).contiguous().to(self.dtype)
-        )
-        sin_kernel = (
-            sin.view(B, S_decode, rotary_dim).permute(2, 0, 1).contiguous().to(self.dtype)
-        )
+        cos_kernel, sin_kernel = decode_rope_tables(cos, sin, B, S_decode, self.dtype)
 
         pos_ids = positions.view(1, B * S_decode)
         attention_mask = NF.gen_attention_decode_mask(

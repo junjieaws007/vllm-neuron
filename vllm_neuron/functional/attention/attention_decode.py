@@ -554,57 +554,48 @@ def _torch_apply_rope(
     """
     Apply Rotary Position Embedding to Q and K, with partial rotation support.
 
+    The cos/sin layout is the same as the layout of the attention_block_tkg kernel.
+    cos and sin hold rotary_half entries. RoPE rotates the first 2 * rotary_half
+    dims. The remaining dims are not changed. rotary_half == d_head // 2 is full rotary.
+
     Args:
         q: [B, q_heads, S_tkg, d_head]
         k: [B, kv_heads, S_tkg, d_head]
-        cos: [rotary_dim, B, S_tkg]  RoPE cosine values (may be < d_head//2).
-        sin: [rotary_dim, B, S_tkg]  RoPE sine values.
+        cos: [rotary_half, B, S_tkg]  RoPE cosine values (rotary_half <= d_head//2).
+        sin: [rotary_half, B, S_tkg]  RoPE sine values.
         rope_contiguous_layout: True = first-half/second-half split,
                                 False = interleaved pairs.
 
     Returns:
         (q_rotated, k_rotated) with the same shapes and dtype as inputs.
     """
-    d_head = q.shape[-1]
-    rotary_dim = cos.shape[0]  # actual number of cos/sin values
+    rot_size = 2 * cos.shape[0]
 
-    # cos, sin: [rotary_dim, B, S_tkg] -> [B, 1, S_tkg, rotary_dim]
-    cos_r = cos.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, rotary_dim]
-    sin_r = sin.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, rotary_dim]
+    # cos, sin: [rotary_half, B, S_tkg] -> [B, 1, S_tkg, rotary_half]
+    cos_r = cos.permute(1, 2, 0).unsqueeze(1)
+    sin_r = sin.permute(1, 2, 0).unsqueeze(1)
 
     if rope_contiguous_layout:
-        # HF convention: cos/sin have rotary_dim values, covering rotary_dim dims total.
-        # rotate_half splits rotary_dim in half, pairing dim i with dim i+rotary_dim//2.
-        rot_size = rotary_dim
-        q_rot = q[..., :rot_size]
-        q_pass = q[..., rot_size:]
-        k_rot = k[..., :rot_size]
-        k_pass = k[..., rot_size:]
-
-        cos_full = cos_r.to(q.dtype)  # [B, 1, S, rotary_dim]
-        sin_full = sin_r.to(q.dtype)
-
-        q_rot = (q_rot * cos_full) + (_torch_rotate_half(q_rot) * sin_full)
-        k_rot = (k_rot * cos_full) + (_torch_rotate_half(k_rot) * sin_full)
-
-        q_rotated = torch.cat([q_rot, q_pass], dim=-1)
-        k_rotated = torch.cat([k_rot, k_pass], dim=-1)
+        # Pair dim i with dim i + rotary_half.
+        cos_full = torch.cat([cos_r, cos_r], dim=-1)  # [B, 1, S_tkg, rot_size]
+        sin_full = torch.cat([sin_r, sin_r], dim=-1)
+        rotate_fn = _torch_rotate_half
     else:
-        rot_size = rotary_dim
-        q_rot = q[..., :rot_size]
-        q_pass = q[..., rot_size:]
-        k_rot = k[..., :rot_size]
-        k_pass = k[..., rot_size:]
+        # Pair dim 2i with dim 2i + 1.
+        cos_full = torch.stack([cos_r, cos_r], dim=-1).flatten(-2)
+        sin_full = torch.stack([sin_r, sin_r], dim=-1).flatten(-2)
+        rotate_fn = _torch_rotate_half_interleaved
 
-        cos_full = cos_r.to(q.dtype)
-        sin_full = sin_r.to(q.dtype)
+    cos_full = cos_full.to(q.dtype)
+    sin_full = sin_full.to(q.dtype)
 
-        q_rot = (q_rot * cos_full) + (_torch_rotate_half_interleaved(q_rot) * sin_full)
-        k_rot = (k_rot * cos_full) + (_torch_rotate_half_interleaved(k_rot) * sin_full)
+    q_rot, q_pass = q[..., :rot_size], q[..., rot_size:]
+    k_rot, k_pass = k[..., :rot_size], k[..., rot_size:]
+    q_rot = (q_rot * cos_full) + (rotate_fn(q_rot) * sin_full)
+    k_rot = (k_rot * cos_full) + (rotate_fn(k_rot) * sin_full)
 
-        q_rotated = torch.cat([q_rot, q_pass], dim=-1)
-        k_rotated = torch.cat([k_rot, k_pass], dim=-1)
-
+    q_rotated = torch.cat([q_rot, q_pass], dim=-1)
+    k_rotated = torch.cat([k_rot, k_pass], dim=-1)
     return q_rotated, k_rotated
 
 
@@ -1653,8 +1644,10 @@ def attention_decode(
         rmsnorm_QK_pre_rope_eps:      Epsilon.
         rmsnorm_QK_pre_rope_W_Q:      [1, d_head]  Q gamma.
         rmsnorm_QK_pre_rope_W_K:      [1, d_head]  K gamma.
-        cos:                [d_head//2, B, S_tkg]  RoPE cos (None = skip).
-        sin:                [d_head//2, B, S_tkg]  RoPE sin (None = skip).
+        cos:                [rotary_half, B, S_tkg]  RoPE cos (None = skip).
+                            rotary_half = rotary_dim // 2 <= d_head // 2. Pass the
+                            first half of an HF cos table, not the full table.
+        sin:                [rotary_half, B, S_tkg]  RoPE sin (None = skip).
         rope_contiguous_layout: True=contiguous halves, False=interleaved.
         rmsnorm_QK_post_rope_enabled: Post-RoPE RMSNorm on Q/K.
         rmsnorm_QK_post_rope_eps:     Epsilon.
