@@ -26,7 +26,7 @@ import vllm_neuron.functional as NF
 import vllm_neuron.nn as neuron_nn
 
 from vllm_neuron.model.interfaces import SupportsEncoderWarmup, SupportsMRoPE
-from vllm_neuron.model.kv_cache import KVSpec, LayerSpec
+from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import DeltaNetStateSpec, DeltaNetStateLayerSpec
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
@@ -780,6 +780,35 @@ class Qwen3_5MoeAttention(nn.Module):
             ),
         )
 
+    def _write_kv_cache(
+        self,
+        k_flat: torch.Tensor,
+        v_flat: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        block_size: int,
+        num_kv_heads: int,
+    ) -> None:
+        # k_flat and v_flat are [num_kv_heads * num_tokens, head_dim], head-major.
+        # paged_slot_indices sends a PAD_SLOT_ID (-1) slot to the null block.
+        # A raw -1 // block_size gives block -1, which is the last block of a live sequence.
+        block_indices, position_indices = paged_slot_indices(
+            slot_mapping, block_size, self.k_cache.shape[0]
+        )
+        head_indices_for_put = torch.arange(
+            num_kv_heads, dtype=torch.long, device=slot_mapping.device,
+        ).repeat_interleave(slot_mapping.shape[0])
+        block_indices_for_put = block_indices.repeat(num_kv_heads)
+        position_indices_for_put = position_indices.repeat(num_kv_heads)
+
+        self.k_cache.index_put_(
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+            k_flat.to(self.k_cache.dtype),
+        )
+        self.v_cache.index_put_(
+            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
+            v_flat.to(self.v_cache.dtype),
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -842,25 +871,10 @@ class Qwen3_5MoeAttention(nn.Module):
         cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
-
         k_flat = k.reshape(-1, self.head_dim)
         v_flat = v.reshape(-1, self.head_dim)
-
-        head_indices_for_put = torch.arange(
-            self.num_key_value_heads_per_rank, dtype=torch.long, device=hidden_states.device,
-        ).repeat_interleave(slot_mapping.shape[0])
-        block_indices_for_put = block_indices.repeat(self.num_key_value_heads_per_rank)
-        position_indices_for_put = position_indices.repeat(self.num_key_value_heads_per_rank)
-
-        self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            k_flat.to(self.k_cache.dtype),
-        )
-        self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            v_flat.to(self.v_cache.dtype),
+        self._write_kv_cache(
+            k_flat, v_flat, slot_mapping, block_size, self.num_key_value_heads_per_rank,
         )
 
         num_prefill_seqs = attn_metadata[layer_name].get("prefill_num_seqs", 1)
@@ -1041,31 +1055,13 @@ class Qwen3_5MoeAttention(nn.Module):
         output = (output @ self.o_proj_weight).reshape(B * S_decode, self.hidden_size)
 
         # Manual KV cache update
-        block_indices = slot_mapping // block_size
-        position_indices = slot_mapping % block_size
-        num_tokens = slot_mapping.shape[0]
-
         k_new = (
             K_new.permute(1, 2, 0).reshape(B, nkh, S_decode, self.head_dim)
             .transpose(0, 1).reshape(nkh, B * S_decode, self.head_dim)
         )
         k_new_flat = k_new.reshape(-1, self.head_dim)
         v_new_flat = V_new.transpose(0, 1).reshape(-1, self.head_dim)
-
-        head_indices_for_put = torch.arange(
-            nkh, dtype=torch.long, device=hidden_states.device
-        ).repeat_interleave(num_tokens)
-        block_indices_for_put = block_indices.repeat(nkh)
-        position_indices_for_put = position_indices.repeat(nkh)
-
-        self.k_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            k_new_flat.to(self.k_cache.dtype),
-        )
-        self.v_cache.index_put_(
-            (block_indices_for_put, head_indices_for_put, position_indices_for_put),
-            v_new_flat.to(self.v_cache.dtype),
-        )
+        self._write_kv_cache(k_new_flat, v_new_flat, slot_mapping, block_size, nkh)
 
         if self.attn_tp_size > 1:
             output = self.attn_group.all_reduce(output.float()).to(self.dtype)
