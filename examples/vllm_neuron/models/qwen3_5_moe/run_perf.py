@@ -155,6 +155,9 @@ def main():
                              "(requires max_num_seqs>=concurrency and the matching num_seqs bucket).")
     parser.add_argument("--num-prompts", type=int, default=None,
                         help="How many built-in prompts to use, cycled to fill --concurrency (default: all).")
+    parser.add_argument("--ignore-eos", action="store_true",
+                        help="Generate --max-tokens tokens for every prompt (no early stop at EOS), so the decode "
+                             "batch stays full for every step.")
     parser.add_argument("--prompts-file", type=str, default=None,
                         help="JSON list of prompts to use instead of the built-in prompts (cycled to fill "
                              "--concurrency).")
@@ -174,7 +177,7 @@ def main():
         raise ValueError(f"--prefill-tpad ({args.prefill_tpad}) must be in 1..256 (max_model_len).")
 
     llm = build_llm(args)
-    sp = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, top_p=1.0)
+    sp = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, top_p=1.0, ignore_eos=args.ignore_eos)
     sp1 = SamplingParams(max_tokens=1, temperature=0.0, top_p=1.0)
 
     # Prompts to run (chosen via --num-prompts from the built-ins); cycled to fill
