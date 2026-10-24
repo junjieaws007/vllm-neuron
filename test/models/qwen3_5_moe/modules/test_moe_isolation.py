@@ -625,3 +625,50 @@ def test_moe_prefill_hybrid_matches_shard_on_block(world_size, layer_idx):
                 print(f"  [{name}] {tag:6s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
                       f"diff_max={gd.max():.6f}", flush=True)
         assert rel < 2e-2, f"[{name}] hybrid vs shard_on_block rel_max {rel:.4f} exceeds 2e-2"
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_decode_static_ab(world_size, layer_idx):
+    """A/B parity for a change inside the static all-expert MoE TKG kernel (nki_library swap).
+
+    Runs layer.mlp.forward_decode on the real layer weights for T=128 (GPU b128 decode input,
+    also checked vs GPU) and random T=64 and T=32, the token counts where the kernel picks a
+    T-dependent PE tiling. Set MOE_DECODE_AB_REF to a .pt path: the first run (reference
+    kernel) saves its outputs there; a later run (new kernel) loads and compares them.
+    """
+    dt = torch.bfloat16
+    ref_path = os.environ.get("MOE_DECODE_AB_REF")
+    if not ref_path:
+        pytest.skip("MOE_DECODE_AB_REF not set")
+    H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
+    gen = torch.Generator().manual_seed(1234)
+    cases, gpu_ref = [], None
+    if GPU_DUMPS and os.path.exists(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_input.pt")):
+        x = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_input.pt"))
+        x = x.reshape(-1, x.shape[-1]).to(dt)
+        cases.append((f"gpu_T{x.shape[0]}", x))
+        g = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_moe_output.pt"))
+        gpu_ref = g.reshape(-1, g.shape[-1]).float()
+    for T in (64, 32):
+        cases.append((f"rand_T{T}", (torch.randn(T, H, generator=gen) * 0.5).to(dt)))
+
+    outs = _decode_moe_outputs([x for _, x in cases], layer_idx, world_size, dynamic=False)
+    if not os.path.exists(ref_path):
+        torch.save({name: o for (name, _), o in zip(cases, outs)}, ref_path)
+        print(f"\n  [AB] saved reference outputs for {[n for n, _ in cases]} to {ref_path}", flush=True)
+    ref = torch.load(ref_path)
+    for (name, _), o in zip(cases, outs):
+        r = ref[name]
+        diff = (o - r).abs()
+        rel = (diff.max() / r.abs().max()).item()
+        print(f"\n  [AB {name}] new vs reference kernel: rel_max={rel:.6f} diff_max={diff.max():.6f} "
+              f"mean={diff.mean():.7f} identical={bool(torch.equal(o, r))}", flush=True)
+        if name.startswith("gpu_") and gpu_ref is not None:
+            for tag, t in (("reference", r), ("new", o)):
+                gd = (t - gpu_ref).abs()
+                print(f"  [AB {name}] {tag:9s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
+                      f"diff_max={gd.max():.6f} mean={gd.mean():.7f}", flush=True)
+        assert rel < 2e-2, f"[{name}] new vs reference kernel rel_max {rel:.4f} exceeds 2e-2"
