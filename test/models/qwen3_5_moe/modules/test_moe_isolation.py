@@ -31,6 +31,15 @@ from vllm_neuron.utils.executor import MPExecutor
 from test_moe import _load_moe_weights, MODEL_PATH
 
 GPU_DUMPS = os.environ.get("GPU_DUMPS")
+_CACHE_BASE = os.environ.get("NEURON_LIBTORCH_CACHE_ROOT", "/tmp/neuron_libtorch_test_cache")
+
+
+def _isolate_compile_cache(variant, extra_env=None):
+    """Give each kernel variant its own compile cache. The libtorch-lite cache key does not
+    include the NKI kernel code or its constant arguments, so two variants of one graph (for
+    example static vs dynamic MoE TKG) would otherwise share one NEFF."""
+    tag = "_".join([variant] + [f"{k.rsplit('_', 2)[-2]}{k.rsplit('_', 1)[-1]}{v}" for k, v in sorted((extra_env or {}).items())])
+    os.environ["NEURON_LIBTORCH_CACHE_ROOT"] = os.path.join(_CACHE_BASE, tag)
 
 
 class MoEIsolationWrapper(nn.Module):
@@ -448,6 +457,7 @@ def _decode_moe_outputs(inputs, layer_idx, world_size, dynamic, extra_env=None):
         for k, v in (extra_env or {}).items():
             assert k in envs.environment_variables, k
             os.environ[k] = v
+        _isolate_compile_cache(f"moe_decode_dynamic{int(dynamic)}", extra_env)
         rank = dist.get_rank()
         from vllm.config import get_current_vllm_config
         get_current_vllm_config().parallel_config.enable_expert_parallel = True
@@ -548,6 +558,7 @@ def _prefill_moe_outputs(cases, layer_idx, world_size, hybrid, extra_env=None):
         for k, v in (extra_env or {}).items():
             assert k in envs.environment_variables, k
             os.environ[k] = v
+        _isolate_compile_cache(f"moe_prefill_hybrid{int(hybrid)}", extra_env)
         rank = dist.get_rank()
         from vllm.config import get_current_vllm_config
         get_current_vllm_config().parallel_config.enable_expert_parallel = True
