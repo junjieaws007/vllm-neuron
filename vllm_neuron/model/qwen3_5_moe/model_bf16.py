@@ -30,6 +30,7 @@ from vllm_neuron.model.kv_cache import KVSpec, LayerSpec, paged_slot_indices
 from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import DeltaNetStateSpec, DeltaNetStateLayerSpec
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
+from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
     fused_qkv_weight_loader,
     last_dim_padding_weight_loader,
@@ -630,7 +631,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states).reshape(N, self.num_v_heads_per_rank)
         a = self.in_proj_a(hidden_states).reshape(N, self.num_v_heads_per_rank)
 
-        if envs.VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL:
+        if self._can_use_nki_deltanet_decode(mixed_qkv, N):
             return self._forward_decode_kernel(mixed_qkv, z, b, a, N, B, T)
 
         # Conv1d update: prepend conv_state, take output at last position
@@ -698,6 +699,20 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         else:
             out = out.to(torch.bfloat16)
         return out.reshape(B, T, -1)
+
+    def _can_use_nki_deltanet_decode(self, x: torch.Tensor, num_rows: int) -> bool:
+        # deltanet_decode_kernel puts the rows and the head dims on the 128 partitions. It
+        # supports one key head and one value head per rank. Other cases use the XLA path.
+        if not can_run_kernel(x):
+            return False
+        return (
+            envs.VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL
+            and self.num_k_heads_per_rank == 1
+            and self.num_v_heads_per_rank == 1
+            and self.head_k_dim <= 128
+            and self.head_v_dim <= 128
+            and num_rows <= 128
+        )
 
     def _forward_decode_kernel(self, mixed_qkv, z, b, a, N, B, T):
         """VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL=1: conv update, gates, l2norm, recurrent step and gated norm of

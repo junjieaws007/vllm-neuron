@@ -489,7 +489,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Qwen3.5 GatedDeltaNet decode: run the conv update, the gates, the l2norm, the recurrent
     # step and the gated norm as one NKI kernel (deltanet_decode.py). Off by default. The
-    # projections, the state gather and scatter, and out_proj stay in torch.
+    # projections, the state gather and scatter, and out_proj stay in torch. A shape that the
+    # kernel does not support, or a run where NKI kernels cannot run, uses the XLA path.
     "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL")) is True
     ),
