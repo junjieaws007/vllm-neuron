@@ -630,6 +630,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states).reshape(N, self.num_v_heads_per_rank)
         a = self.in_proj_a(hidden_states).reshape(N, self.num_v_heads_per_rank)
 
+        if envs.VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL:
+            return self._forward_decode_kernel(mixed_qkv, z, b, a, N, B, T)
+
         # Conv1d update: prepend conv_state, take output at last position
         mixed_qkv_t = mixed_qkv.squeeze(1).unsqueeze(-1)  # [N, conv_dim, 1]
         conv_input = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)  # [N, conv_dim, kernel_size]
@@ -690,6 +693,36 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         out = torch.stack(normed, dim=1).reshape(N, 1, self.value_dim_per_rank)
 
         out = self.out_proj(out.float())
+        if self.world_size > 1:
+            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
+        else:
+            out = out.to(torch.bfloat16)
+        return out.reshape(B, T, -1)
+
+    def _forward_decode_kernel(self, mixed_qkv, z, b, a, N, B, T):
+        """VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL=1: conv update, gates, l2norm, recurrent step and gated norm of
+        _forward_decode as one NKI kernel (deltanet_decode.py; same op order). Projections, the state gather/scatter
+        at the batch's slots and out_proj + all-reduce stay as in _forward_decode."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .deltanet_decode import deltanet_decode_kernel
+
+        assert self.num_v_heads_per_rank == 1 and self.num_k_heads_per_rank == 1, "kernel: one k and one v head/rank"
+        Dk, Dv = self.head_k_dim, self.head_v_dim
+        A = -self.A_log.float().exp()
+        gate_params = torch.stack([A[0], self.dt_bias.float()[0]]).reshape(1, 2)
+        ab = torch.cat([a.reshape(N, 1), b.reshape(N, 1)], dim=1)
+        o, conv_new, rec_new = wrap_nki(deltanet_decode_kernel)[2](
+            mixed_qkv.reshape(N, self.conv_dim_per_rank), z.reshape(N, Dv), ab, self.conv_state,
+            self.recurrent_state.reshape(N, Dk, Dv).float(), self.conv1d.weight.squeeze(1), gate_params,
+            self.norm.weight.reshape(1, Dv))
+        self.conv_state = conv_new
+        self.recurrent_state = rec_new.reshape(N, 1, Dk, Dv)
+        if self._decode_slots is not None:
+            self.conv_state_cache.index_copy_(0, self._decode_slots, conv_new.to(self.conv_state_cache.dtype))
+            self.recurrent_state_cache.index_copy_(0, self._decode_slots,
+                                                   self.recurrent_state.to(self.recurrent_state_cache.dtype))
+        out = self.out_proj(o.reshape(N, 1, self.value_dim_per_rank).float())
         if self.world_size > 1:
             out = self.tp_group.all_reduce(out).to(torch.bfloat16)
         else:
