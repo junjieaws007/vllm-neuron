@@ -10,6 +10,7 @@ iterations over the prompts for stable numbers.
 
 Same engine config as run.py (TP=64, EP=64, 256 bucket, block_size=128, num_seqs=1).
 """
+import json
 import argparse
 import os
 import statistics as st
@@ -144,6 +145,9 @@ def main():
                              "(requires max_num_seqs>=concurrency and the matching num_seqs bucket).")
     parser.add_argument("--num-prompts", type=int, default=None,
                         help="How many built-in prompts to use, cycled to fill --concurrency (default: all).")
+    parser.add_argument("--prompts-file", type=str, default=None,
+                        help="JSON list of prompts to use instead of the built-in prompts (cycled to fill "
+                             "--concurrency).")
     parser.add_argument("--prefill-batch", type=int, default=1,
                         help="Prompts prefilled together in one step (batched prefill). Must divide "
                              "--concurrency. The default 1 prefills one sequence at a time.")
@@ -163,9 +167,13 @@ def main():
 
     # Prompts to run (chosen via --num-prompts from the built-ins); cycled to fill
     # --concurrency in batched mode.
+    base_prompts = PROMPTS
+    if args.prompts_file:
+        with open(args.prompts_file) as f:
+            base_prompts = json.load(f)
     prompt_list = (
-        PROMPTS if args.num_prompts is None
-        else [PROMPTS[i % len(PROMPTS)] for i in range(args.num_prompts)]
+        base_prompts if args.num_prompts is None
+        else [base_prompts[i % len(base_prompts)] for i in range(args.num_prompts)]
     )
 
     # Batched throughput mode (--concurrency > 1).
