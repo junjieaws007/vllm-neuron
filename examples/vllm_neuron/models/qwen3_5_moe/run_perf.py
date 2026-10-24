@@ -121,6 +121,16 @@ def run_batched(llm, args, sp, sp1, prompt_list):
         )
         ttfts.append(ttft); tpots.append(tpot); e2es.append(e2e); aggs.append(agg_tps)
 
+    if args.dump_tokens:
+        rows = [
+            {"idx": i, "prompt": o.prompt, "prompt_token_ids": list(o.prompt_token_ids),
+             "token_ids": list(o.outputs[0].token_ids)}
+            for i, o in enumerate(outs)
+        ]
+        with open(args.dump_tokens, "w") as f:
+            json.dump({"max_tokens": args.max_tokens, "batch": conc, "rows": rows}, f)
+        print(f"  wrote {len(rows)} rows of output token ids to {args.dump_tokens}", flush=True)
+
     valid_tpot = [t for t in tpots if t == t]  # drop NaN
     print(f"\n=== NEURON PERF SUMMARY (wallclock, batched) — batch={conc}, "
           f"{args.iters} iters, max_tokens={args.max_tokens} ===", flush=True)
@@ -148,6 +158,8 @@ def main():
     parser.add_argument("--prompts-file", type=str, default=None,
                         help="JSON list of prompts to use instead of the built-in prompts (cycled to fill "
                              "--concurrency).")
+    parser.add_argument("--dump-tokens", type=str, default=None,
+                        help="Write the output token ids of the last batched pass to this JSON file.")
     parser.add_argument("--prefill-batch", type=int, default=1,
                         help="Prompts prefilled together in one step (batched prefill). Must divide "
                              "--concurrency. The default 1 prefills one sequence at a time.")
