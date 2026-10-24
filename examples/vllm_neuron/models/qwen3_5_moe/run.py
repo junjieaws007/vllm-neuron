@@ -83,6 +83,14 @@ def main():
              "batched runs; use 1 to measure true batch-1 decode latency (a single request "
              "is otherwise padded to the 128 bucket). Must be >= --concurrency.",
     )
+    parser.add_argument(
+        "--prefill-tpad",
+        type=int,
+        default=256,
+        help="Per-row prefill length T_pad for batched prefill. Every prompt must fit in T_pad. "
+             "The prefill bucket is prefill_batch * T_pad. The default 256 equals max_model_len. "
+             "Short prompts can use a smaller T_pad (e.g. 64) to cut padding.",
+    )
     args = parser.parse_args()
     if args.concurrency and args.concurrency > args.num_seqs_bucket:
         raise ValueError(
@@ -90,11 +98,14 @@ def main():
         )
 
     # Batched (batch-dim) prefill: when concurrency > 1, pack B prompts into one prefill step.
-    # Each row is padded to T_pad (= max_model_len), so the per-step prefill token bucket is
+    # Each row is padded to T_pad (--prefill-tpad, default max_model_len), so the per-step prefill token bucket is
     # B * T_pad. B = 1 keeps classic single-sequence prefill. Requires every prompt <= T_pad.
     # B defaults to --concurrency (prefill the whole batch at once); --prefill-batch overrides
     # it to prefill in smaller chunks (decode still runs at --concurrency) to cut prefill HBM.
-    _pf_tpad = 256
+    _max_model_len = 256
+    _pf_tpad = args.prefill_tpad
+    if not 0 < _pf_tpad <= _max_model_len:
+        raise ValueError(f"--prefill-tpad ({_pf_tpad}) must be in 1..{_max_model_len} (max_model_len)")
     _conc = args.concurrency if (args.concurrency and args.concurrency > 1) else 1
     if args.prefill_batch is not None:
         if args.prefill_batch < 1:
@@ -153,7 +164,7 @@ def main():
 
     llm = LLM(
         model=args.model_checkpoint,
-        max_model_len=_pf_tpad,
+        max_model_len=_max_model_len,
         max_num_batched_tokens=_prefill_total,
         max_num_seqs=args.num_seqs_bucket,
         block_size=128,
