@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
+import json
 import os
 import statistics as st
 import time
@@ -108,6 +109,12 @@ def main():
              "The prefill bucket is prefill_batch * T_pad. The default 256 equals max_model_len. "
              "Short prompts can use a smaller T_pad (e.g. 64) to cut padding.",
     )
+    parser.add_argument(
+        "--prompts-file",
+        type=str,
+        default=None,
+        help="JSON list of prompt strings. It replaces the built-in prompts. --num-prompts selects from it.",
+    )
     args = parser.parse_args()
     if args.concurrency and args.concurrency > args.num_seqs_bucket:
         raise ValueError(
@@ -205,6 +212,9 @@ def main():
         "Once upon a time, there was a ",
         "def fibonacci(n):",
     ]
+    if args.prompts_file:
+        with open(args.prompts_file) as f:
+            token_prompts = json.load(f)
 
     # Select how many prompts to run: default all; cycle the base list if more
     # are requested than are built in.
