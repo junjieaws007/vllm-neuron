@@ -1838,8 +1838,15 @@ class Qwen3_5MoeModel(nn.Module):
 class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
     """Qwen3.5 MoE model with language modeling head (text-only)."""
 
+    # The forward consumes the runner's in-graph async reorder arguments (see the reorder block in forward), so a
+    # change of batch composition (a request that stops) keeps async scheduling. __init__ turns the opt-in off
+    # unless VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER=1.
+    supports_async_reorder = True
+
     def __init__(self, config: Qwen3_5MoeConfig):
         super().__init__()
+        if not envs.VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER:
+            self.supports_async_reorder = False
         self.config = config
         self.model = Qwen3_5MoeModel(config)
 
@@ -1927,6 +1934,31 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[first_layer_name]["decode_token_threshold"]
         is_prefill = max_query_len > decode_token_threshold
+
+        # Assemble the decode input_ids on the device.
+        #
+        # The runner gives the device future of the previous step, plus a permutation and a
+        # mask that it builds on the host from the request ids. A request that continues takes
+        # the reordered future. A new request, a resumed request, a row that still prefills,
+        # and a padded slot take the host input_ids. The host therefore does not read the
+        # sampled tokens of the previous step back.
+        #
+        # The arguments are absent on a step that does not use the reorder, and this block is
+        # then a no-op. Remove all three arguments in every case, so a later consumer of
+        # ``**kwargs`` never sees a partial set.
+        #
+        # Keep this block identical in every model that declares supports_async_reorder.
+        # test_async_reorder.py compares them and fails on a divergence.
+        async_reorder_perm = kwargs.pop("async_reorder_perm", None)
+        async_reorder_future = kwargs.pop("async_reorder_future", None)
+        async_reorder_mask = kwargs.pop("async_reorder_mask", None)
+        if async_reorder_perm is not None:
+            input_ids = torch.where(
+                async_reorder_mask,
+                input_ids,
+                torch.index_select(async_reorder_future, 0, async_reorder_perm),
+            )
+
 
         T = input_ids.shape[0]
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
@@ -2232,6 +2264,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
+        **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # Split fat tensor into main vision embeddings
         if inputs_embeds is not None:
@@ -2247,6 +2280,31 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[first_layer_name]["decode_token_threshold"]
         is_prefill = max_query_len > decode_token_threshold
+
+        # Assemble the decode input_ids on the device.
+        #
+        # The runner gives the device future of the previous step, plus a permutation and a
+        # mask that it builds on the host from the request ids. A request that continues takes
+        # the reordered future. A new request, a resumed request, a row that still prefills,
+        # and a padded slot take the host input_ids. The host therefore does not read the
+        # sampled tokens of the previous step back.
+        #
+        # The arguments are absent on a step that does not use the reorder, and this block is
+        # then a no-op. Remove all three arguments in every case, so a later consumer of
+        # ``**kwargs`` never sees a partial set.
+        #
+        # Keep this block identical in every model that declares supports_async_reorder.
+        # test_async_reorder.py compares them and fails on a divergence.
+        async_reorder_perm = kwargs.pop("async_reorder_perm", None)
+        async_reorder_future = kwargs.pop("async_reorder_future", None)
+        async_reorder_mask = kwargs.pop("async_reorder_mask", None)
+        if async_reorder_perm is not None:
+            input_ids = torch.where(
+                async_reorder_mask,
+                input_ids,
+                torch.index_select(async_reorder_future, 0, async_reorder_perm),
+            )
+
 
         T = input_ids.shape[0]
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):

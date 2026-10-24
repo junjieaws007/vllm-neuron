@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID: bool = True
     VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
     # composers are the only sequence-parallel decode path, so a refused shape
@@ -499,6 +500,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # helps when many rows route to the same experts. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC_DENSE": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC_DENSE")) is True
+    ),
+    # Qwen3.5 MoE: opt in to the in-graph async reorder, so a decode step where a request stops keeps async
+    # scheduling (the forward assembles the input_ids from the previous step's device future). Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER")) is True
     ),
     "VLLM_NEURON_QWEN3_INTREE_MLP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INTREE_MLP")) is not False
