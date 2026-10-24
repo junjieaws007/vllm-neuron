@@ -1191,10 +1191,15 @@ class PrefillDecode4LayerWrapper(nn.Module):
     """
     def __init__(self, layers, config, prefill_len, block_size=128,
                  embed_tokens=None, norm_final=None, lm_head=None, max_decode_steps=4,
-                 pad_len=256):
+                 pad_len=256, block_offset=0, runner_block_table=False):
         super().__init__()
         self.layers = nn.ModuleList(layers)
         self.rank = dist.get_rank()
+        # block_offset: the sequence owns blocks block_offset.. (block 0 is the vLLM null block).
+        # runner_block_table: set the block-table entries that the sequence does not use yet to
+        # -1, and the prefill pad-token slots to -1, as the runner does (PAD_SLOT_ID).
+        self.block_offset = block_offset
+        self.runner_block_table = runner_block_table
         self.prefill_len = prefill_len          # real prompt length (e.g. 18)
         self.pad_len = pad_len                  # padded prefill length (block-aligned bucket, like run_4L)
         self.block_size = block_size
@@ -1216,8 +1221,9 @@ class PrefillDecode4LayerWrapper(nn.Module):
                     delattr(attn, "k_cache")
                 if hasattr(attn, "v_cache"):
                     delattr(attn, "v_cache")
-                attn.register_buffer("k_cache", torch.zeros(self.num_blocks, nkh, block_size, hd, dtype=attn.dtype), persistent=False)
-                attn.register_buffer("v_cache", torch.zeros(self.num_blocks, nkh, block_size, hd, dtype=attn.dtype), persistent=False)
+                cache_blocks = self.num_blocks + block_offset
+                attn.register_buffer("k_cache", torch.zeros(cache_blocks, nkh, block_size, hd, dtype=attn.dtype), persistent=False)
+                attn.register_buffer("v_cache", torch.zeros(cache_blocks, nkh, block_size, hd, dtype=attn.dtype), persistent=False)
             # Bind DeltaNet state caches (conv + recurrent) so prefill scatters into them and
             # decode gathers from them — the real DeltaNetStateCacheManager.bind() mechanism.
             # Single sequence in this test -> num_slots=1. Recurrent is float32 (accumulator).
@@ -1264,14 +1270,22 @@ class PrefillDecode4LayerWrapper(nn.Module):
         _token_indices = torch.arange(T, device=_pos_flat.device)
         attention_mask = (_token_indices <= _last_real_idx).to(torch.float32).view(1, -1)
 
+        # slot_mapping must be distinct per token (write each token to its own KV slot).
+        # It is decoupled from `positions` (which is padded with 0) — otherwise every
+        # padding token would map to slot 0 and clobber real token 0's KV.
+        _tok = torch.arange(T, device=input_ids.device, dtype=torch.long)
+        slot_mapping = _tok + self.block_offset * self.block_size
+        _blk = torch.arange(self.num_blocks, device=input_ids.device, dtype=torch.int32)
+        block_table = _blk + self.block_offset
+        if self.runner_block_table:
+            slot_mapping = torch.where(_tok < real_len, slot_mapping, torch.full_like(slot_mapping, -1))
+            used_blocks = (real_len + self.block_size - 1) // self.block_size
+            block_table = torch.where(_blk < used_blocks, block_table, torch.full_like(block_table, -1))
         attn_metadata = {
             "layers.3.self_attn": {
-                # slot_mapping must be distinct per token (write each token to its own KV slot).
-                # It is decoupled from `positions` (which is padded with 0) — otherwise every
-                # padding token would map to slot 0 and clobber real token 0's KV.
-                "slot_mapping": torch.arange(T, device=input_ids.device, dtype=torch.long),
+                "slot_mapping": slot_mapping,
                 "block_size": self.block_size,
-                "block_table_tensor": torch.arange(self.num_blocks, device=input_ids.device, dtype=torch.int32).unsqueeze(0),
+                "block_table_tensor": block_table.unsqueeze(0),
                 "max_query_len": T,
                 "decode_token_threshold": 0,        # T > 0 -> prefill path
                 "cached_seq_len": torch.zeros(1, 1, dtype=torch.int32, device=input_ids.device),
@@ -1314,13 +1328,22 @@ class PrefillDecode4LayerWrapper(nn.Module):
         rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
         position_embeddings = self.rotary_emb(positions, device=hidden_states.device, dtype=hidden_states.dtype)
 
-        slot_mapping = torch.tensor([self.prefill_len], device=hidden_states.device, dtype=torch.long) + step_offset
+        slot_mapping = (
+            torch.tensor([self.prefill_len], device=hidden_states.device, dtype=torch.long) + step_offset
+            + self.block_offset * self.block_size
+        )
+        _blk = torch.arange(self.decode_num_blocks, device=hidden_states.device, dtype=torch.int32)
+        block_table = _blk + self.block_offset
+        if self.runner_block_table:
+            # The sequence uses the blocks up to the one that holds the current position.
+            used_blocks = (positions.to(torch.int32) // self.block_size + 1)
+            block_table = torch.where(_blk < used_blocks, block_table, torch.full_like(block_table, -1))
         attn_metadata = {
             "layers.3.self_attn": {
                 "slot_mapping": slot_mapping,
                 "block_size": self.block_size,
                 "max_blocks_per_seq": self.decode_num_blocks,
-                "block_table_tensor": torch.arange(self.decode_num_blocks, device=hidden_states.device, dtype=torch.int32).unsqueeze(0),
+                "block_table_tensor": block_table.unsqueeze(0),
                 "max_query_len": 1,
                 "decode_token_threshold": 1,
                 "cached_seq_len": (torch.tensor([[self.prefill_len]], dtype=torch.int32, device=hidden_states.device) + step_offset.to(torch.int32)),
@@ -3055,3 +3078,294 @@ def test_4layers_batched_prefill_b128_consistency(world_size):
         )
     finally:
         executor.shutdown()
+
+
+def _teacher_forced_prompt_dirs(root):
+    dirs = sorted(d for d in os.listdir(root) if os.path.isfile(os.path.join(root, d, "input_ids.pt")))
+    if not dirs:
+        pytest.skip(f"no teacher-forced dumps (input_ids.pt) under {root}")
+    return [(d, torch.load(os.path.join(root, d, "input_ids.pt")).reshape(-1).to(torch.int32)) for d in dirs]
+
+
+def _hf_layer_out(root, name, layer_idx, num_layers):
+    """HF decoder-layer output [T, H]. HF's last hidden_states entry has the final norm applied,
+    so the last layer's output is rebuilt as its residual (post_attn_norm input) + MoE output."""
+    def _load(f):
+        t = torch.load(os.path.join(root, name, f)).float()
+        return t[0] if t.dim() == 3 else t
+    if layer_idx == num_layers - 1:
+        return _load(f"layer{layer_idx}_post_attn_norm_input.pt") + _load(f"layer{layer_idx}_moe_output.pt")
+    return _load(f"hf_gpu_layer{layer_idx}_out.pt")
+
+
+def _per_position_rel(neuron, gpu):
+    """[T, H] tensors -> per-position max|diff| / max|gpu| (one value for each position)."""
+    d = (neuron - gpu).abs().amax(dim=-1)
+    return d / gpu.abs().amax(dim=-1).clamp(min=1e-6)
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_4layers_teacher_forced_vs_gpu(world_size):
+    """4-layer single-sequence prefill, teacher-forced, vs a bf16 HF golden at every position.
+
+    GPU_DUMPS_TF points at a directory with one subdirectory per prompt (input_ids.pt = prompt +
+    the GPU 60L greedy output, hf_gpu_layer{i}_out.pt = HF 4-layer outputs). The prefill runs the
+    model's single-sequence path (BatchedPrefillCompareWrapper mode 0). For each prompt and layer it
+    prints the overall rel_max, the per-position rel error in the prompt and generated regions, and
+    the first position above 5%, so that a jump at one layer or a growth with position is visible.
+    """
+    dt = torch.bfloat16
+    num_layers = 4
+    block_size = 128
+    root = os.environ.get("GPU_DUMPS_TF", "/home/hnchn/qwen3_5/gpu/dumps_4L_distinct")
+    prompts = _teacher_forced_prompt_dirs(root)
+    by_len = {}
+    for name, ids in prompts:
+        by_len.setdefault(int(ids.shape[0]), []).append((name, ids))
+
+    for T, group in sorted(by_len.items()):
+        pad_len = ((T + 63) // 64) * 64
+
+        def model_load(T=T, pad_len=pad_len):
+            rank = dist.get_rank()
+            from vllm.config import get_current_vllm_config
+            get_current_vllm_config().parallel_config.enable_expert_parallel = True
+            hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+            if hasattr(hf_config, "text_config"):
+                hf_config.text_config.num_hidden_layers = num_layers
+            neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64, "num_seqs_buckets": [1]})
+            config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+            layers = []
+            is_attn_replica = rank >= min(64, config.num_attention_heads)
+            for i in range(num_layers):
+                layer = Qwen3_5MoeDecoderLayer(config, layer_idx=i).to(dt).eval()
+                if i == 3 and is_attn_replica:
+                    _load_layer_weights_idx(layer, rank=rank, layer_idx=i, skip_attn=True)
+                    with torch.no_grad():
+                        for pname, param in layer.named_parameters():
+                            if "self_attn" in pname:
+                                param.zero_()
+                else:
+                    _load_layer_weights_idx(layer, rank=rank, layer_idx=i)
+                layers.append(layer)
+            embed_tokens, norm_final, lm_head = _build_and_load_head(config, rank, dt)
+            wrapped = BatchedPrefillCompareWrapper(
+                layers, config=config, prefill_len=T, block_size=block_size,
+                embed_tokens=embed_tokens, norm_final=norm_final, lm_head=lm_head,
+                pad_len=pad_len, batch=1,
+            )
+            wrapped.last_token_only = False
+            return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
+
+        executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+        try:
+            for name, ids in group:
+                executor.dispatch(ids, torch.tensor([0], dtype=torch.int32), 0)
+                st, _emb, _tok = executor.collect(timeout=1800)[0]
+                st = st.float()                                      # [L, T, H]
+                meta_path = os.path.join(root, name, "meta.json")
+                prompt_len = json.load(open(meta_path))["prompt_len"] if os.path.exists(meta_path) else T
+                print(f"\n  [TF {name}] T={T} prompt_len={prompt_len} pad_len={pad_len}", flush=True)
+                for l in range(num_layers):
+                    g = _hf_layer_out(root, name, l, num_layers)[:T]
+                    n = st[l, :T]
+                    rel_all = ((n - g).abs().max() / g.abs().max()).item()
+                    pp = _per_position_rel(n, g)
+                    bad = (pp > 0.05).nonzero()
+                    first_bad = int(bad[0].item()) if bad.numel() else -1
+                    gen = pp[prompt_len:] if T > prompt_len else pp[-1:]
+                    print(f"    layer {l}: rel_max={rel_all:.4f} | per-pos rel prompt mean={pp[:prompt_len].mean():.4f} "
+                          f"max={pp[:prompt_len].max():.4f} | gen mean={gen.mean():.4f} max={gen.max():.4f} "
+                          f"argmax_pos={int(pp.argmax())} | first_pos>5%={first_bad}", flush=True)
+                    quart = [f"{float(c.mean()):.4f}" for c in torch.chunk(pp, 4)]
+                    print(f"             per-pos rel by quarter of T: {quart}", flush=True)
+        finally:
+            executor.shutdown()
+
+
+class TeacherForcedDecode4LayerWrapper(PrefillDecode4LayerWrapper):
+    """PrefillDecode4LayerWrapper whose decode step takes a token id (int32 [1]) instead of an
+    embedding, so a test can feed a reference token sequence (teacher-forced decode).
+
+    The decode step also returns the output of each sublayer: the mixer (linear_attn or
+    self_attn) and the MoE block, each [L, 1, hidden]. A whole-layer output is mostly the
+    residual, so it can hide a large mixer error. The layer code is unchanged: the wrapper
+    records the sublayer outputs through forward wrappers.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._sub = {}
+        for i, layer in enumerate(self.layers):
+            mixer = layer.linear_attn if layer.layer_type == "linear_attention" else layer.self_attn
+            for kind, mod in ((0, mixer), (1, layer.mlp)):
+                def _recording_forward(*a, _orig=mod.forward, _key=(i, kind), **kw):
+                    out = _orig(*a, **kw)
+                    self._sub[_key] = out
+                    return out
+                mod.forward = _recording_forward
+
+    def forward(self, input_tensor, step_offset, is_prefill):
+        if is_prefill:
+            return self._prefill(input_tensor)
+        rank = torch.tensor(self.rank, device=input_tensor.device, dtype=torch.int32)
+        hidden = self.embed_tokens(input_tensor, scatter_tokens=False, rank=rank)  # [1, hidden]
+        stacked, next_embed, next_token = self._decode(hidden, step_offset)
+        n = len(self.layers)
+        mixer_out = torch.stack([self._sub[(i, 0)] for i in range(n)], dim=0)
+        moe_out = torch.stack([self._sub[(i, 1)] for i in range(n)], dim=0)
+        return stacked, next_embed, next_token, mixer_out, moe_out
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_4layers_teacher_forced_decode_vs_gpu(world_size):
+    """4-layer prefill of the prompt, then step-by-step decode that feeds the reference tokens.
+
+    GPU_DUMPS_TF has one subdirectory per prompt: input_ids.pt (prompt + GPU 60L greedy output),
+    meta.json (prompt_len), hf_gpu_layer{i}_out.pt (HF 4-layer outputs, teacher-forced over all
+    positions) and logits_teacher_forced.pt. The decode output at step s is the output for position
+    prompt_len + s, so it must equal the HF output at that position. The test prints the per-layer
+    rel error against the decode step, in 16-step buckets, and the steps where the Neuron argmax is
+    not the HF top-1, to show whether the decode path accumulates error.
+    """
+    dt = torch.bfloat16
+    num_layers = 4
+    root = os.environ.get("GPU_DUMPS_TF", "/home/hnchn/qwen3_5/gpu/dumps_4L_distinct")
+    dec_root = os.environ.get("GPU_DUMPS_TF_DECODE", root + "_decode")
+    prompts = _teacher_forced_prompt_dirs(root)
+    by_plen = {}
+    for name, ids in prompts:
+        plen = json.load(open(os.path.join(root, name, "meta.json")))["prompt_len"]
+        by_plen.setdefault(plen, []).append((name, ids))
+    max_steps = max(int(ids.shape[0]) for _, ids in prompts)
+
+    for plen, group in sorted(by_plen.items()):
+        def model_load(plen=plen):
+            rank = dist.get_rank()
+            from vllm.config import get_current_vllm_config
+            get_current_vllm_config().parallel_config.enable_expert_parallel = True
+            hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+            if hasattr(hf_config, "text_config"):
+                hf_config.text_config.num_hidden_layers = num_layers
+            neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+            config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+            layers = []
+            is_attn_replica = rank >= min(64, config.num_attention_heads)
+            for i in range(num_layers):
+                layer = Qwen3_5MoeDecoderLayer(config, layer_idx=i).to(dt).eval()
+                if i == 3 and is_attn_replica:
+                    _load_layer_weights_idx(layer, rank=rank, layer_idx=i, skip_attn=True)
+                    with torch.no_grad():
+                        for pname, param in layer.named_parameters():
+                            if "self_attn" in pname:
+                                param.zero_()
+                else:
+                    _load_layer_weights_idx(layer, rank=rank, layer_idx=i)
+                layers.append(layer)
+            embed_tokens, norm_final, lm_head = _build_and_load_head(config, rank, dt)
+            wrapped = TeacherForcedDecode4LayerWrapper(
+                layers, config=config, prefill_len=plen, block_size=128,
+                embed_tokens=embed_tokens, norm_final=norm_final, lm_head=lm_head,
+                max_decode_steps=max_steps, pad_len=64,
+                block_offset=int(os.environ.get("TF_BLOCK_OFFSET", "0")),
+                runner_block_table=os.environ.get("TF_RUNNER_BLOCK_TABLE") == "1",
+            )
+            # TF_BLOCK_OFFSET: first block of the sequence. TF_RUNNER_BLOCK_TABLE=1: unused
+            # block-table entries and prefill pad slots are -1, as in the runner.
+            # TF_DECODE_BLOCKS: blocks the decode attention spans (S_ctx = blocks * 128), as the
+            # runner sizes it from max_model_len. TF_KV_GARBAGE=1: start the KV caches with large
+            # random values, like reused blocks with stale K/V, so that any read of a slot that
+            # was not written for this sequence shows up as error.
+            if os.environ.get("TF_DECODE_BLOCKS"):
+                wrapped.decode_num_blocks = int(os.environ["TF_DECODE_BLOCKS"])
+                assert wrapped.decode_num_blocks <= wrapped.num_blocks
+            if os.environ.get("TF_KV_GARBAGE") == "1":
+                gen = torch.Generator().manual_seed(rank)
+                for layer in layers:
+                    if getattr(layer, "self_attn", None) is not None:
+                        for buf in (layer.self_attn.k_cache, layer.self_attn.v_cache):
+                            buf.copy_((torch.randn(buf.shape, generator=gen) * 8).to(buf.dtype))
+            return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
+
+        executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+        try:
+            for name, ids in group:
+                T = int(ids.shape[0])
+                g = [_hf_layer_out(root, name, l, num_layers)[:T] for l in range(num_layers)]
+                hf_logits = torch.load(os.path.join(root, name, "logits_teacher_forced.pt")).float()
+                executor.dispatch(ids[:plen], torch.tensor([0], dtype=torch.long), True)
+                pf = executor.collect(timeout=1800)[0]
+                pf_st = pf[0].float()                                 # [L, pad_len, H]
+                rel = [[] for _ in range(num_layers)]                 # per decode step
+                pf_rel = []
+                for l in range(num_layers):
+                    pp = _per_position_rel(pf_st[l, :plen], g[l][:plen])
+                    pf_rel.append(f"{float(pp.max()):.4f}")
+                misses = []
+                # Sublayer goldens: GPU true decode (dec_root) and GPU parallel (root). The GPU
+                # floor of a sublayer is rel(GPU decode, GPU parallel) on the same metric.
+                sub_names = [("mixer", lambda l: "layer3_attn_output" if l == 3 else f"layer{l}_deltanet_output"),
+                             ("moe", lambda l: f"layer{l}_moe_output")]
+                H = g[0].shape[-1]
+                sub_dec, sub_par = {}, {}
+                for kind, fname in sub_names:
+                    for l in range(num_layers):
+                        fd = os.path.join(dec_root, name, "decode", fname(l) + ".pt")
+                        fp = os.path.join(root, name, fname(l) + ".pt")
+                        if os.path.exists(fd) and os.path.exists(fp):
+                            sub_dec[(kind, l)] = torch.load(fd).float().reshape(-1, H)
+                            sub_par[(kind, l)] = torch.load(fp).float().reshape(-1, H)
+                sub_rel = {k: [] for k in sub_dec}
+                sub_floor = {k: [] for k in sub_dec}
+                for s in range(T - plen):
+                    pos = plen + s
+                    executor.dispatch(ids[pos:pos + 1], torch.tensor([s], dtype=torch.long), False)
+                    st, _emb, tok, mix, moe = executor.collect(timeout=600)[0]
+                    st = st.float().reshape(num_layers, -1, st.shape[-1])[:, 0]   # [L, H]
+                    for l in range(num_layers):
+                        d = (st[l] - g[l][pos]).abs().max() / g[l][pos].abs().max().clamp(min=1e-6)
+                        rel[l].append(float(d))
+                    ours = {"mixer": mix.float().reshape(num_layers, -1, H)[:, 0],
+                            "moe": moe.float().reshape(num_layers, -1, H)[:, 0]}
+                    for (kind, l), gd in sub_dec.items():
+                        if s >= gd.shape[0]:
+                            continue
+                        ref = gd[s]
+                        sub_rel[(kind, l)].append(float((ours[kind][l] - ref).norm() / ref.norm().clamp(min=1e-6)))
+                        sub_floor[(kind, l)].append(float((sub_par[(kind, l)][pos] - ref).norm() / ref.norm().clamp(min=1e-6)))
+                    top2 = torch.topk(hf_logits[pos], 2)
+                    our = int(tok.reshape(-1)[0])
+                    if our != int(top2.indices[0]):
+                        margin = float(hf_logits[pos, int(top2.indices[0])] - hf_logits[pos, our])
+                        misses.append((s, our, int(top2.indices[0]), round(margin, 3)))
+                print(f"\n  [TF-decode {name}] prompt_len={plen} decode_steps={T - plen} "
+                      f"prefill per-layer max rel (prompt positions)={pf_rel}", flush=True)
+                for l in range(num_layers):
+                    r = torch.tensor(rel[l])
+                    buckets = [f"{float(c.mean()):.4f}/{float(c.max()):.4f}" for c in torch.split(r, 16)]
+                    print(f"    layer {l}: decode rel mean/max per 16 steps: {buckets}", flush=True)
+                for (kind, l) in sorted(sub_rel, key=lambda k: (k[1], k[0])):
+                    r, f = torch.tensor(sub_rel[(kind, l)]), torch.tensor(sub_floor[(kind, l)])
+                    if r.numel() == 0:
+                        continue
+                    buckets = [f"{float(a.mean()):.4f}/{float(b.mean()):.4f}"
+                               for a, b in zip(torch.split(r, 16), torch.split(f, 16))]
+                    print(f"    layer {l} {kind}: decode rel L2 vs GPU decode, neuron/GPU-floor mean per 16 steps: "
+                          f"{buckets}", flush=True)
+                print(f"    argmax != HF-4L top-1 at {len(misses)} of {T - plen} steps; "
+                      f"(step, neuron, hf, hf-logit-margin) first 8: {misses[:8]}", flush=True)
+                # A mixer error far above the GPU floor is a defect, not bf16 noise. The rope
+                # defect gave 0.024-0.044 at layer 3 (floor 0.003-0.005), and the fix gives
+                # 0.006-0.009. The MoE check only prints: a small input change flips near-tie
+                # experts, so the MoE error is 1-5% even with the GPU inputs
+                # (test_moe_decode_teacher_forced_vs_gpu), and the GPU floor does not show that.
+                for (kind, l), r in sub_rel.items():
+                    if r and kind == "mixer":
+                        mean_r = sum(r) / len(r)
+                        mean_f = sum(sub_floor[(kind, l)]) / len(r)
+                        assert mean_r <= max(4 * mean_f, 0.02), (
+                            f"{name} layer {l} {kind}: decode rel L2 {mean_r:.4f} is far above the GPU floor {mean_f:.4f}")
+        finally:
+            executor.shutdown()

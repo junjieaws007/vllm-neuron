@@ -18,6 +18,7 @@ import torch
 import torch.nn as nn
 import torch.distributed as dist
 import sys
+import json
 import os
 
 sys.path.insert(0, "/home/hnchn/private-vllm-neuron")
@@ -777,3 +778,92 @@ def test_moe_decode_dynamic_dense_matches_static(world_size, layer_idx):
                 print(f"  [{name}] {tag:7s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
                       f"diff_max={gd.max():.6f}", flush=True)
         assert rel < 2e-2, f"[{name}] dynamic-dense vs static rel_max {rel:.4f} exceeds 2e-2"
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_teacher_forced_vs_gpu(world_size):
+    """Per-layer MoE isolation on teacher-forced prompts: feed the GPU's post-norm MoE input
+    (layer{i}_post_attn_norm_output.pt) to layer i's prefill MoE and compare with
+    layer{i}_moe_output.pt at every position. GPU_DUMPS_TF has one subdirectory per prompt (see
+    test_4layers_teacher_forced_vs_gpu). Separates MoE error from mixer error in the 4-layer test.
+    """
+    dt = torch.bfloat16
+    root = os.environ.get("GPU_DUMPS_TF", "/home/hnchn/qwen3_5/gpu/dumps_4L_distinct")
+    names = sorted(d for d in os.listdir(root) if os.path.isfile(os.path.join(root, d, "input_ids.pt")))
+    if not names:
+        pytest.skip(f"no teacher-forced dumps under {root}")
+
+    def _load(name, f):
+        t = torch.load(os.path.join(root, name, f))
+        return t[0] if t.dim() == 3 else t
+
+    for layer_idx in range(4):
+        cases, refs = [], []
+        for name in names:
+            x = _load(name, f"layer{layer_idx}_post_attn_norm_output.pt").to(dt)
+            T = x.shape[0]
+            t_pad = ((T + 63) // 64) * 64
+            hidden = torch.zeros(t_pad, x.shape[1], dtype=dt)
+            hidden[:T] = x
+            positions = torch.zeros(1, t_pad, dtype=torch.int32)
+            positions[0, :T] = torch.arange(T, dtype=torch.int32)
+            cases.append((hidden, positions))
+            refs.append((name, T, _load(name, f"layer{layer_idx}_moe_output.pt").float()[:T]))
+        outs = _prefill_moe_outputs(cases, layer_idx, world_size, hybrid=True)
+        for (name, T, g), o in zip(refs, outs):
+            n = o[:T]
+            d = (n - g).abs().amax(dim=-1) / g.abs().amax(dim=-1).clamp(min=1e-6)
+            rel = ((n - g).abs().max() / g.abs().max()).item()
+            quart = [f"{float(c.mean()):.4f}" for c in torch.chunk(d, 4)]
+            print(f"\n  [MoE-TF layer {layer_idx} {name}] T={T} rel_max={rel:.4f} per-pos mean={d.mean():.4f} "
+                  f"max={d.max():.4f}@{int(d.argmax())} by quarter={quart}", flush=True)
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_decode_teacher_forced_vs_gpu(world_size):
+    """Decode MoE (forward_decode, NF.moe_block_tkg) on the GPU's exact MoE inputs at the decode positions.
+
+    For each prompt in GPU_DUMPS_TF, the rows at positions prompt_len.. of the pre-norm MoE input
+    (layer{i}_post_attn_norm_input.pt; forward_decode fuses the RMSNorm) go through the decode MoE as one
+    batch of 64 tokens. The MoE treats each token alone, so this equals 64 decode steps. The test compares
+    the output with the GPU parallel MoE output (layer{i}_moe_output.pt) and prints the GPU floor:
+    rel(GPU true decode, GPU parallel) from GPU_DUMPS_TF_DECODE. In the 4-layer forced decode, the MoE gets
+    the Neuron residual stream. This test gives the same MoE the GPU inputs, so it separates the MoE error
+    from the sensitivity of the router to a perturbed input.
+    """
+    root = os.environ.get("GPU_DUMPS_TF", "/home/hnchn/qwen3_5/gpu/dumps_4L_distinct")
+    dec_root = os.environ.get("GPU_DUMPS_TF_DECODE", root + "_decode")
+    names = sorted(d for d in os.listdir(root) if os.path.isfile(os.path.join(root, d, "meta.json")))
+    if not names:
+        pytest.skip(f"no teacher-forced dumps under {root}")
+    rows = 64
+
+    def _load(base, name, f):
+        t = torch.load(os.path.join(base, name, f)).float()
+        return t.reshape(-1, t.shape[-1])
+
+    for layer_idx in range(4):
+        inputs, refs = [], []
+        for name in names:
+            plen = json.load(open(os.path.join(root, name, "meta.json")))["prompt_len"]
+            x = _load(root, name, f"layer{layer_idx}_post_attn_norm_input.pt")[plen:plen + rows]
+            g = _load(root, name, f"layer{layer_idx}_moe_output.pt")[plen:plen + rows]
+            n = x.shape[0]
+            fd = os.path.join(dec_root, name, "decode", f"layer{layer_idx}_moe_output.pt")
+            gd = _load(dec_root, name, os.path.join("decode", f"layer{layer_idx}_moe_output.pt"))[:n] if os.path.exists(fd) else None
+            # Pad to a fixed batch so every prompt uses one compiled graph. Pad rows repeat the last row.
+            xp = torch.cat([x, x[-1:].expand(rows - n, -1)]) if n < rows else x
+            inputs.append(xp.to(torch.bfloat16))
+            refs.append((name, n, g, gd))
+        outs = _decode_moe_outputs(inputs, layer_idx, world_size, dynamic=False)
+        for (name, n, g, gd), o in zip(refs, outs):
+            o = o[:n]
+            rel = (o - g).norm(dim=-1) / g.norm(dim=-1).clamp(min=1e-6)
+            line = (f"\n  [MoE-decode-TF layer {layer_idx} {name}] rows={n} rel L2 vs GPU parallel: "
+                    f"mean={rel.mean():.4f} median={rel.median():.4f} max={rel.max():.4f}@{int(rel.argmax())}")
+            if gd is not None:
+                fl = (gd - g).norm(dim=-1) / g.norm(dim=-1).clamp(min=1e-6)
+                line += f" | GPU floor (decode vs parallel): mean={fl.mean():.4f} max={fl.max():.4f}"
+            print(line, flush=True)
