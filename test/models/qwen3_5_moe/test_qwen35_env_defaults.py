@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Defaults of the Qwen3.5 decode switches in envs.py (CPU).
+
+The fused DeltaNet decode kernel and the decode-only fused fp32 MoE all-reduce are on by
+default. "0" turns each one off.
+
+Run:
+    pytest test/models/qwen3_5_moe/test_qwen35_env_defaults.py -v
+"""
+import pytest
+
+from vllm_neuron import envs
+
+DEFAULT_ON = [
+    "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL",
+    "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR",
+]
+
+
+@pytest.mark.parametrize("name", DEFAULT_ON)
+def test_switch_is_on_when_unset(monkeypatch, name):
+    monkeypatch.delenv(name, raising=False)
+    assert getattr(envs, name) is True
+
+
+@pytest.mark.parametrize("name", DEFAULT_ON)
+@pytest.mark.parametrize("value,expected", [("0", False), ("1", True)])
+def test_switch_follows_the_environment(monkeypatch, name, value, expected):
+    monkeypatch.setenv(name, value)
+    assert getattr(envs, name) is expected

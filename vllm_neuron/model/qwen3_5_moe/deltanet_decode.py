@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Fused GatedDeltaNet decode step (one token per sequence) as one NKI kernel, behind VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL=1.
+"""Fused GatedDeltaNet decode step (one token per sequence) as one NKI kernel. VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL (on by default) selects it.
 
 Replaces the middle of Qwen3_5MoeGatedDeltaNet._forward_decode, between the input projections and out_proj (both stay
 XLA matmuls), with the same op order (see that method):

@@ -80,8 +80,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC: bool = True
     VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC_DENSE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID: bool = True
-    VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL: bool = True
     VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -484,16 +484,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Qwen3.5 MoE decode: add the routed and gated shared-expert partials and all-reduce them
     # once in fp32, instead of a bf16 routed all-reduce plus an fp32 shared-expert all-reduce.
-    # Prefill keeps the two all-reduces.
+    # Prefill keeps the two all-reduces. On by default; set "0" to use the two all-reduces.
     "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR")) is True
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR")) is not False
     ),
     # Qwen3.5 GatedDeltaNet decode: run the conv update, the gates, the l2norm, the recurrent
-    # step and the gated norm as one NKI kernel (deltanet_decode.py). Off by default. The
-    # projections, the state gather and scatter, and out_proj stay in torch. A shape that the
-    # kernel does not support, or a run where NKI kernels cannot run, uses the XLA path.
+    # step and the gated norm as one NKI kernel (deltanet_decode.py). On by default; set "0" to
+    # use the XLA path. The projections, the state gather and scatter, and out_proj stay in
+    # torch. A shape that the kernel does not support, or a run where NKI kernels cannot run,
+    # uses the XLA path.
     "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL")) is True
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL")) is not False
     ),
     # Qwen3.5 MoE decode: also use the dynamic all-expert path at dense routing
     # (tokens x top_k > experts). It skips the local experts that get no token, which

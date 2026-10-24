@@ -715,7 +715,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         )
 
     def _forward_decode_kernel(self, mixed_qkv, z, b, a, N, B, T):
-        """VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL=1: conv update, gates, l2norm, recurrent step and gated norm of
+        """VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL (on by default): conv update, gates, l2norm, recurrent step and gated norm of
         _forward_decode as one NKI kernel (deltanet_decode.py; same op order). Projections, the state gather/scatter
         at the batch's slots and out_proj + all-reduce stay as in _forward_decode."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
