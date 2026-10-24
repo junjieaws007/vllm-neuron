@@ -171,7 +171,7 @@ class LayerWrapper(nn.Module):
         # All ranks get full sequence — no SP
         positions = torch.arange(self.seq_len, device=hidden_states.device)
         position_embeddings = (torch.zeros(1, self.seq_len, 1, device=hidden_states.device), torch.zeros(1, self.seq_len, 1, device=hidden_states.device))
-        rank = torch.tensor(self.rank, device=hidden_states.device)
+        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
         out = self.layer(hidden_states, positions=positions, position_embeddings=position_embeddings, rank=rank)
         return out
 
@@ -242,7 +242,7 @@ class ThreeLayerWrapper(nn.Module):
         # All ranks get full sequence — no SP
         positions = torch.arange(self.seq_len, device=hidden_states.device)
         position_embeddings = (torch.zeros(1, self.seq_len, 1, device=hidden_states.device), torch.zeros(1, self.seq_len, 1, device=hidden_states.device))
-        rank = torch.tensor(self.rank, device=hidden_states.device)
+        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
         all_hidden = []
         for layer in self.layers:
             hidden_states = layer(hidden_states, positions=positions, position_embeddings=position_embeddings, rank=rank)
@@ -571,7 +571,7 @@ class DecodeLayerWrapper(nn.Module):
         # hidden_states: [1, 4096] — single decode token
         positions = torch.zeros(1, device=hidden_states.device, dtype=torch.long)
         position_embeddings = (torch.zeros(1, 1, 1, device=hidden_states.device), torch.zeros(1, 1, 1, device=hidden_states.device))
-        rank = torch.tensor(self.rank, device=hidden_states.device)
+        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
         all_hidden = []
         for layer in self.layers:
             hidden_states = layer(hidden_states, positions=positions, position_embeddings=position_embeddings, rank=rank, is_decode=True)
@@ -892,7 +892,7 @@ class Decode4LayerWrapper(nn.Module):
 
     def forward(self, hidden_states, step_offset):
         positions = torch.tensor([self.seq_len], device=hidden_states.device, dtype=torch.long) + step_offset
-        rank = torch.tensor(self.rank, device=hidden_states.device)
+        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
 
         # Compute proper RoPE position embeddings using model's rotary_emb
         position_embeddings = self.rotary_emb(
@@ -1240,7 +1240,7 @@ class PrefillDecode4LayerWrapper(nn.Module):
                 )
 
     def _prefill(self, input_ids):
-        rank = torch.tensor(self.rank, device=input_ids.device)
+        rank = torch.tensor(self.rank, device=input_ids.device, dtype=torch.int32)  # model rank tensors are int32
         real_len = self.prefill_len
         pad_len = self.pad_len
         # Pad input_ids to the bucket length (right-pad with 0), like run_4L / the scheduler
@@ -1311,7 +1311,7 @@ class PrefillDecode4LayerWrapper(nn.Module):
 
     def _decode(self, hidden_states, step_offset):
         positions = torch.tensor([self.prefill_len], device=hidden_states.device, dtype=torch.long) + step_offset
-        rank = torch.tensor(self.rank, device=hidden_states.device)
+        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
         position_embeddings = self.rotary_emb(positions, device=hidden_states.device, dtype=hidden_states.dtype)
 
         slot_mapping = torch.tensor([self.prefill_len], device=hidden_states.device, dtype=torch.long) + step_offset
@@ -1403,7 +1403,7 @@ class SingleLayerPrefillWrapper(nn.Module):
         )
 
     def forward(self, input_ids):
-        rank = torch.tensor(self.rank, device=input_ids.device)
+        rank = torch.tensor(self.rank, device=input_ids.device, dtype=torch.int32)  # model rank tensors are int32
         real_len = self.prefill_len
         T = self.pad_len
         if input_ids.shape[0] < T:
@@ -2317,7 +2317,7 @@ class PrefillDecode4LayerB128Wrapper(nn.Module):
                 la.register_buffer("recurrent_state_cache", torch.zeros(batch + 1, la.num_v_heads_per_rank, la.head_k_dim, la.head_v_dim, dtype=torch.float32), persistent=False)
 
     def _prefill(self, input_ids, target_slot):
-        rank = torch.tensor(self.rank, device=input_ids.device)
+        rank = torch.tensor(self.rank, device=input_ids.device, dtype=torch.int32)  # model rank tensors are int32
         real_len = self.prefill_len
         T = self.pad_len
         if input_ids.shape[0] < T:
@@ -2373,7 +2373,7 @@ class PrefillDecode4LayerB128Wrapper(nn.Module):
         B = self.batch
         bps = self.blocks_per_seq
         positions = torch.full((B,), self.prefill_len, device=dev, dtype=torch.long) + step_offset
-        rank = torch.tensor(self.rank, device=dev)
+        rank = torch.tensor(self.rank, device=dev, dtype=torch.int32)  # model rank tensors are int32
         position_embeddings = self.rotary_emb(positions, device=dev, dtype=hidden_states.dtype)
         seq = torch.arange(B, device=dev, dtype=torch.long)
         slot_mapping = seq * bps * self.block_size + self.prefill_len + step_offset  # [B]
@@ -2605,7 +2605,7 @@ class BatchedPrefillCompareWrapper(PrefillDecode4LayerB128Wrapper):
     """
 
     def _prefill_batched(self, input_ids_flat, slots):
-        rank = torch.tensor(self.rank, device=input_ids_flat.device)
+        rank = torch.tensor(self.rank, device=input_ids_flat.device, dtype=torch.int32)  # model rank tensors are int32
         dev = input_ids_flat.device
         B = slots.shape[0]
         T = self.pad_len
