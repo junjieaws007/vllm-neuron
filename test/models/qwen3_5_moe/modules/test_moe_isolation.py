@@ -510,3 +510,118 @@ def test_moe_decode_dynamic_matches_static(world_size, layer_idx):
                 print(f"  [{name}] {tag:7s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
                       f"diff_max={gd.max():.6f}", flush=True)
         assert rel < 2e-2, f"[{name}] dynamic vs static rel_max {rel:.4f} exceeds 2e-2"
+
+
+class MoEPrefillWrapper(nn.Module):
+    """Runs layer.mlp.forward_prefill (NF.moe_cte) on a flat [B*T_pad, H] post-norm input with
+    per-row positions [B, T_pad] (padding = position 0 after the last real token, as the runner
+    builds them). B = positions.shape[0] is the batched-prefill row count (num_prefill_seqs)."""
+
+    def __init__(self, layer):
+        super().__init__()
+        self.mlp = layer.mlp
+        # Feed the post-norm input and bypass the MoE RMSNorm (see MoEIsolationWrapper).
+        self.mlp.experts.post_attention_layernorm = torch.nn.Identity()
+        self.rank = dist.get_rank()
+
+    def forward(self, hidden, positions):
+        rank = torch.tensor(self.rank, device=hidden.device, dtype=torch.int32)
+        return self.mlp(hidden, positions=positions.reshape(-1), is_decode=False, rank=rank,
+                        num_prefill_seqs=positions.shape[0])
+
+
+def _prefill_moe_outputs(cases, layer_idx, world_size, hybrid):
+    """Run the prefill MoE on each (hidden [B*T_pad, H], positions [B, T_pad]) case with moe_cte
+    forced to shard_on_i_hybrid (hybrid=True) or shard_on_block. Returns rank-0 outputs."""
+    dt = torch.bfloat16
+
+    def model_load():
+        from vllm_neuron import envs
+        # Fail when the checkout has no switch. Otherwise both runs use the same kernel.
+        assert "VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID" in envs.environment_variables, envs.__file__
+        os.environ["VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID"] = "1" if hybrid else "0"
+        rank = dist.get_rank()
+        from vllm.config import get_current_vllm_config
+        get_current_vllm_config().parallel_config.enable_expert_parallel = True
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = layer_idx + 1
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
+        _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
+        return torch.compile(MoEPrefillWrapper(layer).to("neuron:0"), fullgraph=True,
+                             backend="neuron_libtorch")
+
+    outs = []
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    try:
+        for hidden, positions in cases:
+            executor.dispatch(hidden, positions)
+            outs.append(executor.collect(timeout=1800)[0].float())
+    finally:
+        executor.shutdown()
+    return outs
+
+
+def _prefill_case(real_lens, t_pad, H, gen, gpu_x=None):
+    """Batched-prefill input: row b holds real_lens[b] tokens then zero padding."""
+    dt = torch.bfloat16
+    B = len(real_lens)
+    hidden = torch.zeros(B, t_pad, H, dtype=dt)
+    positions = torch.zeros(B, t_pad, dtype=torch.int32)
+    for b, n in enumerate(real_lens):
+        hidden[b, :n] = gpu_x[:n] if gpu_x is not None else (torch.randn(n, H, generator=gen) * 0.5).to(dt)
+        positions[b, :n] = torch.arange(n, dtype=torch.int32)
+    return hidden.reshape(B * t_pad, H), positions
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_prefill_hybrid_matches_shard_on_block(world_size, layer_idx):
+    """Parity: prefill moe_cte as shard_on_i_hybrid (computes only routed blocks) must match the
+    shard_on_block kernel it replaces (computes all worst-case blocks), on the real layer weights.
+
+    Edge cases (real tokens only are compared):
+      - gpu_1x256: the GPU prefill input, one row padded to 256 (also checked vs GPU).
+      - sparse_1x256: 3 real tokens in 256 -> most ranks have 0 routed blocks < num_static_block.
+      - short_128x64: 128 rows x T_pad 64 with 10-30 real tokens (the b128 benchmark shape).
+      - dense_32x256: 32 full rows -> every rank has more routed blocks than num_static_block,
+        so the dynamic loop runs.
+    """
+    H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
+    gen = torch.Generator().manual_seed(1234)
+    specs, gpu_ref = [], None
+    if GPU_DUMPS and os.path.exists(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_output.pt")):
+        x = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_output.pt"))
+        x = (x[0] if x.dim() == 3 else x).to(torch.bfloat16)
+        specs.append(("gpu_1x256", [x.shape[0]], 256, x))
+        g = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_moe_output.pt"))
+        gpu_ref = (g[0] if g.dim() == 3 else g).float()
+    specs.append(("sparse_1x256", [3], 256, None))
+    specs.append(("short_128x64", torch.randint(10, 31, (128,), generator=gen).tolist(), 64, None))
+    specs.append(("dense_32x256", [256] * 32, 256, None))
+    cases = [_prefill_case(lens, t_pad, H, gen, gx) for _, lens, t_pad, gx in specs]
+
+    ref = _prefill_moe_outputs(cases, layer_idx, world_size, hybrid=False)
+    new = _prefill_moe_outputs(cases, layer_idx, world_size, hybrid=True)
+
+    for (name, lens, t_pad, _), (_, positions), r, n in zip(specs, cases, ref, new):
+        real = torch.zeros(len(lens), t_pad, dtype=torch.bool)
+        for b, k in enumerate(lens):
+            real[b, :k] = True
+        real = real.reshape(-1)
+        r, n = r[real], n[real]
+        diff = (n - r).abs()
+        rel = (diff.max() / r.abs().max()).item()
+        print(f"\n  [{name}] hybrid vs shard_on_block: tokens={int(real.sum())} rel_max={rel:.6f} "
+              f"diff_max={diff.max():.6f} mean={diff.mean():.7f} identical={bool(torch.equal(n, r))}",
+              flush=True)
+        if name == "gpu_1x256" and gpu_ref is not None:
+            for tag, o in (("block", r), ("hybrid", n)):
+                gd = (o - gpu_ref).abs()
+                print(f"  [{name}] {tag:6s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
+                      f"diff_max={gd.max():.6f}", flush=True)
+        assert rel < 2e-2, f"[{name}] hybrid vs shard_on_block rel_max {rel:.4f} exceeds 2e-2"

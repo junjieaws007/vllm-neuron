@@ -1462,8 +1462,16 @@ class Qwen3_5MoeExperts(nn.Module):
                 dim=0,
             )
 
+        # shard_on_block computes all N worst-case blocks (N = 263 for 8192 tokens), most of
+        # them empty. The hybrid kernel computes num_static_block blocks, then loops on device
+        # up to sum(conditions); the mapping puts the non-empty blocks first.
+        implementation = (
+            MoECTEImplementation.shard_on_i_hybrid
+            if envs.VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID
+            else MoECTEImplementation.shard_on_block
+        )
         routed_output = NF.moe_cte(
-            implementation=MoECTEImplementation.shard_on_block,
+            implementation=implementation,
             conditions=conditions,
             hidden_states=moe_hidden,
             expert_affinities_masked=expert_affinities_masked,
