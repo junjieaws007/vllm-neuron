@@ -480,8 +480,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID")) is not False
     ),
-    # Qwen3.5 MoE: add the routed and gated shared-expert partials and all-reduce them once
-    # in fp32, instead of a bf16 routed all-reduce plus an fp32 shared-expert all-reduce.
+    # Qwen3.5 MoE decode: add the routed and gated shared-expert partials and all-reduce them
+    # once in fp32, instead of a bf16 routed all-reduce plus an fp32 shared-expert all-reduce.
+    # Prefill keeps the two all-reduces.
     "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR")) is True
     ),

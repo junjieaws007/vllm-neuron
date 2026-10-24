@@ -1269,9 +1269,10 @@ class Qwen3_5MoeExperts(nn.Module):
             return self.forward_prefill(hidden_states, positions, rank, num_prefill_seqs=num_prefill_seqs)
 
     def _use_fused_moe_all_reduce(self) -> bool:
-        """One fp32 all-reduce of (routed + gated shared) partials instead of a bf16 routed
-        all-reduce plus an fp32 shared-expert all-reduce. Needs the two groups to be the same
-        ranks. The prefill routed/shared debug split is not captured in this mode."""
+        """Decode only: one fp32 all-reduce of (routed + gated shared) partials instead of a
+        bf16 routed all-reduce plus an fp32 shared-expert all-reduce. Needs the two groups to be
+        the same ranks. Prefill keeps the two all-reduces: on trn2 the fused fp32 all-reduce
+        made a 12L batch-128 prefill 4.7% slower."""
         return (
             envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR
             and self.moe_group.world_size > 1
@@ -1358,9 +1359,8 @@ class Qwen3_5MoeExperts(nn.Module):
         # Pre-MLP RMSNorm
         hidden_states = self.post_attention_layernorm(hidden_states)
 
-        # Shared expert (this rank's gated fp32 partial when the MoE all-reduce is fused)
-        fused_ar = self._use_fused_moe_all_reduce()
-        shared_output = self._shared_expert_forward(hidden_states, reduce=not fused_ar)
+        # Shared expert
+        shared_output = self._shared_expert_forward(hidden_states)
 
         # Routed experts
         _want_router_dbg = getattr(self, "_router_logits_debug", None) is not None
@@ -1531,8 +1531,6 @@ class Qwen3_5MoeExperts(nn.Module):
             routed_output = routed_output[:num_tokens]
 
         # All-reduce routed output (each rank computed its local experts, sum to get full result)
-        if fused_ar:
-            return self.moe_group.all_reduce(routed_output.float() + shared_output).to(routed_output.dtype)
         if self.moe_group.world_size > 1:
             routed_output = self.moe_group.all_reduce(routed_output)
 

@@ -698,11 +698,9 @@ def test_moe_decode_static_ab(world_size, layer_idx):
 @pytest.mark.parametrize("layer_idx", [0])
 @pytest.mark.usefixtures("dist_cleanup")
 def test_moe_fused_all_reduce_matches_separate(world_size, layer_idx):
-    """Parity: one fp32 all-reduce of (routed + gated shared-expert) partials must match the
-    separate bf16 routed and fp32 shared-expert all-reduces, on the real layer weights.
-
-    Decode (static/dynamic MoE TKG): random T=1 and T=128. Prefill (hybrid moe_cte): the b128
-    benchmark shape 128 x 64 with 10-30 real tokens per row, and dense 32 x 256.
+    """Parity: in decode, one fp32 all-reduce of (routed + gated shared-expert) partials must
+    match the separate bf16 routed and fp32 shared-expert all-reduces, on the real layer
+    weights. Cases: random T=1 and T=128, and T=128 made of 4 rows repeated 32 times.
     """
     dt = torch.bfloat16
     H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
@@ -711,25 +709,12 @@ def test_moe_fused_all_reduce_matches_separate(world_size, layer_idx):
     fused = {"VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": "1"}
     separate = {"VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": "0"}
 
-    dec = [(f"decode_T{T}", (torch.randn(T, H, generator=gen) * 0.5).to(dt)) for T in (1, 128)]
-    pre_specs = [("prefill_128x64", torch.randint(10, 31, (128,), generator=gen).tolist(), 64),
-                 ("prefill_32x256", [256] * 32, 256)]
-    pre = [_prefill_case(lens, t_pad, H, gen) for _, lens, t_pad in pre_specs]
+    cases = [(f"decode_T{T}", (torch.randn(T, H, generator=gen) * 0.5).to(dt)) for T in (1, 128)]
+    cases.append(("decode_rep4_T128", (torch.randn(4, H, generator=gen) * 0.5).to(dt).repeat(32, 1)))
+    ref = _decode_moe_outputs([x for _, x in cases], layer_idx, world_size, dynamic=True, extra_env=separate)
+    new = _decode_moe_outputs([x for _, x in cases], layer_idx, world_size, dynamic=True, extra_env=fused)
 
-    results = []
-    d_ref = _decode_moe_outputs([x for _, x in dec], layer_idx, world_size, dynamic=True, extra_env=separate)
-    d_new = _decode_moe_outputs([x for _, x in dec], layer_idx, world_size, dynamic=True, extra_env=fused)
-    results += [(name, r, n) for (name, _), r, n in zip(dec, d_ref, d_new)]
-    p_ref = _prefill_moe_outputs(pre, layer_idx, world_size, hybrid=True, extra_env=separate)
-    p_new = _prefill_moe_outputs(pre, layer_idx, world_size, hybrid=True, extra_env=fused)
-    for (name, lens, t_pad), r, n in zip(pre_specs, p_ref, p_new):
-        real = torch.zeros(len(lens), t_pad, dtype=torch.bool)
-        for b, k in enumerate(lens):
-            real[b, :k] = True
-        real = real.reshape(-1)
-        results.append((name, r[real], n[real]))
-
-    for name, r, n in results:
+    for (name, _), r, n in zip(cases, ref, new):
         diff = (n - r).abs()
         rel = (diff.max() / r.abs().max()).item()
         print(f"\n  [{name}] fused vs separate all-reduce: rel_max={rel:.6f} diff_max={diff.max():.6f} "
