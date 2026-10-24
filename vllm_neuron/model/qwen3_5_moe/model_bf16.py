@@ -1289,7 +1289,9 @@ class Qwen3_5MoeExperts(nn.Module):
         # decode bucket compiles exactly one of the two paths.
         num_tokens = hidden_states.numel() // hidden_states.shape[-1]
         routing_density = num_tokens * self.num_experts_per_token / self.total_num_experts
-        use_dynamic = envs.VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC and routing_density <= 1
+        use_dynamic = envs.VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC and (
+            routing_density <= 1 or envs.VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC_DENSE
+        )
         dynamic_kwargs = (
             dict(is_all_expert_dynamic=True, block_size=num_tokens, n_static_blocks=0)
             if use_dynamic else {}

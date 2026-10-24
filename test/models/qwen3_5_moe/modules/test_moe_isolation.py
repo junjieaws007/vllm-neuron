@@ -734,3 +734,46 @@ def test_moe_fused_all_reduce_matches_separate(world_size, layer_idx):
         print(f"\n  [{name}] fused vs separate all-reduce: rel_max={rel:.6f} diff_max={diff.max():.6f} "
               f"mean={diff.mean():.7f} identical={bool(torch.equal(n, r))}", flush=True)
         assert rel < 2e-2, f"[{name}] fused vs separate all-reduce rel_max {rel:.4f} exceeds 2e-2"
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_decode_dynamic_dense_matches_static(world_size, layer_idx):
+    """Parity: the dynamic all-expert MoE TKG at dense routing (tokens x top_k > experts,
+    VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC_DENSE=1) must match the static all-expert
+    kernel, on the real layer weights.
+
+    Cases: T=128 from the GPU b128 decode dump (also checked vs GPU), random T=128, and
+    T=128 made of 4 distinct random rows repeated 32 times (the run_perf benchmark pattern,
+    where most local experts get no token).
+    """
+    dt = torch.bfloat16
+    H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
+    gen = torch.Generator().manual_seed(1234)
+    cases, gpu_ref = [], None
+    if GPU_DUMPS and os.path.exists(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_input.pt")):
+        x = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_input.pt"))
+        cases.append((f"gpu_T{x.reshape(-1, x.shape[-1]).shape[0]}", x.reshape(-1, x.shape[-1]).to(dt)))
+        g = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_moe_output.pt"))
+        gpu_ref = g.reshape(-1, g.shape[-1]).float()
+    cases.append(("rand_T128", (torch.randn(128, H, generator=gen) * 0.5).to(dt)))
+    cases.append(("rep4_T128", (torch.randn(4, H, generator=gen) * 0.5).to(dt).repeat(32, 1)))
+
+    inputs = [x for _, x in cases]
+    dense = {"VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC_DENSE": "1"}
+    static = _decode_moe_outputs(inputs, layer_idx, world_size, dynamic=False)
+    dynamic = _decode_moe_outputs(inputs, layer_idx, world_size, dynamic=True, extra_env=dense)
+
+    for (name, _), s, d in zip(cases, static, dynamic):
+        diff = (d - s).abs()
+        rel = (diff.max() / s.abs().max()).item()
+        print(f"\n  [{name}] dynamic-dense vs static: rel_max={rel:.6f} diff_max={diff.max():.6f} "
+              f"mean={diff.mean():.7f} identical={bool(torch.equal(d, s))}", flush=True)
+        if name.startswith("gpu_") and gpu_ref is not None:
+            for tag, o in (("static", s), ("dynamic", d)):
+                gd = (o - gpu_ref).abs()
+                print(f"  [{name}] {tag:7s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
+                      f"diff_max={gd.max():.6f}", flush=True)
+        assert rel < 2e-2, f"[{name}] dynamic-dense vs static rel_max {rel:.4f} exceeds 2e-2"
