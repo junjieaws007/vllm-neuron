@@ -1959,7 +1959,6 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 torch.index_select(async_reorder_future, 0, async_reorder_perm),
             )
 
-
         T = input_ids.shape[0]
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
             raise ValueError(
@@ -2304,7 +2303,6 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
                 input_ids,
                 torch.index_select(async_reorder_future, 0, async_reorder_perm),
             )
-
 
         T = input_ids.shape[0]
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
