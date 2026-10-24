@@ -79,6 +79,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_QWEN3_INTREE_MLP: bool = True
     VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC: bool = True
     VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
     # composers are the only sequence-parallel decode path, so a refused shape
@@ -477,6 +478,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block. Set 0 to use shard_on_block.
     "VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID")) is not False
+    ),
+    # Qwen3.5 MoE: add the routed and gated shared-expert partials and all-reduce them once
+    # in fp32, instead of a bf16 routed all-reduce plus an fp32 shared-expert all-reduce.
+    "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR")) is True
     ),
     "VLLM_NEURON_QWEN3_INTREE_MLP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INTREE_MLP")) is not False

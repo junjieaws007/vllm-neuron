@@ -1219,8 +1219,14 @@ class Qwen3_5MoeExperts(nn.Module):
             ),
         )
 
-    def _shared_expert_forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        """Shared expert: always-on SiLU-gated MLP with TP all-reduce + output gate."""
+    def _shared_expert_forward(self, hidden_states: torch.Tensor, reduce: bool = True) -> torch.Tensor:
+        """Shared expert: always-on SiLU-gated MLP with TP all-reduce + output gate.
+
+        With reduce=False, return this rank's gated fp32 partial instead. The gate is per
+        token and the same on every rank, so sigmoid(g) * all_reduce(p) equals
+        all_reduce(sigmoid(g) * p), and the caller can add the partial to the routed partial
+        before one all-reduce.
+        """
         # gate_up: [T, H] @ [H, I*2/TP] -> [T, I*2/TP]
         gate_up = hidden_states.float() @ self.shared_gate_up_proj_weight.float()
         i_size = self.shared_intermediate_size_per_rank
@@ -1229,6 +1235,8 @@ class Qwen3_5MoeExperts(nn.Module):
         activated = torch.nn.functional.silu(gate) * up
         # down: [T, I/TP] @ [I/TP, H] -> [T, H]
         output = activated @ self.shared_down_proj_weight.float()
+        if not reduce:
+            return torch.sigmoid(self.shared_expert_gate(hidden_states)).float() * output
         # All-reduce across full TP group
         if self.tp_group.world_size > 1:
             output = self.tp_group.all_reduce(output)
@@ -1249,6 +1257,16 @@ class Qwen3_5MoeExperts(nn.Module):
             return self.forward_decode(hidden_states, rank)
         else:
             return self.forward_prefill(hidden_states, positions, rank, num_prefill_seqs=num_prefill_seqs)
+
+    def _use_fused_moe_all_reduce(self) -> bool:
+        """One fp32 all-reduce of (routed + gated shared) partials instead of a bf16 routed
+        all-reduce plus an fp32 shared-expert all-reduce. Needs the two groups to be the same
+        ranks. The prefill routed/shared debug split is not captured in this mode."""
+        return (
+            envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR
+            and self.moe_group.world_size > 1
+            and self.moe_group is self.tp_group
+        )
 
     def forward_decode(self, hidden_states: torch.Tensor, rank: torch.Tensor):
         if self.ep_degree > 1:
@@ -1303,16 +1321,19 @@ class Qwen3_5MoeExperts(nn.Module):
             **dynamic_kwargs,
         )
 
-        if self.moe_group.world_size > 1:
+        fused_ar = self._use_fused_moe_all_reduce()
+        if self.moe_group.world_size > 1 and not fused_ar:
             routed_output = self.moe_group.all_reduce(routed_output)
 
         # Shared expert
         normed_hidden = self.post_attention_layernorm(
             hidden_states.squeeze(0) if hidden_states.dim() == 3 else hidden_states
         )
-        shared_output = self._shared_expert_forward(normed_hidden)
+        shared_output = self._shared_expert_forward(normed_hidden, reduce=not fused_ar)
 
         routed_out_squeezed = routed_output.squeeze(0) if routed_output.dim() == 3 else routed_output
+        if fused_ar:
+            return self.moe_group.all_reduce(routed_out_squeezed.float() + shared_output).to(routed_out_squeezed.dtype)
         return routed_out_squeezed + shared_output
 
     def forward_prefill(
@@ -1325,8 +1346,9 @@ class Qwen3_5MoeExperts(nn.Module):
         # Pre-MLP RMSNorm
         hidden_states = self.post_attention_layernorm(hidden_states)
 
-        # Shared expert
-        shared_output = self._shared_expert_forward(hidden_states)
+        # Shared expert (this rank's gated fp32 partial when the MoE all-reduce is fused)
+        fused_ar = self._use_fused_moe_all_reduce()
+        shared_output = self._shared_expert_forward(hidden_states, reduce=not fused_ar)
 
         # Routed experts
         _want_router_dbg = getattr(self, "_router_logits_debug", None) is not None
@@ -1497,6 +1519,8 @@ class Qwen3_5MoeExperts(nn.Module):
             routed_output = routed_output[:num_tokens]
 
         # All-reduce routed output (each rank computed its local experts, sum to get full result)
+        if fused_ar:
+            return self.moe_group.all_reduce(routed_output.float() + shared_output).to(routed_output.dtype)
         if self.moe_group.world_size > 1:
             routed_output = self.moe_group.all_reduce(routed_output)
 

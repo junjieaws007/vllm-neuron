@@ -434,9 +434,10 @@ def test_moe_isolation_decode(world_size, layer_idx):
         executor.shutdown()
 
 
-def _decode_moe_outputs(inputs, layer_idx, world_size, dynamic):
+def _decode_moe_outputs(inputs, layer_idx, world_size, dynamic, extra_env=None):
     """Run layer.mlp.forward_decode (NF.moe_block_tkg) on each [T, H] input with the dynamic
-    all-expert path forced on (dynamic=True) or off (static all-expert). Returns rank-0 outputs."""
+    all-expert path forced on (dynamic=True) or off (static all-expert). extra_env sets more
+    model switches (envs.py names). Returns rank-0 outputs."""
     dt = torch.bfloat16
 
     def model_load():
@@ -444,6 +445,9 @@ def _decode_moe_outputs(inputs, layer_idx, world_size, dynamic):
         # Fail when the checkout has no switch. Otherwise both runs use the same kernel.
         assert "VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC" in envs.environment_variables, envs.__file__
         os.environ["VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC"] = "1" if dynamic else "0"
+        for k, v in (extra_env or {}).items():
+            assert k in envs.environment_variables, k
+            os.environ[k] = v
         rank = dist.get_rank()
         from vllm.config import get_current_vllm_config
         get_current_vllm_config().parallel_config.enable_expert_parallel = True
@@ -530,9 +534,10 @@ class MoEPrefillWrapper(nn.Module):
                         num_prefill_seqs=positions.shape[0])
 
 
-def _prefill_moe_outputs(cases, layer_idx, world_size, hybrid):
+def _prefill_moe_outputs(cases, layer_idx, world_size, hybrid, extra_env=None):
     """Run the prefill MoE on each (hidden [B*T_pad, H], positions [B, T_pad]) case with moe_cte
-    forced to shard_on_i_hybrid (hybrid=True) or shard_on_block. Returns rank-0 outputs."""
+    forced to shard_on_i_hybrid (hybrid=True) or shard_on_block. extra_env sets more model
+    switches (envs.py names). Returns rank-0 outputs."""
     dt = torch.bfloat16
 
     def model_load():
@@ -540,6 +545,9 @@ def _prefill_moe_outputs(cases, layer_idx, world_size, hybrid):
         # Fail when the checkout has no switch. Otherwise both runs use the same kernel.
         assert "VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID" in envs.environment_variables, envs.__file__
         os.environ["VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID"] = "1" if hybrid else "0"
+        for k, v in (extra_env or {}).items():
+            assert k in envs.environment_variables, k
+            os.environ[k] = v
         rank = dist.get_rank()
         from vllm.config import get_current_vllm_config
         get_current_vllm_config().parallel_config.enable_expert_parallel = True
@@ -672,3 +680,46 @@ def test_moe_decode_static_ab(world_size, layer_idx):
                 print(f"  [AB {name}] {tag:9s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
                       f"diff_max={gd.max():.6f} mean={gd.mean():.7f}", flush=True)
         assert rel < 2e-2, f"[{name}] new vs reference kernel rel_max {rel:.4f} exceeds 2e-2"
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_fused_all_reduce_matches_separate(world_size, layer_idx):
+    """Parity: one fp32 all-reduce of (routed + gated shared-expert) partials must match the
+    separate bf16 routed and fp32 shared-expert all-reduces, on the real layer weights.
+
+    Decode (static/dynamic MoE TKG): random T=1 and T=128. Prefill (hybrid moe_cte): the b128
+    benchmark shape 128 x 64 with 10-30 real tokens per row, and dense 32 x 256.
+    """
+    dt = torch.bfloat16
+    H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
+    gen = torch.Generator().manual_seed(1234)
+    fused = {"VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": "1"}
+    separate = {"VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": "0"}
+
+    dec = [(f"decode_T{T}", (torch.randn(T, H, generator=gen) * 0.5).to(dt)) for T in (1, 128)]
+    pre_specs = [("prefill_128x64", torch.randint(10, 31, (128,), generator=gen).tolist(), 64),
+                 ("prefill_32x256", [256] * 32, 256)]
+    pre = [_prefill_case(lens, t_pad, H, gen) for _, lens, t_pad in pre_specs]
+
+    results = []
+    d_ref = _decode_moe_outputs([x for _, x in dec], layer_idx, world_size, dynamic=True, extra_env=separate)
+    d_new = _decode_moe_outputs([x for _, x in dec], layer_idx, world_size, dynamic=True, extra_env=fused)
+    results += [(name, r, n) for (name, _), r, n in zip(dec, d_ref, d_new)]
+    p_ref = _prefill_moe_outputs(pre, layer_idx, world_size, hybrid=True, extra_env=separate)
+    p_new = _prefill_moe_outputs(pre, layer_idx, world_size, hybrid=True, extra_env=fused)
+    for (name, lens, t_pad), r, n in zip(pre_specs, p_ref, p_new):
+        real = torch.zeros(len(lens), t_pad, dtype=torch.bool)
+        for b, k in enumerate(lens):
+            real[b, :k] = True
+        real = real.reshape(-1)
+        results.append((name, r[real], n[real]))
+
+    for name, r, n in results:
+        diff = (n - r).abs()
+        rel = (diff.max() / r.abs().max()).item()
+        print(f"\n  [{name}] fused vs separate all-reduce: rel_max={rel:.6f} diff_max={diff.max():.6f} "
+              f"mean={diff.mean():.7f} identical={bool(torch.equal(n, r))}", flush=True)
+        assert rel < 2e-2, f"[{name}] fused vs separate all-reduce rel_max {rel:.4f} exceeds 2e-2"
