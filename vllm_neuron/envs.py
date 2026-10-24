@@ -77,6 +77,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_MEGA_FUSE_EMBED_HIDDEN: bool = False
     VLLM_NEURON_MEGA_FUSE_ROPE: bool = False
     VLLM_NEURON_QWEN3_INTREE_MLP: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC: bool = True
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
     # composers are the only sequence-parallel decode path, so a refused shape
@@ -463,6 +464,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use the in-tree Qwen3-32B MXFP8 decode MLP kernel. On by default; set to 0
     # to fall back to the shared nkilib kernel. Unset means on, so default to
     # True unless the value is explicitly false.
+    # Qwen3.5 MoE decode: use the dynamic all-expert TKG kernel for sparse routing
+    # (tokens x top_k <= experts, for example batch-1 decode). It skips the local
+    # experts that no token routes to. Set 0 to use the static all-expert kernel.
+    "VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC")) is not False
+    ),
     "VLLM_NEURON_QWEN3_INTREE_MLP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INTREE_MLP")) is not False
     ),

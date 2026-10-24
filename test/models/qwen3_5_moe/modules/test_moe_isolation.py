@@ -95,7 +95,7 @@ class MoEIsolationWrapper(nn.Module):
     def forward(self, moe_input):
         # moe_input: [real_len, H] — GPU MoE input.
         H = moe_input.shape[1]
-        rank = torch.tensor(self.rank, device=moe_input.device)
+        rank = torch.tensor(self.rank, device=moe_input.device, dtype=torch.int32)  # model rank tensors are int32
         if self.is_decode:
             # Decode: run the real decode tokens directly (no padding). forward_decode
             # ignores `positions` and applies the RMSNorm inside the TKG kernel via gamma,
@@ -432,3 +432,81 @@ def test_moe_isolation_decode(world_size, layer_idx):
         assert diff.max() < 1.0, f"MoE decode isolation diff too large: {diff.max():.6f}"
     finally:
         executor.shutdown()
+
+
+def _decode_moe_outputs(inputs, layer_idx, world_size, dynamic):
+    """Run layer.mlp.forward_decode (NF.moe_block_tkg) on each [T, H] input with the dynamic
+    all-expert path forced on (dynamic=True) or off (static all-expert). Returns rank-0 outputs."""
+    dt = torch.bfloat16
+
+    def model_load():
+        from vllm_neuron import envs
+        # Fail when the checkout has no switch. Otherwise both runs use the same kernel.
+        assert "VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC" in envs.environment_variables, envs.__file__
+        os.environ["VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC"] = "1" if dynamic else "0"
+        rank = dist.get_rank()
+        from vllm.config import get_current_vllm_config
+        get_current_vllm_config().parallel_config.enable_expert_parallel = True
+        hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+        if hasattr(hf_config, "text_config"):
+            hf_config.text_config.num_hidden_layers = layer_idx + 1
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+        config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
+        layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
+        _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
+        ne = layer.mlp.experts.total_num_experts
+        max_len = max(x.shape[0] for x in inputs)
+        wrapped = MoEIsolationWrapper(layer, real_len=max_len, pad_len=max_len,
+                                      num_experts=ne, is_decode=True)
+        return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
+
+    outs = []
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    try:
+        for x in inputs:
+            executor.dispatch(x)
+            outs.append(executor.collect(timeout=1200)[0][0][: x.shape[0]].float())
+    finally:
+        executor.shutdown()
+    return outs
+
+
+@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_decode_dynamic_matches_static(world_size, layer_idx):
+    """Parity: the dynamic all-expert MoE TKG (selected for sparse routing, T*top_k <= E_total)
+    must match the static all-expert kernel it replaces, on the real layer weights.
+
+    Edge cases: T=1 from the GPU decode dump (also checked vs GPU), random T=4, and random
+    T=32 (routing density 0.625, still sparse, many local experts hit at once). Each mode gets
+    its own executor so each compiles exactly one kernel path.
+    """
+    dt = torch.bfloat16
+    H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
+    gen = torch.Generator().manual_seed(1234)
+    cases, gpu_ref = [], None
+    if GPU_DUMPS and os.path.exists(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_input.pt")):
+        x = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_post_attn_norm_input.pt"))
+        cases.append(("gpu_T1", (x[0] if x.dim() == 3 else x).to(dt)))
+        g = torch.load(os.path.join(GPU_DUMPS, f"layer{layer_idx}_moe_output.pt"))
+        gpu_ref = (g[0] if g.dim() == 3 else g).float()
+    for T in (4, 32):
+        cases.append((f"rand_T{T}", (torch.randn(T, H, generator=gen) * 0.5).to(dt)))
+
+    inputs = [x for _, x in cases]
+    static = _decode_moe_outputs(inputs, layer_idx, world_size, dynamic=False)
+    dynamic = _decode_moe_outputs(inputs, layer_idx, world_size, dynamic=True)
+
+    for (name, _), s, d in zip(cases, static, dynamic):
+        diff = (d - s).abs()
+        rel = (diff.max() / s.abs().max()).item()
+        print(f"\n  [{name}] dynamic vs static: rel_max={rel:.6f} diff_max={diff.max():.6f} "
+              f"mean={diff.mean():.7f} identical={bool(torch.equal(d, s))}", flush=True)
+        if name == "gpu_T1" and gpu_ref is not None:
+            for tag, o in (("static", s), ("dynamic", d)):
+                gd = (o - gpu_ref).abs()
+                print(f"  [{name}] {tag:7s} vs GPU: rel_max={(gd.max() / gpu_ref.abs().max()).item():.4f} "
+                      f"diff_max={gd.max():.6f}", flush=True)
+        assert rel < 2e-2, f"[{name}] dynamic vs static rel_max {rel:.4f} exceeds 2e-2"

@@ -61,6 +61,8 @@ from nkilib.core.utils.common_types import (
 from nkilib.core.moe.moe_cte.moe_cte import MoECTEImplementation
 
 import os
+
+from vllm_neuron import envs
 _DEBUG_DELTANET = os.environ.get("DEBUG_DELTANET", "")
 _DEBUG_DECODE = os.environ.get("DEBUG_DECODE", "")
 _DEBUG_DIR = "/home/hnchn/debug_tensors"
@@ -1263,12 +1265,17 @@ class Qwen3_5MoeExperts(nn.Module):
         # almost always occupied — gate on routing density = T * top_k / E_total.
         # block_size must be passed explicitly (the kernel validates block_size != None
         # for is_all_expert_dynamic; the "fallback to T" is downstream of that check).
-        # STATIC all-expert baseline (dynamic disabled for batch-128 bring-up). To re-enable
-        # the dynamic path, uncomment the 3 lines below and restore the dynamic kwargs.
-        # num_tokens = hidden_states.numel() // hidden_states.shape[-1]
-        # routing_density = num_tokens * self.num_experts_per_token / self.total_num_experts
-        # n_static_blocks = 1 if routing_density > 1 else 0
-        # block_size = num_tokens
+        # Sparse routing (T * top_k <= E_total, e.g. batch-1 decode: 10/512) uses the dynamic
+        # path; dense routing (e.g. batch 128: 1280/512) keeps the static all-expert kernel,
+        # which the batch-128 bring-up validated. num_tokens is a trace-time constant, so each
+        # decode bucket compiles exactly one of the two paths.
+        num_tokens = hidden_states.numel() // hidden_states.shape[-1]
+        routing_density = num_tokens * self.num_experts_per_token / self.total_num_experts
+        use_dynamic = envs.VLLM_NEURON_BACKEND_QWEN35_MOE_TKG_DYNAMIC and routing_density <= 1
+        dynamic_kwargs = (
+            dict(is_all_expert_dynamic=True, block_size=num_tokens, n_static_blocks=0)
+            if use_dynamic else {}
+        )
 
         # Routed experts via TKG kernel
         routed_output = NF.moe_block_tkg(
@@ -1292,10 +1299,8 @@ class Qwen3_5MoeExperts(nn.Module):
             hidden_act_fn=ActFnType.SiLU,
             router_mm_dtype=nl.bfloat16,
             is_all_expert=True,
-            # is_all_expert_dynamic=True,
-            # block_size=block_size,
-            # n_static_blocks=n_static_blocks,
             skip_router_logits=True,
+            **dynamic_kwargs,
         )
 
         if self.moe_group.world_size > 1:
