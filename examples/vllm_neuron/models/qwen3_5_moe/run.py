@@ -12,6 +12,9 @@ os.environ["VLLM_WORKER_TIMEOUT"] = "3600"
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--tp", type=int, default=64,
+                        help="Tensor-parallel and expert-parallel degree. 64 at LNC-2 on trn2.48xlarge; 128 at "
+                             "LNC-1 (set NEURON_LOGICAL_NC_CONFIG=1).")
     parser.add_argument(
         "--model-checkpoint",
         type=str,
@@ -131,7 +134,7 @@ def main():
             "on_device_sampling_config": {},
             "num_batched_tokens_buckets": [_prefill_total],
             "num_seqs_buckets": [args.num_seqs_bucket],
-            "ep_degree": 64,
+            "ep_degree": args.tp,
             "max_prefills_per_batch": _pf_batch,
         },
     }
@@ -141,7 +144,9 @@ def main():
         # Toggled at runtime with llm.start_profile() / llm.stop_profile().
         additional_config["neuron_profiler"] = {
             "activities": ["device_profile", "system_profile", "host_memory"],
-            "neuron_cores": [0],  # rank 0 only -> one NeuronCore -> small footprint
+            # Rank 0 only by default (small footprint). QWEN35_PROFILE_CORES="0,64" also profiles a
+            # core on another chip, to compare collective arrival times across ranks.
+            "neuron_cores": [int(c) for c in os.environ.get("QWEN35_PROFILE_CORES", "0").split(",")],
             "output_dir": os.environ.get("NEURON_RT_INSPECT_OUTPUT_DIR"),
         }
 
@@ -168,7 +173,7 @@ def main():
         max_num_batched_tokens=_prefill_total,
         max_num_seqs=args.num_seqs_bucket,
         block_size=128,
-        tensor_parallel_size=64,
+        tensor_parallel_size=args.tp,
         enable_chunked_prefill=False,
         enable_prefix_caching=False,
         enable_expert_parallel=True,

@@ -37,7 +37,7 @@ def build_llm(args):
             "on_device_sampling_config": {},
             "num_batched_tokens_buckets": [args.prefill_batch * args.prefill_tpad],
             "num_seqs_buckets": [args.concurrency],
-            "ep_degree": 64,
+            "ep_degree": args.tp,
             "max_prefills_per_batch": args.prefill_batch,
         },
     }
@@ -57,7 +57,7 @@ def build_llm(args):
         max_num_batched_tokens=args.prefill_batch * args.prefill_tpad,
         max_num_seqs=args.concurrency,
         block_size=128,
-        tensor_parallel_size=64,
+        tensor_parallel_size=args.tp,
         enable_chunked_prefill=False,
         enable_prefix_caching=False,
         enable_expert_parallel=True,
@@ -153,6 +153,9 @@ def main():
                         help="Batch size: submit this many prompts in one generate() (decode batch). "
                              "1 = per-request latency mode; >1 = batched throughput mode "
                              "(requires max_num_seqs>=concurrency and the matching num_seqs bucket).")
+    parser.add_argument("--tp", type=int, default=64,
+                        help="Tensor-parallel and expert-parallel degree. 64 at LNC-2 on trn2.48xlarge; 128 at "
+                             "LNC-1 (set NEURON_LOGICAL_NC_CONFIG=1).")
     parser.add_argument("--num-prompts", type=int, default=None,
                         help="How many built-in prompts to use, cycled to fill --concurrency (default: all).")
     parser.add_argument("--ignore-eos", action="store_true",
