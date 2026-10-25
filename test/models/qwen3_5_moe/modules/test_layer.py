@@ -3218,7 +3218,7 @@ class TeacherForcedDecode4LayerWrapper(PrefillDecode4LayerWrapper):
         return stacked, next_embed, next_token, mixer_out, moe_out
 
 
-@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("world_size", [int(os.environ.get("TF_WORLD_SIZE", "64"))])
 @pytest.mark.usefixtures("dist_cleanup")
 def test_4layers_teacher_forced_decode_vs_gpu(world_size):
     """4-layer prefill of the prompt, then step-by-step decode that feeds the reference tokens.
@@ -3229,6 +3229,7 @@ def test_4layers_teacher_forced_decode_vs_gpu(world_size):
     prompt_len + s, so it must equal the HF output at that position. The test prints the per-layer
     rel error against the decode step, in 16-step buckets, and the steps where the Neuron argmax is
     not the HF top-1, to show whether the decode path accumulates error.
+    TF_WORLD_SIZE (default 64) sets the TP/EP degree. Use 128 for an LNC-1 run.
     """
     dt = torch.bfloat16
     num_layers = 4
@@ -3249,7 +3250,7 @@ def test_4layers_teacher_forced_decode_vs_gpu(world_size):
             hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
             if hasattr(hf_config, "text_config"):
                 hf_config.text_config.num_hidden_layers = num_layers
-            neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+            neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": world_size})
             config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
             layers = []
             is_attn_replica = rank >= min(64, config.num_attention_heads)
@@ -3289,7 +3290,7 @@ def test_4layers_teacher_forced_decode_vs_gpu(world_size):
                             buf.copy_((torch.randn(buf.shape, generator=gen) * 8).to(buf.dtype))
             return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
-        executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+        executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=world_size)
         try:
             for name, ids in group:
                 T = int(ids.shape[0])

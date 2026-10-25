@@ -596,7 +596,7 @@ def _prefill_case(real_lens, t_pad, H, gen, gpu_x=None):
     return hidden.reshape(B * t_pad, H), positions
 
 
-@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("world_size", [int(os.environ.get("MOE_AB_WORLD_SIZE", "64"))])
 @pytest.mark.parametrize("layer_idx", [0])
 @pytest.mark.usefixtures("dist_cleanup")
 def test_moe_prefill_hybrid_matches_shard_on_block(world_size, layer_idx):
@@ -609,6 +609,7 @@ def test_moe_prefill_hybrid_matches_shard_on_block(world_size, layer_idx):
       - short_128x64: 128 rows x T_pad 64 with 10-30 real tokens (the b128 benchmark shape).
       - dense_32x256: 32 full rows -> every rank has more routed blocks than num_static_block,
         so the dynamic loop runs.
+    MOE_AB_WORLD_SIZE (default 64) sets the TP/EP degree. Use 128 for LNC-1 (1 shard per program).
     """
     H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
     H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
