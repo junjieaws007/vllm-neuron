@@ -1333,6 +1333,37 @@ class Qwen3_5MoeExperts(nn.Module):
             ),
         )
 
+    def _routed_decode_lnc1(self, hidden_states: torch.Tensor, rank_id: torch.Tensor) -> torch.Tensor:
+        # Same steps as NF.moe_block_tkg with router_pre_norm: RMSNorm, router (softmax, top-k,
+        # renorm, scattered to [T, E]), then the static all-expert MoE TKG with POST_SCALE
+        # affinities. The scattered affinities are 0 for the experts that a token did not
+        # select, so the kernel needs no mask, and it reads expert_index for its shape only.
+        normed = self.post_attention_layernorm(hidden_states)
+        expert_affinities = NF.router(
+            hidden_states=normed,
+            router_weights=self.router_weight,
+            top_k=self.num_experts_per_token,
+            activation="softmax",
+            computation_dtype=torch.bfloat16,
+            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
+        )
+        expert_index = torch.zeros(
+            normed.shape[0], self.num_experts_per_token, dtype=torch.int32, device=normed.device
+        )
+        return NF.moe_tkg(
+            hidden_input=normed,
+            expert_gate_up_weights=self.gate_up_proj_weight.reshape(
+                self.num_local_experts, self.hidden_size, 2, self.intermediate_size_per_rank
+            ),
+            expert_down_weights=self.down_proj_weight,
+            expert_affinities=expert_affinities,
+            expert_index=expert_index,
+            is_all_expert=True,
+            rank_id=rank_id,
+            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+            activation_fn=ActFnType.SiLU,
+        )
+
     def _shared_expert_forward(self, hidden_states: torch.Tensor, reduce: bool = True) -> torch.Tensor:
         """Shared expert: always-on SiLU-gated MLP with TP all-reduce + output gate.
 
@@ -1412,31 +1443,36 @@ class Qwen3_5MoeExperts(nn.Module):
             if use_dynamic else {}
         )
 
-        # Routed experts via TKG kernel
-        routed_output = NF.moe_block_tkg(
-            inp=hidden_states.unsqueeze(0),
-            gamma=(1.0 + self.post_attention_layernorm.weight).unsqueeze(0).to(torch.float32),
-            router_weights=self.router_weight,
-            expert_gate_up_weights=self.gate_up_proj_weight.reshape(
-                self.num_local_experts,
-                self.hidden_size,
-                2,
-                self.intermediate_size_per_rank,
-            ),
-            expert_down_weights=self.down_proj_weight,
-            rank_id=rank_id,
-            top_k=self.num_experts_per_token,
-            eps=self.rms_norm_eps,
-            router_act_fn=RouterActFnType.SOFTMAX,
-            router_pre_norm=True,
-            norm_topk_prob=self.norm_topk_prob,
-            expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
-            hidden_act_fn=ActFnType.SiLU,
-            router_mm_dtype=nl.bfloat16,
-            is_all_expert=True,
-            skip_router_logits=True,
-            **dynamic_kwargs,
-        )
+        if get_logical_nc_config() == 1:
+            # nkilib moe_block_tkg needs 2 programs for bf16 weights. At LNC-1, run the norm, the
+            # router and the all-expert MoE TKG separately, with the same math.
+            routed_output = self._routed_decode_lnc1(hidden_states, rank_id)
+        else:
+            # Routed experts via TKG kernel
+            routed_output = NF.moe_block_tkg(
+                inp=hidden_states.unsqueeze(0),
+                gamma=(1.0 + self.post_attention_layernorm.weight).unsqueeze(0).to(torch.float32),
+                router_weights=self.router_weight,
+                expert_gate_up_weights=self.gate_up_proj_weight.reshape(
+                    self.num_local_experts,
+                    self.hidden_size,
+                    2,
+                    self.intermediate_size_per_rank,
+                ),
+                expert_down_weights=self.down_proj_weight,
+                rank_id=rank_id,
+                top_k=self.num_experts_per_token,
+                eps=self.rms_norm_eps,
+                router_act_fn=RouterActFnType.SOFTMAX,
+                router_pre_norm=True,
+                norm_topk_prob=self.norm_topk_prob,
+                expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+                hidden_act_fn=ActFnType.SiLU,
+                router_mm_dtype=nl.bfloat16,
+                is_all_expert=True,
+                skip_router_logits=True,
+                **dynamic_kwargs,
+            )
 
         fused_ar = self._use_fused_moe_all_reduce()
         if self.moe_group.world_size > 1 and not fused_ar:

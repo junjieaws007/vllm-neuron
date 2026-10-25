@@ -465,7 +465,7 @@ def _decode_moe_outputs(inputs, layer_idx, world_size, dynamic, extra_env=None):
         hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
         if hasattr(hf_config, "text_config"):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
-        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": world_size})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
         layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
@@ -476,7 +476,7 @@ def _decode_moe_outputs(inputs, layer_idx, world_size, dynamic, extra_env=None):
         return torch.compile(wrapped.to("neuron:0"), fullgraph=True, backend="neuron_libtorch")
 
     outs = []
-    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=world_size)
     try:
         for x in inputs:
             executor.dispatch(x)
@@ -647,7 +647,7 @@ def test_moe_prefill_hybrid_matches_shard_on_block(world_size, layer_idx):
         assert rel < 2e-2, f"[{name}] hybrid vs shard_on_block rel_max {rel:.4f} exceeds 2e-2"
 
 
-@pytest.mark.parametrize("world_size", [64])
+@pytest.mark.parametrize("world_size", [int(os.environ.get("MOE_AB_WORLD_SIZE", "64"))])
 @pytest.mark.parametrize("layer_idx", [0])
 @pytest.mark.usefixtures("dist_cleanup")
 def test_moe_decode_static_ab(world_size, layer_idx):
@@ -657,6 +657,8 @@ def test_moe_decode_static_ab(world_size, layer_idx):
     also checked vs GPU) and random T=64 and T=32, the token counts where the kernel picks a
     T-dependent PE tiling. Set MOE_DECODE_AB_REF to a .pt path: the first run (reference
     kernel) saves its outputs there; a later run (new kernel) loads and compares them.
+    MOE_AB_WORLD_SIZE (default 64) sets the TP/EP degree, so an LNC-1 run (128 ranks,
+    NEURON_LOGICAL_NC_CONFIG=1) can compare against an LNC-2 reference (64 ranks).
     """
     dt = torch.bfloat16
     ref_path = os.environ.get("MOE_DECODE_AB_REF")
