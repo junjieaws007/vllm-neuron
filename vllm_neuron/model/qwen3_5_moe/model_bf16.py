@@ -174,22 +174,41 @@ def apply_rotary_pos_emb(
     return q_embed, k_embed
 
 
-def replicated_shard_loader(
-    base: SafetensorsWeightLoader, num_replicas: int, zero_replicas: bool = False
-) -> SafetensorsWeightLoader:
-    # Ranks r * num_replicas .. (r + 1) * num_replicas - 1 load shard r of base. With zero_replicas,
-    # every rank after the first of a group gets zeros, so a sum over ranks counts the shard once.
+def replicated_shard_loader(base: SafetensorsWeightLoader, num_replicas: int) -> SafetensorsWeightLoader:
+    # Ranks r * num_replicas .. (r + 1) * num_replicas - 1 load shard r of base.
     if num_replicas == 1:
         return base
+    return SafetensorsWeightLoader(transform=lambda slices, rank: base.load(slices, rank // num_replicas))
 
-    def transform(slices: list, rank: int) -> torch.Tensor:
-        shard = base.load(slices, rank // num_replicas)
-        if zero_replicas and rank % num_replicas != 0:
-            return torch.zeros_like(shard)
-        return shard
 
-    return SafetensorsWeightLoader(transform=transform)
+def split_column_loader(cols: int, num_splits: int) -> SafetensorsWeightLoader:
+    # Load columns [i * cols, (i + 1) * cols) of a 1D tensor on rank r, with i = r % num_splits.
+    return SafetensorsWeightLoader(
+        transform=lambda slices, rank: slices[0][(rank % num_splits) * cols:(rank % num_splits + 1) * cols]
+    )
 
+
+_V_SPLIT_GROUPS: dict = {}
+
+
+def _get_v_split_group(tp_group, num_splits: int):
+    # Group of the num_splits consecutive TP ranks that hold one DeltaNet V head with a Dv split.
+    # All ranks build the model in the same order, so the collective group creation matches.
+    if num_splits == 1:
+        return None
+    key = (tp_group.world_size, num_splits)
+    if key not in _V_SPLIT_GROUPS:
+        from vllm_neuron.parallel.neuron_parallel_state import init_model_parallel_group
+
+        ranks = tp_group.ranks
+        groups = [ranks[i:i + num_splits] for i in range(0, len(ranks), num_splits)]
+        _V_SPLIT_GROUPS[key] = init_model_parallel_group(
+            groups,
+            tp_group.local_rank,
+            "gloo",  # as the other Neuron sub-groups (neuron_parallel_state)
+            group_name="qwen35_deltanet_v_split",
+        )
+    return _V_SPLIT_GROUPS[key]
 
 def router_weight_loader(hidden_size: int) -> SafetensorsWeightLoader:
     # Load the checkpoint router weight [E, H] as [H, E]: pad H to hidden_size, then transpose
@@ -354,18 +373,24 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self.conv_dim = self.key_dim * 2 + self.value_dim
 
         # Per-rank dimensions
-        # V heads: divided across ranks. When world_size > num_v_heads (TP128 at LNC1), replicate
-        # each V head on num_v_replicas consecutive ranks. All replicas compute the head, and only
-        # the first replica keeps its out_proj shard (the others hold zeros), so the out_proj
-        # all-reduce sums each head once. This is the same scheme as the attention replicas.
+        # V heads: divided across ranks. When world_size > num_v_heads (TP128 at LNC1), split the
+        # head_v_dim columns of each V head across num_v_splits consecutive ranks. The recurrence,
+        # the conv of the V channels, z and the out_proj input rows are column-local, so each rank
+        # computes only its columns. The gated RMSNorm needs the sum of squares over the full head:
+        # _gated_norm all-reduces it over the ranks of the head (v_split_group).
+        self.head_v_dim_full = self.head_v_dim
         if self.world_size <= self.num_v_heads:
             assert self.num_v_heads % self.world_size == 0, (self.num_v_heads, self.world_size)
             self.num_v_heads_per_rank = self.num_v_heads // self.world_size
-            self.num_v_replicas = 1
+            self.num_v_splits = 1
         else:
             assert self.world_size % self.num_v_heads == 0, (self.num_v_heads, self.world_size)
             self.num_v_heads_per_rank = 1
-            self.num_v_replicas = self.world_size // self.num_v_heads
+            self.num_v_splits = self.world_size // self.num_v_heads
+            assert self.head_v_dim_full % self.num_v_splits == 0, (self.head_v_dim_full, self.num_v_splits)
+            self.head_v_dim = self.head_v_dim_full // self.num_v_splits
+        self.v_split_index = self.tp_group.rank_in_group % self.num_v_splits
+        self.v_split_group = _get_v_split_group(self.tp_group, self.num_v_splits)
         self.value_dim_per_rank = self.num_v_heads_per_rank * self.head_v_dim
 
         # K heads: replicate when world_size > num_k_heads
@@ -418,9 +443,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
     def _setup_weight_loaders(self):
         """Register sharding weight loaders for TP-parallel checkpoint loading."""
-        # One V shard for each group of num_v_replicas ranks.
-        tp = self.world_size // self.num_v_replicas
-        rep_v = self.num_v_replicas
+        tp = self.world_size
+        # Per-head parameters (in_proj_a/b, dt_bias, A_log): the num_v_splits ranks of a head load
+        # the same head.
+        rep_v = self.num_v_splits
+        tp_heads = self.world_size // rep_v
         # Column-parallel projections: checkpoint [out, in], param [out/TP, in] → shard dim=0
         # in_proj_qkv: Q and K replicated across ranks sharing same K head, V sharded
         set_weight_loader(
@@ -430,35 +457,28 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 num_k_heads=self.num_k_heads,
                 head_k_dim=self.head_k_dim,
                 value_dim_per_rank=self.value_dim_per_rank,
-                num_v_replicas=rep_v,
             ),
         )
         set_weight_loader(
             self.in_proj_z.weight,
-            replicated_shard_loader(
-                sharding_weight_loader(shard_dim=0, shard_size=self.value_dim_per_rank, num_shards=tp), rep_v
-            ),
+            sharding_weight_loader(shard_dim=0, shard_size=self.value_dim_per_rank, num_shards=tp),
         )
         set_weight_loader(
             self.in_proj_b.weight,
             replicated_shard_loader(
-                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp_heads), rep_v
             ),
         )
         set_weight_loader(
             self.in_proj_a.weight,
             replicated_shard_loader(
-                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp_heads), rep_v
             ),
         )
-        # Row-parallel output: checkpoint [hidden, value_dim], param [hidden, value_dim/TP] → shard dim=1.
-        # V replicas after the first get zeros.
+        # Row-parallel output: checkpoint [hidden, value_dim], param [hidden, value_dim/TP] → shard dim=1
         set_weight_loader(
             self.out_proj.weight,
-            replicated_shard_loader(
-                sharding_weight_loader(shard_dim=1, shard_size=self.value_dim_per_rank, num_shards=tp), rep_v,
-                zero_replicas=True,
-            ),
+            sharding_weight_loader(shard_dim=1, shard_size=self.value_dim_per_rank, num_shards=tp),
         )
         # Conv1d weight: same replication logic as in_proj_qkv
         set_weight_loader(
@@ -468,22 +488,43 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 num_k_heads=self.num_k_heads,
                 head_k_dim=self.head_k_dim,
                 value_dim_per_rank=self.value_dim_per_rank,
-                num_v_replicas=rep_v,
             ),
         )
         # 1D parameters: checkpoint [num_v_heads], param [num_v_heads/TP] → shard dim=0
         set_weight_loader(
             self.dt_bias,
             replicated_shard_loader(
-                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp_heads), rep_v
             ),
         )
         set_weight_loader(
             self.A_log,
             replicated_shard_loader(
-                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp_heads), rep_v
             ),
         )
+        # Gated-norm weight [head_v_dim], shared by all heads: with a Dv split, this rank's columns.
+        if rep_v > 1:
+            set_weight_loader(self.norm.weight, split_column_loader(self.head_v_dim, rep_v))
+
+    def _gated_norm(
+        self, hidden_states: torch.Tensor, gate: torch.Tensor, local_sumsq: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        # Qwen3_5MoeRMSNormGated over the full V head. With a Dv split this rank holds head_v_dim of
+        # the head's head_v_dim_full columns: all-reduce the sum of squares over v_split_group, then
+        # apply the same ops as Qwen3_5MoeRMSNormGated.forward. local_sumsq (from the decode kernel)
+        # is the sum over this rank's columns of fp32(hidden_states)^2.
+        if self.num_v_splits == 1:
+            return self.norm(hidden_states, gate)
+        input_dtype = hidden_states.dtype
+        hs = hidden_states.to(torch.float32)
+        if local_sumsq is None:
+            local_sumsq = hs.pow(2).sum(-1, keepdim=True)
+        sumsq = self.v_split_group.all_reduce(local_sumsq)
+        hs = hs * torch.rsqrt(sumsq / self.head_v_dim_full + self.norm.variance_epsilon)
+        hs = self.norm.weight * hs.to(input_dtype)
+        hs = hs.float() * torch.nn.functional.silu(gate.float())
+        return hs.to(input_dtype)
 
     def _init_states(self, batch_size: int, device: torch.device, dtype: torch.dtype):
         """Initialize decode states if not already set for this batch size."""
@@ -651,7 +692,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             torch.save(z_flat[:, 0].clone(), os.path.join(_DEBUG_DIR, "norm_input_gate.pt"))
         normed = []
         for h in range(self.num_v_heads_per_rank):
-            normed.append(self.norm(out[:, h], z_flat[:, h]))
+            normed.append(self._gated_norm(out[:, h], z_flat[:, h]))
         out = torch.stack(normed, dim=1).reshape(B, T, self.value_dim_per_rank)
 
         _dbg("after_norm", out, _rank)
@@ -746,7 +787,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # Gated output norm
         normed = []
         for h in range(self.num_v_heads_per_rank):
-            normed.append(self.norm(out[:, h], z[:, h]))
+            normed.append(self._gated_norm(out[:, h], z[:, h]))
         out = torch.stack(normed, dim=1).reshape(N, 1, self.value_dim_per_rank)
 
         out = self.out_proj(out.float())
@@ -783,10 +824,16 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         A = -self.A_log.float().exp()
         gate_params = torch.stack([A[0], self.dt_bias.float()[0]]).reshape(1, 2)
         ab = torch.cat([a.reshape(N, 1), b.reshape(N, 1)], dim=1)
-        o, conv_new, rec_new = wrap_nki(deltanet_decode_kernel)[get_logical_nc_config()](
+        kernel_out = wrap_nki(deltanet_decode_kernel)[get_logical_nc_config()](
             mixed_qkv.reshape(N, self.conv_dim_per_rank), z.reshape(N, Dv), ab, self.conv_state,
             self.recurrent_state.reshape(N, Dk, Dv).float(), self.conv1d.weight.squeeze(1), gate_params,
-            self.norm.weight.reshape(1, Dv))
+            self.norm.weight.reshape(1, Dv), norm_external=self.num_v_splits > 1)
+        if self.num_v_splits > 1:
+            # Dv split: the kernel returns the un-normed o and its local sum of squares.
+            o_raw, conv_new, rec_new, sumsq = kernel_out
+            o = self._gated_norm(o_raw, z.reshape(N, Dv), local_sumsq=sumsq)
+        else:
+            o, conv_new, rec_new = kernel_out
         self.conv_state = conv_new
         self.recurrent_state = rec_new.reshape(N, 1, Dk, Dv)
         if self._decode_slots is not None:

@@ -176,7 +176,6 @@ def deltanet_qkv_weight_loader(
     num_k_heads: int,
     head_k_dim: int,
     value_dim_per_rank: int,
-    num_v_replicas: int = 1,
 ) -> SafetensorsWeightLoader:
     """Load DeltaNet fused QKV projection with K-head replication.
 
@@ -191,14 +190,12 @@ def deltanet_qkv_weight_loader(
         k_full = full[key_dim:key_dim * 2, :]
         v_full = full[key_dim * 2:, :]
 
-        # V shard of this rank: ranks that replicate one V shard load the same slices.
-        v_shard_idx = rank // num_v_replicas
-        num_v_shards = len(v_full) // value_dim_per_rank
-        k_head_idx = v_shard_idx * num_k_heads // num_v_shards
+        num_v_heads = len(v_full) // value_dim_per_rank
+        k_head_idx = rank * num_k_heads // num_v_heads
         q_shard = q_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :]
         k_shard = k_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :]
 
-        v_start = v_shard_idx * value_dim_per_rank
+        v_start = rank * value_dim_per_rank
         v_shard = v_full[v_start:v_start + value_dim_per_rank, :]
 
         return torch.cat([q_shard, k_shard, v_shard], dim=0)
@@ -211,7 +208,6 @@ def deltanet_conv_weight_loader(
     num_k_heads: int,
     head_k_dim: int,
     value_dim_per_rank: int,
-    num_v_replicas: int = 1,
 ) -> SafetensorsWeightLoader:
     """Load DeltaNet conv1d weight with K-head replication.
 
@@ -225,13 +221,12 @@ def deltanet_conv_weight_loader(
         k_full = full[key_dim:key_dim * 2, :, :]
         v_full = full[key_dim * 2:, :, :]
 
-        v_shard_idx = rank // num_v_replicas
-        num_v_shards = len(v_full) // value_dim_per_rank
-        k_head_idx = v_shard_idx * num_k_heads // num_v_shards
+        num_v_heads = len(v_full) // value_dim_per_rank
+        k_head_idx = rank * num_k_heads // num_v_heads
         q_shard = q_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :, :]
         k_shard = k_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :, :]
 
-        v_start = v_shard_idx * value_dim_per_rank
+        v_start = rank * value_dim_per_rank
         v_shard = v_full[v_start:v_start + value_dim_per_rank, :, :]
 
         return torch.cat([q_shard, k_shard, v_shard], dim=0)

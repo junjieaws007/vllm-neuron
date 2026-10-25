@@ -19,6 +19,9 @@ Inputs: qkv [N, 2Dk + Dv] bf16 (in_proj_qkv output), z [N, Dv] bf16, ab [N, 2] b
 conv_state [N, 2Dk + Dv, K - 1] bf16 and rec_state [N, Dk, Dv] fp32 (gathered at the batch's slots), conv_w
 [2Dk + Dv, K] bf16, gate_params [1, 2] fp32 (A, dt_bias), norm_w [1, Dv] bf16.
 Outputs: o [N, Dv] bf16 (gated-normed, before out_proj), conv_state', rec_state' (same shapes as the inputs).
+With norm_external=True (Dv split: this rank holds Dv of the head's columns), the kernel skips the gated norm:
+o is bf16(S^T q) [N, Dv], and a 4th output sumsq [N, 1] fp32 holds sum(fp32(o)^2) over the local columns. The
+caller all-reduces sumsq over the ranks of the head and applies the norm.
 """
 
 import nki
@@ -32,7 +35,7 @@ L2_EPS = 1e-6  # _l2norm eps
 
 
 @nki.jit
-def deltanet_decode_kernel(qkv, z, ab, conv_state, rec_state, conv_w, gate_params, norm_w):
+def deltanet_decode_kernel(qkv, z, ab, conv_state, rec_state, conv_w, gate_params, norm_w, norm_external=False):
     N, CD = qkv.shape
     Dv = z.shape[1]
     Dk = (CD - Dv) // 2
@@ -46,16 +49,15 @@ def deltanet_decode_kernel(qkv, z, ab, conv_state, rec_state, conv_w, gate_param
     o_out = nl.ndarray((N, Dv), dtype=nl.bfloat16, buffer=nl.shared_hbm)
     cs_out = nl.ndarray((N, CD, KS1), dtype=nl.bfloat16, buffer=nl.shared_hbm)
     rs_out = nl.ndarray((N, Dk, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
+    ss_out = nl.ndarray((N, 1), dtype=nl.float32, buffer=nl.shared_hbm) if norm_external else None
     if Np == 0:
-        return o_out, cs_out, rs_out
+        return (o_out, cs_out, rs_out, ss_out) if norm_external else (o_out, cs_out, rs_out)
     rows = slice(r0, r0 + Np)
     f32, bf16 = nl.float32, nl.bfloat16
 
     # ---- Stage A: rows on partitions ----
     qkv_sb = nl.ndarray((Np, CD), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=qkv_sb, src=qkv[rows, :], dge_mode=DGE)
-    z_sb = nl.ndarray((Np, Dv), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=z_sb, src=z[rows, :], dge_mode=DGE)
     ab_sb = nl.ndarray((Np, 2), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=ab_sb, src=ab[rows, :], dge_mode=DGE)
     cs_sb = nl.ndarray((Np, CD * KS1), dtype=bf16, buffer=nl.sbuf)
@@ -65,8 +67,11 @@ def deltanet_decode_kernel(qkv, z, ab, conv_state, rec_state, conv_w, gate_param
                   dge_mode=DGE)
     gp_sb = nl.ndarray((Np, 2), dtype=f32, buffer=nl.sbuf)
     nisa.dma_copy(dst=gp_sb, src=gate_params.ap(pattern=[[0, Np], [1, 2]], offset=0), dge_mode=DGE)
-    nw_sb = nl.ndarray((Np, Dv), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=nw_sb, src=norm_w.ap(pattern=[[0, Np], [1, Dv]], offset=0), dge_mode=DGE)
+    if not norm_external:  # z and the norm weight are read only by the gated norm (Stage C)
+        z_sb = nl.ndarray((Np, Dv), dtype=bf16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=z_sb, src=z[rows, :], dge_mode=DGE)
+        nw_sb = nl.ndarray((Np, Dv), dtype=bf16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=nw_sb, src=norm_w.ap(pattern=[[0, Np], [1, Dv]], offset=0), dge_mode=DGE)
 
     def win(j):  # conv window tap j of every channel: state taps 0..KS-2, then the new qkv
         if j < KS1:
@@ -195,6 +200,10 @@ def deltanet_decode_kernel(qkv, z, ab, conv_state, rec_state, conv_w, gate_param
     nisa.tensor_tensor(dst=sq, data1=hs, data2=hs, op=nl.multiply)
     ss = nl.ndarray((Np, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_reduce(dst=ss, op=nl.add, data=sq, axis=1, keepdims=True)
+    if norm_external:
+        nisa.dma_copy(dst=o_out[rows, :], src=ob, dge_mode=DGE)
+        nisa.dma_copy(dst=ss_out[rows, :], src=ss, dge_mode=DGE)
+        return o_out, cs_out, rs_out, ss_out
     r = nl.ndarray((Np, 1), dtype=f32, buffer=nl.sbuf)
     nisa.activation(dst=r, op=nl.rsqrt, data=ss, scale=1.0 / Dv, bias=NORM_EPS)
     t = nl.ndarray((Np, Dv), dtype=bf16, buffer=nl.sbuf)

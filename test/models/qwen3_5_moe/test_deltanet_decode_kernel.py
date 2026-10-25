@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """deltanet_decode_kernel (LNC2) vs the torch math of Qwen3_5MoeGatedDeltaNet._forward_decode between the input
 projections and out_proj (same lines, same dtypes, CPU). Synthetic inputs at the per-rank shapes of Qwen3.5 at TP64
-(1 key + 1 value head of 128, conv kernel 4), b1 and b128, with random prior states.
+(1 key + 1 value head of 128, conv kernel 4), b1 and b128, with random prior states. The norm_external case uses
+the TP128 (LNC1) Dv split shape: 64 columns of the value head, and the gated norm outside the kernel.
 Remaining differences: hardware activation functions (exp, softplus, sigmoid, SiLU, rsqrt) and fp32 matmul
 summation order. Needs trn3 (or trn2): NEURON_LOGICAL_NC_CONFIG=2.
 
@@ -31,9 +32,13 @@ def _rmsnorm_gated(x, gate, weight, eps=1e-6):
     return hs.to(input_dtype)
 
 
-def reference(qkv, z, ab, conv_state, rec_state, conv_w, A_log, dt_bias, norm_w):
-    """The middle of _forward_decode, copied (num_v_heads_per_rank = num_k_heads_per_rank = 1)."""
+def reference(qkv, z, ab, conv_state, rec_state, conv_w, A_log, dt_bias, norm_w, pre_norm=False):
+    """The middle of _forward_decode, copied (num_v_heads_per_rank = num_k_heads_per_rank = 1).
+
+    With pre_norm, return the output before the gated norm.
+    """
     N = qkv.shape[0]
+    DV = z.shape[1]
     a, b = ab[:, 0:1], ab[:, 1:2]
     mixed_qkv_t = qkv.unsqueeze(-1)
     conv_input = torch.cat([conv_state, mixed_qkv_t], dim=-1)
@@ -56,13 +61,16 @@ def reference(qkv, z, ab, conv_state, rec_state, conv_w, A_log, dt_bias, norm_w)
     delta = (v_f - kv_mem) * b_f.unsqueeze(-1)
     S = S + k_f.unsqueeze(-1) * delta.unsqueeze(-2)
     out = (S * q_f.unsqueeze(-1)).sum(dim=-2).to(qkv.dtype)
+    if pre_norm:
+        return out[:, 0], new_conv_state, S[:, 0]
     out = _rmsnorm_gated(out[:, 0], z, norm_w)
     return out, new_conv_state, S[:, 0]
 
 
-def _inputs(N, seed=0):
+def _inputs(N, seed=0, DV=DV):
     g = torch.Generator().manual_seed(seed)
     bf = torch.bfloat16
+    CD = 2 * DK + DV
     qkv = (torch.randn(N, CD, generator=g)).to(bf)
     z = torch.randn(N, DV, generator=g).to(bf)
     ab = (torch.randn(N, 2, generator=g) * 2).to(bf)
@@ -75,7 +83,7 @@ def _inputs(N, seed=0):
     return qkv, z, ab, conv_state, rec_state, conv_w, A_log, dt_bias, norm_w
 
 
-def _run_kernel(qkv, z, ab, conv_state, rec_state, conv_w, A_log, dt_bias, norm_w):
+def _run_kernel(qkv, z, ab, conv_state, rec_state, conv_w, A_log, dt_bias, norm_w, norm_external=False):
     import neuron_dtypes as dt
     import nki.language as nl
 
@@ -85,7 +93,7 @@ def _run_kernel(qkv, z, ab, conv_state, rec_state, conv_w, A_log, dt_bias, norm_
         return dt.static_cast(t.float().numpy(), nl.bfloat16)
     gate_params = torch.stack([-A_log.float().exp()[0], dt_bias.float()[0]]).reshape(1, 2).numpy()
     outs = deltanet_decode_kernel[2](b(qkv), b(z), b(ab), b(conv_state), rec_state.float().numpy(), b(conv_w),
-                                     gate_params, b(norm_w.reshape(1, DV)))
+                                     gate_params, b(norm_w.reshape(1, -1)), norm_external=norm_external)
     return [torch.from_numpy(np.asarray(o, dtype=np.float32)) for o in outs]
 
 
@@ -103,3 +111,21 @@ def test_deltanet_decode_kernel_matches_reference(N):
           f"conv_state equal {torch.equal(cs, cs_ref.float())}")
     assert torch.equal(cs, cs_ref.float())
     assert r_rs < 1e-4 and r_o < 2e-2 and cos_o > 0.9999
+
+
+@pytest.mark.parametrize("N", [128, 2, 1])
+def test_deltanet_decode_kernel_norm_external(N):
+    """Dv split (TP128): the kernel returns bf16 o before the norm and sum(fp32(o)^2) of its 64 columns."""
+    ins = _inputs(N, DV=DV // 2)
+    o_ref, cs_ref, rs_ref = reference(*ins, pre_norm=True)
+    o, cs, rs, sumsq = _run_kernel(*ins, norm_external=True)
+
+    def rel(a, r):
+        return ((a.double() - r.double()).abs().max() / r.double().abs().max()).item()
+    r_o, r_rs = rel(o, o_ref.float()), rel(rs, rs_ref.float())
+    # The kernel sum of squares must be the one of its own bf16 o (the order that _gated_norm uses).
+    r_ss = rel(sumsq, o.pow(2).sum(-1, keepdim=True))
+    print(f"N={N}: o rel_max {r_o:.3e}; rec_state rel_max {r_rs:.3e}; sumsq rel_max {r_ss:.3e}")
+    assert sumsq.shape == (N, 1)
+    assert torch.equal(cs, cs_ref.float())
+    assert r_rs < 1e-4 and r_o < 2e-2 and r_ss < 1e-5
