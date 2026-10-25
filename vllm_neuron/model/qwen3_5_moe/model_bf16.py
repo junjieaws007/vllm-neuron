@@ -174,6 +174,23 @@ def apply_rotary_pos_emb(
     return q_embed, k_embed
 
 
+def replicated_shard_loader(
+    base: SafetensorsWeightLoader, num_replicas: int, zero_replicas: bool = False
+) -> SafetensorsWeightLoader:
+    # Ranks r * num_replicas .. (r + 1) * num_replicas - 1 load shard r of base. With zero_replicas,
+    # every rank after the first of a group gets zeros, so a sum over ranks counts the shard once.
+    if num_replicas == 1:
+        return base
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        shard = base.load(slices, rank // num_replicas)
+        if zero_replicas and rank % num_replicas != 0:
+            return torch.zeros_like(shard)
+        return shard
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
 def router_weight_loader(hidden_size: int) -> SafetensorsWeightLoader:
     # Load the checkpoint router weight [E, H] as [H, E]: pad H to hidden_size, then transpose
     # once at load time.
@@ -337,9 +354,19 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self.conv_dim = self.key_dim * 2 + self.value_dim
 
         # Per-rank dimensions
-        # V heads: evenly divided across ranks
-        self.value_dim_per_rank = self.value_dim // self.world_size
-        self.num_v_heads_per_rank = self.num_v_heads // self.world_size
+        # V heads: divided across ranks. When world_size > num_v_heads (TP128 at LNC1), replicate
+        # each V head on num_v_replicas consecutive ranks. All replicas compute the head, and only
+        # the first replica keeps its out_proj shard (the others hold zeros), so the out_proj
+        # all-reduce sums each head once. This is the same scheme as the attention replicas.
+        if self.world_size <= self.num_v_heads:
+            assert self.num_v_heads % self.world_size == 0, (self.num_v_heads, self.world_size)
+            self.num_v_heads_per_rank = self.num_v_heads // self.world_size
+            self.num_v_replicas = 1
+        else:
+            assert self.world_size % self.num_v_heads == 0, (self.num_v_heads, self.world_size)
+            self.num_v_heads_per_rank = 1
+            self.num_v_replicas = self.world_size // self.num_v_heads
+        self.value_dim_per_rank = self.num_v_heads_per_rank * self.head_v_dim
 
         # K heads: replicate when world_size > num_k_heads
         if self.world_size <= self.num_k_heads:
@@ -391,7 +418,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
     def _setup_weight_loaders(self):
         """Register sharding weight loaders for TP-parallel checkpoint loading."""
-        tp = self.world_size
+        # One V shard for each group of num_v_replicas ranks.
+        tp = self.world_size // self.num_v_replicas
+        rep_v = self.num_v_replicas
         # Column-parallel projections: checkpoint [out, in], param [out/TP, in] → shard dim=0
         # in_proj_qkv: Q and K replicated across ranks sharing same K head, V sharded
         set_weight_loader(
@@ -401,24 +430,35 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 num_k_heads=self.num_k_heads,
                 head_k_dim=self.head_k_dim,
                 value_dim_per_rank=self.value_dim_per_rank,
+                num_v_replicas=rep_v,
             ),
         )
         set_weight_loader(
             self.in_proj_z.weight,
-            sharding_weight_loader(shard_dim=0, shard_size=self.value_dim_per_rank, num_shards=tp),
+            replicated_shard_loader(
+                sharding_weight_loader(shard_dim=0, shard_size=self.value_dim_per_rank, num_shards=tp), rep_v
+            ),
         )
         set_weight_loader(
             self.in_proj_b.weight,
-            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+            replicated_shard_loader(
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+            ),
         )
         set_weight_loader(
             self.in_proj_a.weight,
-            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+            replicated_shard_loader(
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+            ),
         )
-        # Row-parallel output: checkpoint [hidden, value_dim], param [hidden, value_dim/TP] → shard dim=1
+        # Row-parallel output: checkpoint [hidden, value_dim], param [hidden, value_dim/TP] → shard dim=1.
+        # V replicas after the first get zeros.
         set_weight_loader(
             self.out_proj.weight,
-            sharding_weight_loader(shard_dim=1, shard_size=self.value_dim_per_rank, num_shards=tp),
+            replicated_shard_loader(
+                sharding_weight_loader(shard_dim=1, shard_size=self.value_dim_per_rank, num_shards=tp), rep_v,
+                zero_replicas=True,
+            ),
         )
         # Conv1d weight: same replication logic as in_proj_qkv
         set_weight_loader(
@@ -428,16 +468,21 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 num_k_heads=self.num_k_heads,
                 head_k_dim=self.head_k_dim,
                 value_dim_per_rank=self.value_dim_per_rank,
+                num_v_replicas=rep_v,
             ),
         )
         # 1D parameters: checkpoint [num_v_heads], param [num_v_heads/TP] → shard dim=0
         set_weight_loader(
             self.dt_bias,
-            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+            replicated_shard_loader(
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+            ),
         )
         set_weight_loader(
             self.A_log,
-            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp),
+            replicated_shard_loader(
+                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp), rep_v
+            ),
         )
 
     def _init_states(self, batch_size: int, device: torch.device, dtype: torch.dtype):
