@@ -3,6 +3,7 @@ import torch
 from torch import Tensor
 from typing import Optional, Tuple
 
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.functional.moe.moe_block_tkg_wrapper import (
     moe_block_tkg_wrapper,
 )

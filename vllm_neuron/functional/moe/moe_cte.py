@@ -27,6 +27,7 @@ from nkilib.core.moe.moe_cte.bwmm_shard_on_block_mx import (
     bwmm_shard_on_block_mx as nki_bwmm_shard_on_block_mx_kernel,
 )
 
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron import envs
 from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 from vllm_neuron.utils.hardware_config import get_logical_nc_config

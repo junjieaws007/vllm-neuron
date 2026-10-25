@@ -31,6 +31,7 @@ from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import DeltaNetStateSpec
 from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.neuron_utils import can_run_kernel
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     fused_qkv_weight_loader,
@@ -737,7 +738,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         A = -self.A_log.float().exp()
         gate_params = torch.stack([A[0], self.dt_bias.float()[0]]).reshape(1, 2)
         ab = torch.cat([a.reshape(N, 1), b.reshape(N, 1)], dim=1)
-        o, conv_new, rec_new = wrap_nki(deltanet_decode_kernel)[2](
+        o, conv_new, rec_new = wrap_nki(deltanet_decode_kernel)[get_logical_nc_config()](
             mixed_qkv.reshape(N, self.conv_dim_per_rank), z.reshape(N, Dv), ab, self.conv_state,
             self.recurrent_state.reshape(N, Dk, Dv).float(), self.conv1d.weight.squeeze(1), gate_params,
             self.norm.weight.reshape(1, Dv))
