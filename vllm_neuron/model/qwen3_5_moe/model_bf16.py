@@ -32,6 +32,7 @@ from vllm_neuron.nn.sampler import Sampler
 from vllm_neuron.utils.checkpoints import SafetensorsCheckpoint
 from vllm_neuron.utils.neuron_utils import can_run_kernel
 from vllm_neuron.utils.weight_loader import (
+    SafetensorsWeightLoader,
     fused_qkv_weight_loader,
     last_dim_padding_weight_loader,
     set_weight_loader,
@@ -170,6 +171,15 @@ def apply_rotary_pos_emb(
     q_embed = torch.cat([q_rot, q_pass], dim=-1)
     k_embed = torch.cat([k_rot, k_pass], dim=-1)
     return q_embed, k_embed
+
+
+def router_weight_loader(hidden_size: int) -> SafetensorsWeightLoader:
+    # Load the checkpoint router weight [E, H] as [H, E]: pad H to hidden_size, then transpose
+    # once at load time.
+    padding_loader = last_dim_padding_weight_loader(hidden_size)
+    return SafetensorsWeightLoader(
+        transform=lambda slices, rank: padding_loader.load(slices, rank).T.contiguous()
+    )
 
 
 def decode_rope_tables(
@@ -1182,9 +1192,11 @@ class Qwen3_5MoeExperts(nn.Module):
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
         )
 
-        # Router (replicated on all ranks)
+        # Router (replicated on all ranks). Store it as [H, E], the layout that the router kernels
+        # take. A [E, H] parameter with .T at each call makes XLA transpose 4 MB on the PE in every
+        # decode step of every layer.
         self.router_weight = nn.Parameter(
-            torch.empty(self.total_num_experts, self.hidden_size, dtype=torch.bfloat16)
+            torch.empty(self.hidden_size, self.total_num_experts, dtype=torch.bfloat16)
         )
 
         # Routed expert weights
@@ -1227,9 +1239,7 @@ class Qwen3_5MoeExperts(nn.Module):
         self._setup_weight_loaders()
 
     def _setup_weight_loaders(self):
-        set_weight_loader(
-            self.router_weight, last_dim_padding_weight_loader(self.hidden_size)
-        )
+        set_weight_loader(self.router_weight, router_weight_loader(self.hidden_size))
         set_weight_loader(
             self.post_attention_layernorm.weight,
             last_dim_padding_weight_loader(self.hidden_size),
@@ -1360,7 +1370,7 @@ class Qwen3_5MoeExperts(nn.Module):
         routed_output = NF.moe_block_tkg(
             inp=hidden_states.unsqueeze(0),
             gamma=(1.0 + self.post_attention_layernorm.weight).unsqueeze(0).to(torch.float32),
-            router_weights=self.router_weight.T,
+            router_weights=self.router_weight,
             expert_gate_up_weights=self.gate_up_proj_weight.reshape(
                 self.num_local_experts,
                 self.hidden_size,
@@ -1414,7 +1424,7 @@ class Qwen3_5MoeExperts(nn.Module):
         _want_router_dbg = getattr(self, "_router_logits_debug", None) is not None
         _router_out = NF.router(
             hidden_states=hidden_states,
-            router_weights=self.router_weight.T,
+            router_weights=self.router_weight,
             top_k=self.num_experts_per_token,
             activation="softmax",
             return_logits=_want_router_dbg,
