@@ -817,14 +817,17 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         at the batch's slots and out_proj + all-reduce stay as in _forward_decode."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .deltanet_decode import deltanet_decode_kernel
+        from .deltanet_decode import deltanet_decode_kernel, deltanet_decode_kernel_v2
 
+        # LNC-1 runs all rows in one program: v2 (recurrence on the Vector engine, rows on partitions) is faster
+        # there. At LNC-2 each program has half the rows on 64 partitions, and v1 (PE) is faster.
+        kernel = deltanet_decode_kernel_v2 if get_logical_nc_config() == 1 else deltanet_decode_kernel
         assert self.num_v_heads_per_rank == 1 and self.num_k_heads_per_rank == 1, "kernel: one k and one v head/rank"
         Dk, Dv = self.head_k_dim, self.head_v_dim
         A = -self.A_log.float().exp()
         gate_params = torch.stack([A[0], self.dt_bias.float()[0]]).reshape(1, 2)
         ab = torch.cat([a.reshape(N, 1), b.reshape(N, 1)], dim=1)
-        kernel_out = wrap_nki(deltanet_decode_kernel)[get_logical_nc_config()](
+        kernel_out = wrap_nki(kernel)[get_logical_nc_config()](
             mixed_qkv.reshape(N, self.conv_dim_per_rank), z.reshape(N, Dv), ab, self.conv_state,
             self.recurrent_state.reshape(N, Dk, Dv).float(), self.conv1d.weight.squeeze(1), gate_params,
             self.norm.weight.reshape(1, Dv), norm_external=self.num_v_splits > 1)
