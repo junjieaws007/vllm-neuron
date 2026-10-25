@@ -566,7 +566,7 @@ def _prefill_moe_outputs(cases, layer_idx, world_size, hybrid, extra_env=None):
         hf_config = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
         if hasattr(hf_config, "text_config"):
             hf_config.text_config.num_hidden_layers = layer_idx + 1
-        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": 64})
+        neuron_config = NeuronConfig.from_dict({"quantization": "bf16", "ep_degree": world_size})
         config = Qwen3_5MoeConfig.from_configs(hf_config, neuron_config)
         layer = Qwen3_5MoeDecoderLayer(config, layer_idx=layer_idx).to(dt).eval()
         _load_moe_weights(layer, rank=rank, layer_idx=layer_idx)
@@ -574,7 +574,7 @@ def _prefill_moe_outputs(cases, layer_idx, world_size, hybrid, extra_env=None):
                              backend="neuron_libtorch")
 
     outs = []
-    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=64)
+    executor = MPExecutor(world_size=world_size, model_load=model_load, ep_degree=world_size)
     try:
         for hidden, positions in cases:
             executor.dispatch(hidden, positions)
@@ -854,3 +854,41 @@ def test_moe_decode_teacher_forced_vs_gpu(world_size):
                 fl = (gd - g).norm(dim=-1) / g.norm(dim=-1).clamp(min=1e-6)
                 line += f" | GPU floor (decode vs parallel): mean={fl.mean():.4f} max={fl.max():.4f}"
             print(line, flush=True)
+
+
+@pytest.mark.parametrize("world_size", [int(os.environ.get("MOE_AB_WORLD_SIZE", "64"))])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_prefill_lnc_ab(world_size):
+    """Prefill MoE (moe_cte shard_on_block) on layer 0 at LNC-2 (64 ranks) vs LNC-1 (128 ranks).
+
+    Set MOE_PREFILL_AB_REF to a .pt path. The first run saves its outputs there, and a later run
+    (another MOE_AB_WORLD_SIZE / NEURON_LOGICAL_NC_CONFIG) compares. Cases: the b128 benchmark shape
+    (128 rows x T_pad 64, 10-30 real tokens) and one dense row of 256 tokens.
+    """
+    ref_path = os.environ.get("MOE_PREFILL_AB_REF")
+    if not ref_path:
+        pytest.skip("MOE_PREFILL_AB_REF not set")
+    H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
+    gen = torch.Generator().manual_seed(1234)
+    specs = [("short_128x64", torch.randint(10, 31, (128,), generator=gen).tolist(), 64),
+             ("dense_1x256", [256], 256)]
+    cases = [_prefill_case(lens, t_pad, H, gen) for _, lens, t_pad in specs]
+    outs = _prefill_moe_outputs(cases, 0, world_size, hybrid=False)
+    named = {}
+    for (name, lens, t_pad), o in zip(specs, outs):
+        real = torch.zeros(len(lens), t_pad, dtype=torch.bool)
+        for b, k in enumerate(lens):
+            real[b, :k] = True
+        named[name] = o[real.reshape(-1)]
+    if not os.path.exists(ref_path):
+        torch.save(named, ref_path)
+        print(f"\n  [AB prefill] saved reference outputs to {ref_path}", flush=True)
+    ref = torch.load(ref_path)
+    for name, o in named.items():
+        r = ref[name]
+        diff = (o - r).abs()
+        rel = (diff.max() / r.abs().max()).item()
+        print(f"\n  [AB prefill {name}] world {world_size} vs reference: rel_max={rel:.6f} "
+              f"mean={diff.mean():.7f}", flush=True)
+        assert rel < 2e-2, f"[{name}] rel_max {rel:.4f} exceeds 2e-2"
