@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS: bool = True
     VLLM_NEURON_BACKEND_QWEN35_BF16_MOE_BLOCK: bool = True
     VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
     # composers are the only sequence-parallel decode path, so a refused shape
@@ -520,6 +521,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduling (the forward assembles the input_ids from the previous step's device future). Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER")) is True
+    ),
+    # Qwen3.5 GatedDeltaNet decode at LNC-1: gather the batch's states from the slot caches and write them back
+    # in-kernel (deltanet_decode_kernel_v3) instead of XLA index_select / index_copy_. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3")) is True
     ),
     "VLLM_NEURON_QWEN3_INTREE_MLP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INTREE_MLP")) is not False

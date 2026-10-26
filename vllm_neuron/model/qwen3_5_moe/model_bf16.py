@@ -739,7 +739,12 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # the externally-bound cache is what carries prefill's state into decode. The kernel path
         # keeps the gathered state in locals: a tensor assigned to a module attribute in the
         # compiled graph becomes one more graph output, which each rank allocates on every step.
-        if state_slots is not None and getattr(self, "conv_state_cache", None) is not None:
+        has_cache = state_slots is not None and getattr(self, "conv_state_cache", None) is not None
+        if has_cache and self._use_deltanet_decode_v3(hidden_states, N):
+            # v3 gathers and scatters the states at the slots itself
+            slots = state_slots[:N].to(torch.long)
+            conv_state = rec_state = None
+        elif has_cache:
             slots = state_slots[:N].to(torch.long)
             conv_state = self.conv_state_cache.index_select(0, slots).to(hidden_states.dtype)
             rec_state = self.recurrent_state_cache.index_select(0, slots)
@@ -754,6 +759,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states).reshape(N, self.num_v_heads_per_rank)
         a = self.in_proj_a(hidden_states).reshape(N, self.num_v_heads_per_rank)
 
+        if slots is not None and conv_state is None:
+            return self._forward_decode_kernel_v3(mixed_qkv, z, b, a, N, B, T, slots)
         if self._can_use_nki_deltanet_decode(mixed_qkv, N):
             return self._forward_decode_kernel(mixed_qkv, z, b, a, N, B, T, conv_state, rec_state, slots)
         self._decode_slots, self.conv_state, self.recurrent_state = slots, conv_state, rec_state
@@ -837,6 +844,45 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             and self.head_v_dim <= 128
             and num_rows <= 128
         )
+
+    def _use_deltanet_decode_v3(self, x: torch.Tensor, num_rows: int) -> bool:
+        # deltanet_decode_kernel_v3: one program (LNC-1), and the shapes of the v1/v2 kernels.
+        return (
+            envs.VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3
+            and get_logical_nc_config() == 1
+            and self._can_use_nki_deltanet_decode(x, num_rows)
+        )
+
+    def _forward_decode_kernel_v3(self, mixed_qkv, z, b, a, N, B, T, slots):
+        """VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3: _forward_decode_kernel with the slot-cache gather and
+        scatter inside the kernel (deltanet_decode_kernel_v3 updates conv_state_cache / recurrent_state_cache in
+        place; a pad row, slot PAD_SLOT_ID, reads zeros and is not written)."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .deltanet_decode import deltanet_decode_kernel_v3
+
+        Dv = self.head_v_dim
+        A = -self.A_log.float().exp()
+        gate_params = torch.stack([A[0], self.dt_bias.float()[0]]).reshape(1, 2)
+        ab = torch.cat([a.reshape(N, 1), b.reshape(N, 1)], dim=1)
+        assert self.conv_state_cache.dtype == torch.bfloat16 and self.recurrent_state_cache.dtype == torch.float32, \
+            "deltanet_decode_kernel_v3: bf16 conv cache, fp32 recurrent cache"
+        n_slots = self.conv_state_cache.shape[0]
+        slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_slots)).to(torch.int32).reshape(N, 1)
+        kernel_out = wrap_nki(deltanet_decode_kernel_v3)[1](
+            mixed_qkv.reshape(N, self.conv_dim_per_rank), z.reshape(N, Dv), ab, self.conv_state_cache,
+            self.recurrent_state_cache, slots_k, self.conv1d.weight.squeeze(1), gate_params,
+            self.norm.weight.reshape(1, Dv), norm_external=self.num_v_splits > 1)
+        if self.num_v_splits > 1:
+            o = self._gated_norm(kernel_out[0], z.reshape(N, Dv), local_sumsq=kernel_out[3])
+        else:
+            o = kernel_out[0]
+        out = self.out_proj(o.reshape(N, 1, self.value_dim_per_rank).float())
+        if self.world_size > 1:
+            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
+        else:
+            out = out.to(torch.bfloat16)
+        return out.reshape(B, T, -1)
 
     def _forward_decode_kernel(self, mixed_qkv, z, b, a, N, B, T, conv_state, rec_state, slots):
         """VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL (on by default): conv update, gates, l2norm, recurrent step and gated norm of
