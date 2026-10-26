@@ -83,15 +83,18 @@ def _load_layer_weights_idx(layer, rank, layer_idx, skip_attn=False):
         ]
         if all(k in weight_map for k in qkv_keys):
             obj = layer.self_attn
-            param = getattr(obj, "qkv_proj_weight", None)
-            if param is not None:
+            # qkv_weight and gate_weight are both split from the fused q/k/v checkpoint tensors
+            for name in ("qkv_weight", "gate_weight"):
+                param = getattr(obj, name, None)
+                if param is None:
+                    continue
                 slices = []
                 for k in qkv_keys:
                     fp = os.path.join(MODEL_PATH, weight_map[k])
                     with safe_open(fp, framework="pt", device="cpu") as f:
                         slices.append(f.get_slice(k))
                 loader = get_weight_loader(param)
-                state_dict["self_attn.qkv_proj_weight"] = loader.load(slices, rank)
+                state_dict[f"self_attn.{name}"] = loader.load(slices, rank)
 
     moe_mappings = {
         "mlp.experts.gate_up_proj_weight": "mlp.experts.gate_up_proj",
@@ -309,15 +312,8 @@ class Decode4LayerWrapper(nn.Module):
 
                 # QKV weights
                 X = hidden_normed.view(B, S_decode, attn.hidden_size)
-                q_size = attn.num_attention_heads_per_rank * attn.head_dim
-                W_full = attn.qkv_proj_weight
-                W_q_gate = W_full[:, :q_size * 2]
-                W_kv = W_full[:, q_size * 2:]
-                W_q_gate_reshaped = W_q_gate.view(attn.hidden_size, attn.num_attention_heads_per_rank, attn.head_dim * 2)
-                W_q_only = W_q_gate_reshaped[:, :, :attn.head_dim].reshape(attn.hidden_size, q_size)
-                W_gate = W_q_gate_reshaped[:, :, attn.head_dim:].reshape(attn.hidden_size, q_size)
-                gate = torch.sigmoid((X @ W_gate).reshape(B * S_decode, -1))
-                W_qkv_no_gate = torch.cat([W_q_only, W_kv], dim=1)
+                gate = torch.sigmoid((X @ attn.gate_weight).reshape(B * S_decode, -1))
+                W_qkv_no_gate = attn.qkv_weight
 
                 W_q_norm = (1.0 + attn.q_layernorm.weight).view(attn.head_dim, 1)
                 W_k_norm = (1.0 + attn.k_layernorm.weight).view(attn.head_dim, 1)

@@ -312,15 +312,18 @@ def _load_layer_weights_idx(layer, rank, layer_idx, skip_attn=False):
         ]
         if all(k in weight_map for k in qkv_keys):
             obj = layer.self_attn
-            param = getattr(obj, "qkv_proj_weight", None)
-            if param is not None:
+            # qkv_weight and gate_weight are both split from the fused q/k/v checkpoint tensors
+            for name in ("qkv_weight", "gate_weight"):
+                param = getattr(obj, name, None)
+                if param is None:
+                    continue
                 slices = []
                 for k in qkv_keys:
                     fp = os.path.join(MODEL_PATH, weight_map[k])
                     with safe_open(fp, framework="pt", device="cpu") as f:
                         slices.append(f.get_slice(k))
                 loader = get_weight_loader(param)
-                state_dict["self_attn.qkv_proj_weight"] = loader.load(slices, rank)
+                state_dict[f"self_attn.{name}"] = loader.load(slices, rank)
 
     moe_mappings = {
         "mlp.experts.gate_up_proj_weight": "mlp.experts.gate_up_proj",

@@ -188,6 +188,24 @@ def split_column_loader(cols: int, num_splits: int) -> SafetensorsWeightLoader:
     )
 
 
+def split_qkv_gate_loader(
+    base: SafetensorsWeightLoader, heads_per_rank: int, head_dim: int, part: str
+) -> SafetensorsWeightLoader:
+    # base loads this rank's fused [H, Q | K | V] with Q = [query | gate] per head (the HF q_proj layout).
+    # part "qkv" gives the contiguous [H, query | K | V] (the decode kernel's W_qkv), "gate" the [H, gate].
+    # The two parameters together hold the same bytes as the fused one.
+    q_size = heads_per_rank * head_dim
+
+    def transform(slices: list, rank: int) -> torch.Tensor:
+        full = base.load(slices, rank)
+        qg = full[:, :2 * q_size].reshape(full.shape[0], heads_per_rank, 2, head_dim)
+        if part == "gate":
+            return qg[:, :, 1, :].reshape(full.shape[0], q_size).contiguous()
+        return torch.cat([qg[:, :, 0, :].reshape(full.shape[0], q_size), full[:, 2 * q_size:]], dim=1).contiguous()
+
+    return SafetensorsWeightLoader(transform=transform)
+
+
 def modulo_shard_loader(base: SafetensorsWeightLoader, num_shards: int) -> SafetensorsWeightLoader:
     # Rank r loads shard r % num_shards of base: the attention replica groups hold the same heads.
     return SafetensorsWeightLoader(transform=lambda slices, rank: base.load(slices, rank % num_shards))
@@ -924,13 +942,18 @@ class Qwen3_5MoeAttention(nn.Module):
         kv_size = self.num_key_value_heads_per_rank * self.head_dim
         # Q projection is doubled: first half = query, second half = output gate
         q_gate_size = q_size * 2
-        qkv_size = q_gate_size + 2 * kv_size
         o_proj_in_features = (
             self.num_attention_heads * self.head_dim
         ) // self.attn_tp_size
 
-        self.qkv_proj_weight = nn.Parameter(
-            torch.empty(self.hidden_size, qkv_size, dtype=self.dtype)
+        # The checkpoint q_proj holds [query | gate] per head. The loaders split it at load time into
+        # qkv_weight [H, query | K | V] (the decode kernel's W_qkv) and gate_weight [H, gate], so no step
+        # copies a strided weight slice (the gate slice cost 119 us of GpSimd DMA per layer on trn2).
+        self.qkv_weight = nn.Parameter(
+            torch.empty(self.hidden_size, q_size + 2 * kv_size, dtype=self.dtype)
+        )
+        self.gate_weight = nn.Parameter(
+            torch.empty(self.hidden_size, q_size, dtype=self.dtype)
         )
         self.o_proj_weight = nn.Parameter(
             torch.empty(o_proj_in_features, self.hidden_size, dtype=self.dtype)
@@ -946,7 +969,7 @@ class Qwen3_5MoeAttention(nn.Module):
         self.q_size = q_size
         self.q_gate_size = q_gate_size
         self.kv_size = kv_size
-        self.qkv_split_indices = [q_gate_size, q_gate_size + kv_size]
+        self.qkv_split_indices = [q_size, q_size + kv_size]
 
         self.k_cache = None
         self.v_cache = None
@@ -972,7 +995,9 @@ class Qwen3_5MoeAttention(nn.Module):
         if self.num_attn_row_groups > 1:
             qkv_loader = modulo_shard_loader(qkv_loader, self.attn_tp_size)
             o_loader = modulo_shard_loader(o_loader, self.attn_tp_size)
-        set_weight_loader(self.qkv_proj_weight, qkv_loader)
+        hpr, d = self.num_attention_heads_per_rank, self.head_dim
+        set_weight_loader(self.qkv_weight, split_qkv_gate_loader(qkv_loader, hpr, d, "qkv"))
+        set_weight_loader(self.gate_weight, split_qkv_gate_loader(qkv_loader, hpr, d, "gate"))
         set_weight_loader(self.o_proj_weight, o_loader)
 
     def _write_kv_cache(
@@ -1042,15 +1067,13 @@ class Qwen3_5MoeAttention(nn.Module):
 
         qkv = NF.qkv_proj(
             hidden=hidden_states.unsqueeze(0),
-            qkv_weights=self.qkv_proj_weight,
+            qkv_weights=self.qkv_weight,
         ).squeeze(0)
 
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
+        gate = hidden_states @ self.gate_weight  # [T, num_heads_per_rank * head_dim]
 
-        # Split Q into query + gate (HF stores them interleaved in q_proj)
-        q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim * 2)
-        q, gate = q[..., :self.head_dim], q[..., self.head_dim:]
-        gate = gate.reshape(tokens, -1)  # [T, num_heads_per_rank * head_dim]
+        q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim)
         q = q.transpose(0, 1)  # [H, T, D]
         k = k.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(0, 1)
         v = v.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(0, 1)
@@ -1225,7 +1248,7 @@ class Qwen3_5MoeAttention(nn.Module):
             # write depend on the kernel output, so it runs after the kernel reads the cache. Without it,
             # XLA copies the full K/V cache to keep the kernel's read of the old values (60L TPOT +35 ms).
             order_after_kernel = (output_g.reshape(-1)[:1] * 0).to(hidden_states.dtype)
-            kv = (hidden_states + order_after_kernel) @ self.qkv_proj_weight[:, self.q_size * 2:]
+            kv = ((hidden_states + order_after_kernel) @ self.qkv_weight)[:, self.q_size:]
             k, v = torch.tensor_split(kv, [self.kv_size], dim=-1)
             k = self.k_layernorm(k.view(tokens, nkh, self.head_dim).transpose(0, 1))
             v = v.view(tokens, nkh, self.head_dim).transpose(0, 1)
@@ -1275,29 +1298,9 @@ class Qwen3_5MoeAttention(nn.Module):
         W_q_norm = (1.0 + self.q_layernorm.weight).view(self.head_dim, 1)
         W_k_norm = (1.0 + self.k_layernorm.weight).view(self.head_dim, 1)
 
-        # Split fused QKV weight into Q-only, gate, K, V for decode
-        # qkv_proj_weight shape: [H, q_gate_size + 2*kv_size]
-        # q_gate portion: [H, 2*q_size] where q_size = num_heads_per_rank * head_dim
-        q_size = self.q_size
-        W_full = self.qkv_proj_weight  # [H, 2*q_size + 2*kv_size]
-
-        # Extract gate weight and build Q+KV weight for kernel
-        # Layout: [Q_query | Q_gate | K | V] — interleaved per head
-        # HF stores q_proj as [num_heads, head_dim*2] so first head_dim is query, second is gate
-        # After fused_qkv_weight_loader: layout is [Q(all heads query+gate) | K | V]
-        W_q_gate = W_full[:, :q_size * 2]  # [H, 2*q_size]
-        W_kv = W_full[:, q_size * 2:]       # [H, 2*kv_size]
-
-        # Split Q into query and gate weights per head
-        W_q_gate_reshaped = W_q_gate.view(self.hidden_size, self.num_attention_heads_per_rank, self.head_dim * 2)
-        W_q_only = W_q_gate_reshaped[:, :, :self.head_dim].reshape(self.hidden_size, q_size)
-        W_gate = W_q_gate_reshaped[:, :, self.head_dim:].reshape(self.hidden_size, q_size)
-
         # Compute gate: [B, S, H] @ [H, q_size] -> [B, S, q_size]
-        gate = torch.sigmoid((X @ W_gate).reshape(B * S_decode, -1))
-
-        # Build kernel-compatible W_qkv: [H, q_size + 2*kv_size]
-        W_qkv_no_gate = torch.cat([W_q_only, W_kv], dim=1)
+        gate = torch.sigmoid((X @ self.gate_weight).reshape(B * S_decode, -1))
+        W_qkv_no_gate = self.qkv_weight  # [H, q_size + 2*kv_size]
 
         # Run attention kernel without O projection
         output, K_new, V_new = NF.attention_decode(
@@ -2346,11 +2349,12 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 # rank % attn_tp_size).
                 row_groups = self.model.layers[layer_id].self_attn.num_attn_row_groups
                 if not is_attn_replica or row_groups > 1:
-                    mappings[f"{layer_prefix}.self_attn.qkv_proj_weight"] = [
-                        f"{ckpt_prefix}.self_attn.q_proj.weight",
-                        f"{ckpt_prefix}.self_attn.k_proj.weight",
-                        f"{ckpt_prefix}.self_attn.v_proj.weight",
-                    ]
+                    for name in ("qkv_weight", "gate_weight"):  # both split from the fused q/k/v
+                        mappings[f"{layer_prefix}.self_attn.{name}"] = [
+                            f"{ckpt_prefix}.self_attn.q_proj.weight",
+                            f"{ckpt_prefix}.self_attn.k_proj.weight",
+                            f"{ckpt_prefix}.self_attn.v_proj.weight",
+                        ]
                     mappings[f"{layer_prefix}.self_attn.o_proj_weight"] = (
                         f"{ckpt_prefix}.self_attn.o_proj.weight"
                     )
@@ -2364,7 +2368,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                     # Replica ranks: zero out attention weights to avoid NaN from uninitialized memory
                     layer_obj = self.model.layers[layer_id]
                     with torch.no_grad():
-                        layer_obj.self_attn.qkv_proj_weight.zero_()
+                        layer_obj.self_attn.qkv_weight.zero_()
+                        layer_obj.self_attn.gate_weight.zero_()
                         layer_obj.self_attn.o_proj_weight.zero_()
                         layer_obj.self_attn.q_layernorm.weight.zero_()
                         layer_obj.self_attn.k_layernorm.weight.zero_()

@@ -38,10 +38,11 @@ def _attention(rank, groups):
     at.num_kv_replicas = ATTN_TP // 2
     at.q_size, at.kv_size = NH_PR * D, NKH * D
     at.q_gate_size = 2 * at.q_size
-    at.qkv_split_indices = [at.q_gate_size, at.q_gate_size + at.kv_size]
+    at.qkv_split_indices = [at.q_size, at.q_size + at.kv_size]
     at.attn_group = _Identity()
     torch.manual_seed(7)  # same weights on every rank of one head shard
-    at.qkv_proj_weight = nn.Parameter(torch.randn(H, at.q_gate_size + 2 * at.kv_size))
+    at.qkv_weight = nn.Parameter(torch.randn(H, at.q_size + 2 * at.kv_size))
+    at.gate_weight = nn.Parameter(torch.randn(H, at.q_size))
     at.o_proj_weight = nn.Parameter(torch.randn(NH_PR * D, H))
     at.k_layernorm = Qwen3_5MoeRMSNorm(D, 1e-6, torch.float32)
     at.q_layernorm = Qwen3_5MoeRMSNorm(D, 1e-6, torch.float32)
