@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Defaults of the Qwen3.5 decode switches in envs.py (CPU).
 
-The fused DeltaNet decode kernel and the decode-only fused fp32 MoE all-reduce are on by
-default. "0" turns each one off.
+The fused DeltaNet decode kernel, the decode-only fused fp32 MoE all-reduce and the LNC-1
+decode attention row groups are on by default. "0" turns each one off.
 
 Run:
     pytest test/models/qwen3_5_moe/test_qwen35_env_defaults.py -v
@@ -14,6 +14,7 @@ from vllm_neuron import envs
 DEFAULT_ON = [
     "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL",
     "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR",
+    "VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS",
 ]
 
 

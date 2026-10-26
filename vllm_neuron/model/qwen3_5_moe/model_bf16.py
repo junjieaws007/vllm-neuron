@@ -188,6 +188,11 @@ def split_column_loader(cols: int, num_splits: int) -> SafetensorsWeightLoader:
     )
 
 
+def modulo_shard_loader(base: SafetensorsWeightLoader, num_shards: int) -> SafetensorsWeightLoader:
+    # Rank r loads shard r % num_shards of base: the attention replica groups hold the same heads.
+    return SafetensorsWeightLoader(transform=lambda slices, rank: base.load(slices, rank % num_shards))
+
+
 _V_SPLIT_GROUPS: dict = {}
 
 
@@ -891,6 +896,15 @@ class Qwen3_5MoeAttention(nn.Module):
         else:
             self.attn_group = self.tp_group
             self.is_replica = False
+        # Decode row groups (LNC-1 with replicas): the world_size // attn_tp_size replica groups
+        # load the real weights, and each group runs the decode attention for its own slice of the
+        # rows (forward_decode). With one group, the replicas hold zero weights.
+        self.num_attn_row_groups = (
+            self.world_size // self.attn_tp_size
+            if self.world_size > self.attn_tp_size and get_logical_nc_config() == 1
+            and envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS
+            else 1
+        )
 
         self.num_attention_heads_per_rank = self.num_attention_heads // self.attn_tp_size
         if self.attn_tp_size >= self.num_key_value_heads:
@@ -940,27 +954,26 @@ class Qwen3_5MoeAttention(nn.Module):
         self._setup_weight_loaders()
 
     def _setup_weight_loaders(self):
-        set_weight_loader(
-            self.qkv_proj_weight,
-            fused_qkv_weight_loader(
-                q_size=self.q_gate_size,
-                kv_size=self.kv_size,
-                shard_dim=1,
-                num_shards=self.attn_tp_size,
-                is_storage_transposed=True,
-                num_kv_replicas=self.num_kv_replicas,
-            ),
+        qkv_loader = fused_qkv_weight_loader(
+            q_size=self.q_gate_size,
+            kv_size=self.kv_size,
+            shard_dim=1,
+            num_shards=self.attn_tp_size,
+            is_storage_transposed=True,
+            num_kv_replicas=self.num_kv_replicas,
         )
-        set_weight_loader(
-            self.o_proj_weight,
-            sharding_weight_loader(
-                shard_dim=0,
-                shard_size=(self.num_attention_heads * self.head_dim)
-                // self.attn_tp_size,
-                num_shards=self.attn_tp_size,
-                is_storage_transposed=True,
-            ),
+        o_loader = sharding_weight_loader(
+            shard_dim=0,
+            shard_size=(self.num_attention_heads * self.head_dim)
+            // self.attn_tp_size,
+            num_shards=self.attn_tp_size,
+            is_storage_transposed=True,
         )
+        if self.num_attn_row_groups > 1:
+            qkv_loader = modulo_shard_loader(qkv_loader, self.attn_tp_size)
+            o_loader = modulo_shard_loader(o_loader, self.attn_tp_size)
+        set_weight_loader(self.qkv_proj_weight, qkv_loader)
+        set_weight_loader(self.o_proj_weight, o_loader)
 
     def _write_kv_cache(
         self,
@@ -997,6 +1010,7 @@ class Qwen3_5MoeAttention(nn.Module):
         positions: torch.LongTensor | None,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        rank: torch.Tensor | None = None,
     ):
         layer_name = f"layers.{self.layer_idx}.self_attn"
         max_query_len = attn_metadata[layer_name]["max_query_len"]
@@ -1004,12 +1018,12 @@ class Qwen3_5MoeAttention(nn.Module):
 
         if max_query_len <= decode_token_threshold:
             return self.forward_decode(
-                hidden_states, positions, position_embeddings, attn_metadata,
+                hidden_states, positions, position_embeddings, attn_metadata, rank=rank,
             )
         else:
             # No all_gather needed — all ranks have full T (no SP)
             return self.forward_prefill(
-                hidden_states, positions, position_embeddings, attn_metadata,
+                hidden_states, positions, position_embeddings, attn_metadata, rank=rank,
             )
 
     def forward_prefill(
@@ -1018,6 +1032,7 @@ class Qwen3_5MoeAttention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object | None = None,
+        rank: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if attn_metadata is None:
             return torch.zeros_like(hidden_states)
@@ -1133,11 +1148,21 @@ class Qwen3_5MoeAttention(nn.Module):
         attn_output = attn_output.unsqueeze(0)
         attn_output = NF.o_proj(attn_output, self.o_proj_weight)
         attn_output = attn_output.squeeze(0)
+        if self.num_attn_row_groups > 1:
+            # The replicas hold the real weights: keep only the first group's output in the sum.
+            attn_output = attn_output * self._first_group_mask(rank, attn_output.dtype)
 
         if self.attn_tp_size > 1:
             attn_output = self.attn_group.all_reduce(attn_output)
 
         return attn_output.contiguous()
+
+    def _row_group(self, rank: torch.Tensor) -> torch.Tensor:
+        # Replica group of this rank, [1] int64. A tensor, because all ranks share one graph.
+        return (rank.reshape(-1)[:1].to(torch.int64) // self.attn_tp_size)
+
+    def _first_group_mask(self, rank: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        return (self._row_group(rank) == 0).to(dtype)
 
     def forward_decode(
         self,
@@ -1145,6 +1170,7 @@ class Qwen3_5MoeAttention(nn.Module):
         positions: torch.LongTensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
         attn_metadata: object,
+        rank: torch.Tensor | None = None,
     ):
         layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
@@ -1160,10 +1186,80 @@ class Qwen3_5MoeAttention(nn.Module):
         hidden_states = hidden_states.to(self.dtype)
         S_ctx = max_blocks_per_seq * block_size
         nkh = self.num_key_value_heads_per_rank
-
         X = hidden_states.view(B, S_decode, hidden)
-
         cos, sin = position_embeddings
+
+        G = self.num_attn_row_groups
+        if G > 1 and B % G == 0:
+            # Row split: replica group g runs the attention for rows [g * B / G, (g + 1) * B / G)
+            # and puts its o_proj partial in those rows of a zero [B * S, H] output. The all-reduce
+            # over all ranks then sums each row once. The group's rows are one contiguous block of a
+            # [G, ...] view at a runtime offset: row_block_kernel copies it with one hardware-DGE DMA at a
+            # register offset. A torch index_select with the runtime g lowers to GpSimd software-DGE
+            # gathers (~270 us per attention layer on trn3).
+            Bs = B // G
+            g = self._row_group(rank)
+            g_i32 = g.to(torch.int32).reshape(1, 1)
+
+            def group_rows(t):
+                rest = t.shape[1:]
+                t3 = t.reshape(G, t.shape[0] // G, -1)
+                if can_run_kernel(t):
+                    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+                    from .row_block import row_block_kernel
+
+                    blk = wrap_nki(row_block_kernel)[1](t3, g_i32)
+                else:
+                    blk = t3.index_select(0, g)
+                return blk.reshape(-1, *rest)
+
+            output_g, _, _ = self._decode_attention_rows(
+                group_rows(X), group_rows(positions.reshape(B * S_decode)), group_rows(cos),
+                group_rows(sin), group_rows(block_table), Bs, S_decode, S_ctx, block_size,
+            )
+            one_hot = (torch.arange(G, device=hidden_states.device) == g).to(output_g.dtype)
+            output = (one_hot.view(G, 1, 1) * output_g.view(1, Bs * S_decode, hidden)).reshape(tokens, hidden)
+            # Every rank keeps the K/V of all rows: the runner can move a sequence to another row (and
+            # group) on the next step. Compute them as forward_prefill does. The zero term makes the cache
+            # write depend on the kernel output, so it runs after the kernel reads the cache. Without it,
+            # XLA copies the full K/V cache to keep the kernel's read of the old values (60L TPOT +35 ms).
+            order_after_kernel = (output_g.reshape(-1)[:1] * 0).to(hidden_states.dtype)
+            kv = (hidden_states + order_after_kernel) @ self.qkv_proj_weight[:, self.q_size * 2:]
+            k, v = torch.tensor_split(kv, [self.kv_size], dim=-1)
+            k = self.k_layernorm(k.view(tokens, nkh, self.head_dim).transpose(0, 1))
+            v = v.view(tokens, nkh, self.head_dim).transpose(0, 1)
+            _, k = apply_rotary_pos_emb(k, k, cos, sin)
+            self._write_kv_cache(
+                k.reshape(-1, self.head_dim), v.reshape(-1, self.head_dim), slot_mapping, block_size, nkh,
+            )
+        else:
+            output, K_new, V_new = self._decode_attention_rows(
+                X, positions, cos, sin, block_table, B, S_decode, S_ctx, block_size,
+            )
+            # Manual KV cache update
+            k_new = (
+                K_new.permute(1, 2, 0).reshape(B, nkh, S_decode, self.head_dim)
+                .transpose(0, 1).reshape(nkh, B * S_decode, self.head_dim)
+            )
+            k_new_flat = k_new.reshape(-1, self.head_dim)
+            v_new_flat = V_new.transpose(0, 1).reshape(-1, self.head_dim)
+            self._write_kv_cache(k_new_flat, v_new_flat, slot_mapping, block_size, nkh)
+            if G > 1:
+                # The replicas hold the real weights: keep only the first group's output in the sum.
+                output = output * self._first_group_mask(rank, output.dtype)
+
+        if self.attn_tp_size > 1:
+            output = self.attn_group.all_reduce(output.float()).to(self.dtype)
+
+        return output
+
+    def _decode_attention_rows(self, X, positions, cos, sin, block_table, B, S_decode, S_ctx, block_size):
+        """Decode attention (kernel) + output gate + o_proj for the B rows of X [B, S_decode, H].
+
+        Returns the o_proj partial [B * S_decode, H] (before the all-reduce) and the kernel's new K and V.
+        """
+        nkh = self.num_key_value_heads_per_rank
         cos_kernel, sin_kernel = decode_rope_tables(cos, sin, B, S_decode, self.dtype)
 
         pos_ids = positions.view(1, B * S_decode)
@@ -1183,7 +1279,6 @@ class Qwen3_5MoeAttention(nn.Module):
         # qkv_proj_weight shape: [H, q_gate_size + 2*kv_size]
         # q_gate portion: [H, 2*q_size] where q_size = num_heads_per_rank * head_dim
         q_size = self.q_size
-        kv_size = self.kv_size
         W_full = self.qkv_proj_weight  # [H, 2*q_size + 2*kv_size]
 
         # Extract gate weight and build Q+KV weight for kernel
@@ -1227,20 +1322,7 @@ class Qwen3_5MoeAttention(nn.Module):
         output = output.reshape(B * S_decode, -1)
         output = output * gate
         output = (output @ self.o_proj_weight).reshape(B * S_decode, self.hidden_size)
-
-        # Manual KV cache update
-        k_new = (
-            K_new.permute(1, 2, 0).reshape(B, nkh, S_decode, self.head_dim)
-            .transpose(0, 1).reshape(nkh, B * S_decode, self.head_dim)
-        )
-        k_new_flat = k_new.reshape(-1, self.head_dim)
-        v_new_flat = V_new.transpose(0, 1).reshape(-1, self.head_dim)
-        self._write_kv_cache(k_new_flat, v_new_flat, slot_mapping, block_size, nkh)
-
-        if self.attn_tp_size > 1:
-            output = self.attn_group.all_reduce(output.float()).to(self.dtype)
-
-        return output
+        return output, K_new, V_new
 
 
 # =============================================================================
@@ -1843,6 +1925,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 positions=positions,
                 position_embeddings=position_embeddings,
                 attn_metadata=attn_metadata,
+                rank=rank,
             )
         hidden_states = residual + hidden_states
 
@@ -2259,7 +2342,10 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 # Full attention layer weights
                 attn_tp_size = min(tp_size, self.config.num_attention_heads)
                 is_attn_replica = tp_rank >= attn_tp_size
-                if not is_attn_replica:
+                # With decode row groups the replicas load the real weights (their loaders take
+                # rank % attn_tp_size).
+                row_groups = self.model.layers[layer_id].self_attn.num_attn_row_groups
+                if not is_attn_replica or row_groups > 1:
                     mappings[f"{layer_prefix}.self_attn.qkv_proj_weight"] = [
                         f"{ckpt_prefix}.self_attn.q_proj.weight",
                         f"{ckpt_prefix}.self_attn.k_proj.weight",

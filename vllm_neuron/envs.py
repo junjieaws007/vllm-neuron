@@ -82,6 +82,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID: bool = True
     VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR: bool = True
     VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS: bool = True
     VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -495,6 +496,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # uses the XLA path.
     "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL")) is not False
+    ),
+    # Qwen3.5 decode attention at LNC-1 with attention replicas (TP > the 32 heads): each replica
+    # group loads the real weights and runs the attention for its own slice of the rows. On by
+    # default. Set 0 to keep zero-weight replicas that compute all rows.
+    "VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS")) is not False
     ),
     # Qwen3.5 MoE decode: also use the dynamic all-expert path at dense routing
     # (tokens x top_k > experts). It skips the local experts that get no token, which
