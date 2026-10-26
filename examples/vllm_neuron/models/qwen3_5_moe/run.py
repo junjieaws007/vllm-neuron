@@ -86,6 +86,10 @@ def main():
              "batched runs; use 1 to measure true batch-1 decode latency (a single request "
              "is otherwise padded to the 128 bucket). Must be >= --concurrency.",
     )
+    parser.add_argument("--sampling-dp", type=int, default=1,
+                        help="Sampling data-parallel degree (on_device_sampling_config.sampling_dp_degree). With N > 1, an "
+                             "all-to-all gives each rank batch/N rows over N vocab shards, so the top-k gather "
+                             "spans TP/N ranks. The default 1 keeps the all-rank gather.")
     parser.add_argument(
         "--prefill-tpad",
         type=int,
@@ -131,7 +135,9 @@ def main():
     additional_config = {
         "neuron_config": {
             "quantization": "bf16",
-            "on_device_sampling_config": {},
+            "on_device_sampling_config": (
+                {"sampling_dp_degree": args.sampling_dp} if args.sampling_dp > 1 else {}
+            ),
             "num_batched_tokens_buckets": [_prefill_total],
             "num_seqs_buckets": [args.num_seqs_bucket],
             "ep_degree": args.tp,

@@ -34,7 +34,9 @@ def build_llm(args):
     additional_config = {
         "neuron_config": {
             "quantization": "bf16",
-            "on_device_sampling_config": {},
+            "on_device_sampling_config": (
+                {"sampling_dp_degree": args.sampling_dp} if args.sampling_dp > 1 else {}
+            ),
             "num_batched_tokens_buckets": [args.prefill_batch * args.prefill_tpad],
             "num_seqs_buckets": [args.concurrency],
             "ep_degree": args.tp,
@@ -169,6 +171,10 @@ def main():
     parser.add_argument("--prefill-batch", type=int, default=1,
                         help="Prompts prefilled together in one step (batched prefill). Must divide "
                              "--concurrency. The default 1 prefills one sequence at a time.")
+    parser.add_argument("--sampling-dp", type=int, default=1,
+                        help="Sampling data-parallel degree (on_device_sampling_config.sampling_dp_degree). With N > 1, an "
+                             "all-to-all gives each rank batch/N rows over N vocab shards, so the top-k gather "
+                             "spans TP/N ranks. The default 1 keeps the all-rank gather.")
     parser.add_argument("--prefill-tpad", type=int, default=256,
                         help="Per-row prefill length T_pad. Every prompt must fit in T_pad. The prefill "
                              "bucket is prefill_batch * T_pad. The default 256 equals max_model_len.")
