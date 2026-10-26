@@ -166,12 +166,14 @@ class LayerWrapper(nn.Module):
         self.layer = layer
         self.seq_len = seq_len
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
 
     def forward(self, hidden_states):
         # All ranks get full sequence — no SP
         positions = torch.arange(self.seq_len, device=hidden_states.device)
         position_embeddings = (torch.zeros(1, self.seq_len, 1, device=hidden_states.device), torch.zeros(1, self.seq_len, 1, device=hidden_states.device))
-        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         out = self.layer(hidden_states, positions=positions, position_embeddings=position_embeddings, rank=rank)
         return out
 
@@ -237,12 +239,14 @@ class ThreeLayerWrapper(nn.Module):
         self.layers = nn.ModuleList(layers)
         self.seq_len = seq_len
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
 
     def forward(self, hidden_states):
         # All ranks get full sequence — no SP
         positions = torch.arange(self.seq_len, device=hidden_states.device)
         position_embeddings = (torch.zeros(1, self.seq_len, 1, device=hidden_states.device), torch.zeros(1, self.seq_len, 1, device=hidden_states.device))
-        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         all_hidden = []
         for layer in self.layers:
             hidden_states = layer(hidden_states, positions=positions, position_embeddings=position_embeddings, rank=rank)
@@ -532,6 +536,8 @@ class DecodeLayerWrapper(nn.Module):
         self.layers = nn.ModuleList(layers)
         self.seq_len = seq_len
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
 
         # Inject prefill states into DeltaNet layers (shard by rank)
         if prefill_states is not None:
@@ -571,7 +577,7 @@ class DecodeLayerWrapper(nn.Module):
         # hidden_states: [1, 4096] — single decode token
         positions = torch.zeros(1, device=hidden_states.device, dtype=torch.long)
         position_embeddings = (torch.zeros(1, 1, 1, device=hidden_states.device), torch.zeros(1, 1, 1, device=hidden_states.device))
-        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         all_hidden = []
         for layer in self.layers:
             hidden_states = layer(hidden_states, positions=positions, position_embeddings=position_embeddings, rank=rank, is_decode=True)
@@ -585,6 +591,8 @@ class DecodeDeltaNetOnlyWrapper(nn.Module):
         super().__init__()
         self.layer = layer
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
 
         # Inject prefill states
         if prefill_states is not None and hasattr(layer, "linear_attn") and layer.linear_attn is not None:
@@ -789,6 +797,8 @@ class Decode4LayerWrapper(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList(layers)
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
         self.seq_len = seq_len  # prefill sequence length (for positions)
         self.block_size = block_size
         self.rotary_emb = Qwen3_5MoeRotaryEmbedding(config) if config is not None else None
@@ -892,7 +902,7 @@ class Decode4LayerWrapper(nn.Module):
 
     def forward(self, hidden_states, step_offset):
         positions = torch.tensor([self.seq_len], device=hidden_states.device, dtype=torch.long) + step_offset
-        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
 
         # Compute proper RoPE position embeddings using model's rotary_emb
         position_embeddings = self.rotary_emb(
@@ -1195,6 +1205,8 @@ class PrefillDecode4LayerWrapper(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList(layers)
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
         # block_offset: the sequence owns blocks block_offset.. (block 0 is the vLLM null block).
         # runner_block_table: set the block-table entries that the sequence does not use yet to
         # -1, and the prefill pad-token slots to -1, as the runner does (PAD_SLOT_ID).
@@ -1246,7 +1258,7 @@ class PrefillDecode4LayerWrapper(nn.Module):
                 )
 
     def _prefill(self, input_ids):
-        rank = torch.tensor(self.rank, device=input_ids.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         real_len = self.prefill_len
         pad_len = self.pad_len
         # Pad input_ids to the bucket length (right-pad with 0), like run_4L / the scheduler
@@ -1325,7 +1337,7 @@ class PrefillDecode4LayerWrapper(nn.Module):
 
     def _decode(self, hidden_states, step_offset):
         positions = torch.tensor([self.prefill_len], device=hidden_states.device, dtype=torch.long) + step_offset
-        rank = torch.tensor(self.rank, device=hidden_states.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         position_embeddings = self.rotary_emb(positions, device=hidden_states.device, dtype=hidden_states.dtype)
 
         slot_mapping = (
@@ -1385,6 +1397,8 @@ class SingleLayerPrefillWrapper(nn.Module):
         super().__init__()
         self.layer = layer
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
         self.prefill_len = prefill_len
         self.pad_len = pad_len
         self.rotary_emb = Qwen3_5MoeRotaryEmbedding(config)
@@ -1426,7 +1440,7 @@ class SingleLayerPrefillWrapper(nn.Module):
         )
 
     def forward(self, input_ids):
-        rank = torch.tensor(self.rank, device=input_ids.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         real_len = self.prefill_len
         T = self.pad_len
         if input_ids.shape[0] < T:
@@ -2309,6 +2323,8 @@ class PrefillDecode4LayerB128Wrapper(nn.Module):
         super().__init__()
         self.layers = nn.ModuleList(layers)
         self.rank = dist.get_rank()
+        # A graph input, as in the model (a tensor built in the graph is a constant, and Neuron fails to cast it)
+        self.register_buffer("rank_t", torch.tensor([self.rank], dtype=torch.int32), persistent=False)
         self.config = config
         self.prefill_len = prefill_len
         self.pad_len = pad_len
@@ -2340,7 +2356,7 @@ class PrefillDecode4LayerB128Wrapper(nn.Module):
                 la.register_buffer("recurrent_state_cache", torch.zeros(batch + 1, la.num_v_heads_per_rank, la.head_k_dim, la.head_v_dim, dtype=torch.float32), persistent=False)
 
     def _prefill(self, input_ids, target_slot):
-        rank = torch.tensor(self.rank, device=input_ids.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         real_len = self.prefill_len
         T = self.pad_len
         if input_ids.shape[0] < T:
@@ -2396,7 +2412,7 @@ class PrefillDecode4LayerB128Wrapper(nn.Module):
         B = self.batch
         bps = self.blocks_per_seq
         positions = torch.full((B,), self.prefill_len, device=dev, dtype=torch.long) + step_offset
-        rank = torch.tensor(self.rank, device=dev, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         position_embeddings = self.rotary_emb(positions, device=dev, dtype=hidden_states.dtype)
         seq = torch.arange(B, device=dev, dtype=torch.long)
         slot_mapping = seq * bps * self.block_size + self.prefill_len + step_offset  # [B]
@@ -2628,7 +2644,7 @@ class BatchedPrefillCompareWrapper(PrefillDecode4LayerB128Wrapper):
     """
 
     def _prefill_batched(self, input_ids_flat, slots):
-        rank = torch.tensor(self.rank, device=input_ids_flat.device, dtype=torch.int32)  # model rank tensors are int32
+        rank = self.rank_t  # model rank tensors are int32
         dev = input_ids_flat.device
         B = slots.shape[0]
         T = self.pad_len
@@ -3209,7 +3225,7 @@ class TeacherForcedDecode4LayerWrapper(PrefillDecode4LayerWrapper):
     def forward(self, input_tensor, step_offset, is_prefill):
         if is_prefill:
             return self._prefill(input_tensor)
-        rank = torch.tensor(self.rank, device=input_tensor.device, dtype=torch.int32)
+        rank = self.rank_t  # model rank tensors are int32
         hidden = self.embed_tokens(input_tensor, scatter_tokens=False, rank=rank)  # [1, hidden]
         stacked, next_embed, next_token = self._decode(hidden, step_offset)
         n = len(self.layers)
