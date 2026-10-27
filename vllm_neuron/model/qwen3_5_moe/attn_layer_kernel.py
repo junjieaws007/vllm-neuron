@@ -33,8 +33,8 @@ from nkilib.experimental.transformer.attention_block_tkg import attention_block_
 from nkilib.core.utils.common_types import QuantizationType
 
 from .deltanet_decode import ACT, DGE
-from .dn_layer_kernel import decode_layer_tail
-from .mxfp4_moe_block import NORM_EPS, rms_norm_rows
+from .dn_layer_kernel import decode_layer_tail, mxfp4_moe_fn
+from .moe_block_common import NORM_EPS, rms_norm_rows
 
 HWDGE = nisa.dge_mode.hwdge
 NC = 512  # fp32 columns per PSUM bank
@@ -200,5 +200,6 @@ def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_
         nisa.dma_copy(dst=flat.ap(pattern=[[D, N], [1, D]], offset=0, vector_offset=slot_sb, indirect_dim=0),
                       src=rows, oob_mode=nisa.oob_mode.skip)
 
-    decode_layer_tail(xb, mix, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, rg_tp, y)
+    decode_layer_tail(xb, mix, mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k),
+                      rg_tp, y, wg.shape[0])
     return y, k_cache, v_cache

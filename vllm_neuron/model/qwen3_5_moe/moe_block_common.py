@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Chip-neutral helpers of the Qwen3.5 decode MoE block kernels and the decode layer kernels: the RMSNorm on SBUF rows,
+the bf16x3 split of its fp32 scale, the router with this rank's local affinities and an SBUF identity. The MXFP4
+block (mxfp4_moe_block.py, trn3) and the bf16 block (trn2) share them."""
+
+import nki.isa as nisa
+import nki.language as nl
+from nkilib.core.router_topk.router_topk import XSBLayout_tp201__2
+from nkilib.core.router_topk.router_topk import router_topk as _router_topk
+from nkilib.core.utils.common_types import RouterActFnType
+
+NORM_EPS = 1e-6
+NCOL = 512  # moving free size per matmul = one 2 KiB PSUM bank of fp32
+DGE = nisa.dge_mode.none  # static DMA descriptors
+
+
+def split_gamma_bf16x3(gamma, check=True):
+    """fp32 RMSNorm scale [H] -> [3, H] bf16 (hi, mid, lo) with hi + mid + lo == gamma exactly in fp32, so the kernel
+    broadcasts it over the token rows with one K=3 bf16 matmul (fp32 PSUM) per 512 columns. torch ops, so the model
+    can run it in its graph (check=False there: the check reads the values on the host)."""
+    import torch
+
+    g = gamma.float().reshape(-1)
+    hi = g.to(torch.bfloat16)
+    r = g - hi.float()
+    mid = r.to(torch.bfloat16)
+    lo = (r - mid.float()).to(torch.bfloat16)
+    if check:
+        assert torch.equal(hi.float() + mid.float() + lo.float(), g)
+    return torch.stack([hi, mid, lo])
+
+
+def _identity(n):
+    """[n, n] bf16 identity in SBUF (moving operand of the fp32-output transposes in _kq_tile)."""
+    ones = nl.ndarray((n, n), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.memset(dst=ones, value=1.0, engine=nisa.engine.gpsimd)
+    ident = nl.ndarray((n, n), dtype=nl.bfloat16, buffer=nl.sbuf)
+    nisa.affine_select(dst=ident, pattern=[[-1, n]], channel_multiplier=1, on_true_tile=ones, on_false_value=0.0)
+    return ident
+
+
+def _router_local(x_rt, router_w, local_ids, aff, T, E_L, top_k):
+    """nkilib router_topk on x_rt (NF.router's settings), then this rank's local affinities into aff [T, E_L] fp32:
+    aff[t, e] = sum_k (idx[t, k] == local_ids[e]) * eager[t, k], rounded to bf16 (NF.router output)."""
+    f32, bf16 = nl.float32, nl.bfloat16
+    idx_sb = nl.ndarray((T, top_k), dtype=nl.uint32, buffer=nl.sbuf)
+    routed = _router_topk(
+        x=x_rt.permute([0, 2, 1]), w=router_w, w_bias=None, router_logits=None, expert_affinities=None,
+        expert_index=idx_sb,
+        act_fn=RouterActFnType.SOFTMAX, k=top_k, x_hbm_layout=0, x_sb_layout=XSBLayout_tp201__2,
+        router_pre_norm=True, norm_topk_prob=True, use_column_tiling=False, use_indirect_dma_scatter=False,
+        return_eager_affi=True, shard_on_tokens=False, skip_store_router_logits=True,
+        skip_store_expert_affinities=True)
+    idx, eager = routed[1], routed[3].reshape((T, top_k))
+    idx_f = nl.ndarray((T, top_k), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=idx_f, src=idx)
+    lid = nl.ndarray((T, E_L), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=lid, src=local_ids.ap(pattern=[[0, T], [1, E_L]], offset=0), dge_mode=DGE)
+    for le in range(E_L):
+        m = nl.ndarray((T, top_k), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=m, data=idx_f, op0=nl.equal, operand0=lid[:, le:le + 1])
+        nisa.tensor_tensor(dst=m, data1=m, data2=eager, op=nl.multiply)
+        nisa.tensor_reduce(dst=aff[:, le:le + 1], op=nl.add, data=m, axis=1, keepdims=True)
+    aff_b = nl.ndarray((T, E_L), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=aff_b, src=aff)
+    nisa.tensor_copy(dst=aff, src=aff_b)
+
+
+def rms_norm_rows(hb, gamma3, normed):
+    """Qwen3_5MoeRMSNorm on rows in SBUF (rows on partitions, fp32 inside): normed = bf16((1 + w) * (h * r)), with
+    r = rsqrt(mean(h^2) + eps). hb [T, H] bf16 (SBUF), gamma3 [3, H] bf16 (HBM, split_gamma_bf16x3), normed [T, H] bf16
+    (SBUF). The sum of squares runs on Scalar, the fused scale on Vector."""
+    T, H = hb.shape
+    f32, bf16 = nl.float32, nl.bfloat16
+    g3 = nl.ndarray((3, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=g3, src=gamma3, dge_mode=DGE)
+    ones = nl.ndarray((3, T), dtype=bf16, buffer=nl.sbuf)
+    nisa.memset(dst=ones, value=1.0)
+    ss = nl.ndarray((T, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=normed, op=nl.square, data=hb, reduce_op=nl.add, reduce_res=ss,
+                    reduce_cmd=nisa.reduce_cmd.reset_reduce)  # the squares are discarded (normed is overwritten)
+    r = nl.ndarray((T, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=r, op=nl.rsqrt, data=ss, scale=1.0 / H, bias=NORM_EPS)
+    for n in range(H // NCOL):  # gamma broadcast over the rows: ones^T @ [hi; mid; lo] (exact in fp32 PSUM)
+        pg = nl.ndarray((T, NCOL), dtype=f32, buffer=nl.psum)
+        nisa.nc_matmul(dst=pg, stationary=ones, moving=g3[:, n * NCOL:(n + 1) * NCOL])
+        nisa.scalar_tensor_tensor(dst=normed[:, n * NCOL:(n + 1) * NCOL], data=hb[:, n * NCOL:(n + 1) * NCOL],
+                                  op0=nl.multiply, operand0=r, op1=nl.multiply,
+                                  operand1=pg)  # bf16((h * r) * gamma)

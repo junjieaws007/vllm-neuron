@@ -27,7 +27,8 @@ import nki.isa as nisa
 import nki.language as nl
 
 from .deltanet_decode import DGE, deltanet_decode_v4_body
-from .mxfp4_moe_block import _moe_block, rms_norm_rows
+from .moe_block_common import rms_norm_rows
+from .mxfp4_moe_block import _moe_block
 
 
 @nki.jit
@@ -53,17 +54,28 @@ def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, con
     mix = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
     deltanet_decode_v4_body(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, mix,
                             dv_full, rg_v)
-    decode_layer_tail(xb, mix, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, rg_tp, y)
+    decode_layer_tail(xb, mix, mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k),
+                      rg_tp, y, wg.shape[0])
     return y, conv_cache, rec_cache
 
 
-def decode_layer_tail(xb, mix, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, rg_tp, y):
-    """The part of a decoder layer after its mixer, shared by the DeltaNet and the attention layer kernels: the mixer
-    all-reduce, h1 = x + bf16(mix), _moe_block on h1 with its all-reduce, y = h1 + bf16(moe).
-    xb [N, H] bf16 (SBUF): the layer input; mix [N, H] fp32 (private_hbm): this rank's mixer partial; y [N, H] bf16
-    (HBM): the layer output."""
+def mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k):
+    """decode_layer_tail's MoE step for the MXFP4 W4A4 block: moe_fn(h1_hbm, out, aff_out, mesh) runs _moe_block
+    (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into out."""
+    def moe_fn(h1_hbm, out, aff_out, mesh):
+        _moe_block(h1_hbm, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, mesh,
+                   out=out, aff_out=aff_out)
+    return moe_fn
+
+
+def decode_layer_tail(xb, mix, moe_fn, rg_tp, y, n_local_experts):
+    """The part of a decoder layer after its mixer, shared by the DeltaNet and the attention layer kernels and by both
+    chips: the mixer all-reduce, h1 = x + bf16(mix), the MoE block on h1 with its all-reduce, y = h1 + bf16(moe).
+    xb [N, H] bf16 (SBUF): the layer input; mix [N, H] fp32 (private_hbm): this rank's mixer partial; moe_fn(h1_hbm,
+    out, aff_out, mesh): the MoE block (e.g. mxfp4_moe_fn), writing the all-reduced [N, H] fp32 into out and the local
+    affinities [N, n_local_experts] fp32 into aff_out; y [N, H] bf16 (HBM): the layer output."""
     N, H = xb.shape
-    E_L = wg.shape[0]
+    E_L = n_local_experts
     f32, bf16 = nl.float32, nl.bfloat16
     mix_red = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
     ncc.all_reduce(srcs=[mix], dsts=[mix_red], replica_group=rg_tp, op=nl.add)
@@ -81,8 +93,7 @@ def decode_layer_tail(xb, mix, post_gamma3, router_w, local_ids, wg, sg, wd, sd,
     # ---- MoE block + MoE all-reduce (in _moe_block) ----
     moe = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
     aff = nl.ndarray((N, E_L), dtype=f32, buffer=nl.private_hbm)
-    _moe_block(h1_hbm, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, rg_tp,
-               out=moe, aff_out=aff)
+    moe_fn(h1_hbm, moe, aff, rg_tp)
 
     # ---- y = h1 + bf16(moe) ----
     mo = nl.ndarray((N, H), dtype=f32, buffer=nl.sbuf)
