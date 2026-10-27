@@ -68,25 +68,33 @@ def _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_par
     the dtype of the two all-reduces (see decode_layer_tail)."""
     N, H = x.shape
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
-    bf16 = nl.bfloat16
     rg_tp = ncc.ReplicaGroup([list(cell) for cell in tp_mesh])
     rg_v = ncc.ReplicaGroup([list(cell) for cell in v_mesh]) if v_mesh is not None else None
-    y = nl.ndarray((N, H), dtype=bf16, buffer=nl.shared_hbm)
-
-    # ---- input_layernorm ----
-    xb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    y = nl.ndarray((N, H), dtype=nl.bfloat16, buffer=nl.shared_hbm)
+    xb = nl.ndarray((N, H), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.dma_copy(dst=xb, src=x, dge_mode=DGE)
-    hn = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=slot_sb, src=slots, dge_mode=DGE)
+    yb = dn_layer_rows(xb, in_gamma3, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, moe_fn,
+                       n_local_experts, dv_full, rg_tp, rg_v, ar_dtype)
+    nisa.dma_copy(dst=y, src=yb, dge_mode=DGE)
+    return y, conv_cache, rec_cache
+
+
+def dn_layer_rows(xb, in_gamma3, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, moe_fn,
+                  n_local_experts, dv_full, rg_tp, rg_v, ar_dtype=nl.float32):
+    """_dn_layer on rows in SBUF: xb [N, H] bf16 (the layer input) and slot_sb [N, 1] int32 in SBUF, returns the layer
+    output [N, H] bf16 in SBUF (a multi-layer kernel keeps the residual stream there). rg_tp / rg_v: ReplicaGroups."""
+    N, H = xb.shape
+    # ---- input_layernorm ----
+    hn = nl.ndarray((N, H), dtype=nl.bfloat16, buffer=nl.sbuf)
     rms_norm_rows(xb, in_gamma3, hn)
 
     # ---- DeltaNet mixer (v4 body) + mixer all-reduce ----
-    slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=slot_sb, src=slots, dge_mode=DGE)
     mix = nl.ndarray((N, H), dtype=ar_dtype, buffer=nl.private_hbm)
     deltanet_decode_v4_body(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, mix,
                             dv_full, rg_v)
-    decode_layer_tail(xb, mix, moe_fn, rg_tp, y, n_local_experts)
-    return y, conv_cache, rec_cache
+    return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
 
 
 def mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k):
@@ -100,12 +108,12 @@ def mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, 
     return moe_fn
 
 
-def decode_layer_tail(xb, mix, moe_fn, rg_tp, y, n_local_experts):
+def decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts):
     """The part of a decoder layer after its mixer, shared by the DeltaNet and the attention layer kernels and by both
     chips: the mixer all-reduce, h1 = x + bf16(mix), the MoE block on h1 with its all-reduce, y = h1 + bf16(moe).
     xb [N, H] bf16 (SBUF): the layer input; mix [N, H] fp32 (private_hbm): this rank's mixer partial; moe_fn(h1_hbm,
     out, aff_out, mesh): the MoE block (e.g. mxfp4_moe_fn), writing the all-reduced [N, H] fp32 into out and the local
-    affinities [N, n_local_experts] fp32 into aff_out; y [N, H] bf16 (HBM): the layer output.
+    affinities [N, n_local_experts] fp32 into aff_out. Returns the layer output [N, H] bf16 in SBUF.
     A bf16 mix (ar_bf16 of the layer kernels) makes both all-reduces bf16: the partials are rounded to bf16 and summed
     by a bf16 all-reduce (half the bytes; the sums round in bf16, unlike the model's fp32 sum and one bf16 rounding),
     and out is bf16."""
@@ -144,4 +152,4 @@ def decode_layer_tail(xb, mix, moe_fn, rg_tp, y, n_local_experts):
         nisa.tensor_copy(dst=mob, src=mo)
     yb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
     nisa.tensor_tensor(dst=yb, data1=h1, data2=mob, op=nl.add)
-    nisa.dma_copy(dst=y, src=yb, dge_mode=DGE)
+    return yb

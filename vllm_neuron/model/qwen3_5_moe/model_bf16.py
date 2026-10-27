@@ -2114,7 +2114,6 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         (the slot caches updated in place), the mixer all-reduce, the residual, the MoE block with its all-reduce and
         the residual, with the same math (see dn_layer_kernel.py)."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-        from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
 
         from .dn_layer_kernel import qwen35_dn_layer_kernel, qwen35_dn_layer_kernel_bf16
         from .moe_block_common import NORM_EPS, split_gamma_bf16x3
@@ -2125,17 +2124,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         shape = hidden_states.shape
         H = shape[-1]
         x = hidden_states.reshape(-1, H).to(torch.bfloat16)
-        N = x.shape[0]
-        slots = state_slots[:N].to(torch.long)
-        n_slots = la.conv_state_cache.shape[0]
-        slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_slots)).to(torch.int32).reshape(N, 1)
-        E = ex.num_local_experts
-        ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
-        local_ids = (torch.arange(E, device=x.device, dtype=torch.int32)
-                     + ep_rank.to(torch.int32) * E).to(torch.float32).reshape(1, E)
-        # The full meshes, so every rank lowers the same graph
-        tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.tp_group))
-        v_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.v_split_group)) if la.num_v_splits > 1 else None
+        slots_k, local_ids, tp_mesh, v_mesh = self._dn_step_inputs(x, state_slots, rank)
         if gk is not None:
             # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the DeltaNet ones).
             # The bf16 routed experts stay per-layer (a stack of them would not fit next to the prefill parameters).
@@ -2165,6 +2154,66 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 *dn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw)
         return y.reshape(shape).to(hidden_states.dtype)
 
+
+    def _attn_step_inputs(self, x: torch.Tensor, positions: torch.Tensor, position_embeddings, attn_metadata,
+                          rank: torch.Tensor) -> dict:
+        """The per-step inputs of the attention layer kernel (the same for every full-attention layer of one KV cache
+        group): the rope tables of all rows and of the row group, the group's block table and mask (selected with
+        row_block_kernel), the K/V slots [N, 1] int32 (pad rows out of range), the row group, the local expert ids and
+        the full mesh."""
+        import vllm_neuron.functional as NF
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
+
+        from .row_block import row_block_kernel
+
+        at = self.self_attn
+        meta = attn_metadata[f"layers.{self.layer_idx}.self_attn"]
+        block_table, block_size = meta["block_table_tensor"], meta["block_size"]
+        S_ctx = meta["max_blocks_per_seq"] * block_size
+        N = x.shape[0]
+        G = at.num_attn_row_groups
+        R = N // G
+        g_i32 = at._row_group(rank).to(torch.int32).reshape(1, 1)
+
+        def group_rows(t):  # rows [g R, (g + 1) R) of t, one hardware-DGE DMA at a register offset
+            rest = t.shape[1:]
+            return wrap_nki(row_block_kernel)[1](t.reshape(G, R, -1), g_i32).reshape(R, *rest)
+
+        cos, sin = position_embeddings
+        cos_hf, sin_hf = cos.reshape(N, -1).to(at.dtype), sin.reshape(N, -1).to(at.dtype)
+        cos_k, sin_k = decode_rope_tables(group_rows(cos_hf), group_rows(sin_hf), R, 1, at.dtype)
+        pos_g = group_rows(positions.reshape(N, 1)).reshape(1, R)
+        mask = NF.gen_attention_decode_mask(pos_ids=pos_g.to(torch.float32), bs=R, q_head=1, s_active=1,
+                                            s_prior=S_ctx, start_pos=None, block_len=block_size)
+        n_rows = at.k_cache.shape[0] * at.k_cache.shape[-2]
+        slots = meta["slot_mapping"][:N].to(torch.long)
+        slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_rows)).to(torch.int32).reshape(N, 1)
+        return dict(cos_hf=cos_hf, sin_hf=sin_hf, cos_k=cos_k, sin_k=sin_k, bt_g=group_rows(block_table), mask=mask,
+                    kv_slots=slots_k, g=g_i32, local_ids=self._local_expert_ids(rank, x.device),
+                    tp_mesh=tuple(tuple(c) for c in resolve_full_mesh(at.tp_group)))
+
+    def _local_expert_ids(self, rank: torch.Tensor, device) -> torch.Tensor:
+        """[1, E_L] fp32: this rank's expert ids (a tensor: all ranks share one graph)."""
+        ex = self.mlp.experts
+        E = ex.num_local_experts
+        ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
+        return (torch.arange(E, device=device, dtype=torch.int32) + ep_rank.to(torch.int32) * E).to(
+            torch.float32).reshape(1, E)
+
+    def _dn_step_inputs(self, x: torch.Tensor, state_slots: torch.Tensor, rank: torch.Tensor):
+        """The per-step inputs of the DeltaNet layer kernel (the same for every DeltaNet layer): the state slots [N, 1]
+        int32 (pad rows out of range), the local expert ids, and the full meshes (every rank lowers the same graph)."""
+        from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
+
+        la = self.linear_attn
+        N = x.shape[0]
+        slots = state_slots[:N].to(torch.long)
+        n_slots = la.conv_state_cache.shape[0]
+        slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_slots)).to(torch.int32).reshape(N, 1)
+        tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.tp_group))
+        v_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.v_split_group)) if la.num_v_splits > 1 else None
+        return slots_k, self._local_expert_ids(rank, x.device), tp_mesh, v_mesh
 
     def _use_attn_layer_kernel(self, hidden_states: torch.Tensor, attn_metadata) -> bool:
         # VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: the whole full-attention decode layer as one kernel
@@ -2203,51 +2252,25 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         """forward on a decode batch of a full-attention layer as qwen35_attn_layer_kernel: input norm, the row-group
         attention (Qwen3_5MoeAttention.forward_decode's math; the K/V of all rows written to the caches in-kernel), the
         mixer all-reduce, the residual, the MoE block with its all-reduce and the residual (see attn_layer_kernel.py).
-        The group's control rows (rope tables, block table, mask) are selected here with row_block_kernel."""
-        import vllm_neuron.functional as NF
+        The group's control rows (rope tables, block table, mask) are selected with row_block_kernel
+        (_attn_step_inputs)."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
-        from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
 
         from .attn_layer_kernel import qwen35_attn_layer_kernel, qwen35_attn_layer_kernel_bf16
         from .moe_block_common import NORM_EPS, split_gamma_bf16x3
-        from .row_block import row_block_kernel
 
         at, ex = self.self_attn, self.mlp.experts
         assert self.input_layernorm.variance_epsilon == ex.rms_norm_eps == NORM_EPS and ex.norm_topk_prob
-        meta = attn_metadata[f"layers.{self.layer_idx}.self_attn"]
-        block_table, block_size = meta["block_table_tensor"], meta["block_size"]
-        S_ctx = meta["max_blocks_per_seq"] * block_size
         shape = hidden_states.shape
         H = shape[-1]
         x = hidden_states.reshape(-1, H).to(torch.bfloat16)
-        N = x.shape[0]
-        G = at.num_attn_row_groups
-        R = N // G
         D = at.head_dim
-        g_i32 = at._row_group(rank).to(torch.int32).reshape(1, 1)
-
-        def group_rows(t):  # rows [g R, (g + 1) R) of t, one hardware-DGE DMA at a register offset
-            rest = t.shape[1:]
-            return wrap_nki(row_block_kernel)[1](t.reshape(G, R, -1), g_i32).reshape(R, *rest)
-
-        cos, sin = position_embeddings
-        cos_hf, sin_hf = cos.reshape(N, -1).to(at.dtype), sin.reshape(N, -1).to(at.dtype)
-        cos_k, sin_k = decode_rope_tables(group_rows(cos_hf), group_rows(sin_hf), R, 1, at.dtype)
-        pos_g = group_rows(positions.reshape(N, 1)).reshape(1, R)
-        mask = NF.gen_attention_decode_mask(pos_ids=pos_g.to(torch.float32), bs=R, q_head=1, s_active=1,
-                                            s_prior=S_ctx, start_pos=None, block_len=block_size)
-        bt_g = group_rows(block_table)
+        st = self._attn_step_inputs(x, positions, position_embeddings, attn_metadata, rank)
+        cos_hf, sin_hf, cos_k, sin_k, bt_g, mask = (st[k] for k in ("cos_hf", "sin_hf", "cos_k", "sin_k", "bt_g", "mask"))
+        slots_k, g_i32, local_ids, tp_mesh = st["kv_slots"], st["g"], st["local_ids"], st["tp_mesh"]
         # The cache tensors themselves (not a squeezed view): the kernel updates them in place and returns them, and
         # a view would make the graph copy each whole cache back after every call (60L TPOT 32 -> 65 ms).
         k_cache, v_cache = at.k_cache, at.v_cache
-        n_rows = k_cache.shape[0] * k_cache.shape[-2]
-        slots = meta["slot_mapping"][:N].to(torch.long)
-        slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_rows)).to(torch.int32).reshape(N, 1)
-        E = ex.num_local_experts
-        ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
-        local_ids = (torch.arange(E, device=x.device, dtype=torch.int32)
-                     + ep_rank.to(torch.int32) * E).to(torch.float32).reshape(1, E)
-        tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(at.tp_group))
         if gk is not None:
             # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the attention ones).
             # The bf16 routed experts stay per-layer (a stack of them would not fit next to the prefill parameters).

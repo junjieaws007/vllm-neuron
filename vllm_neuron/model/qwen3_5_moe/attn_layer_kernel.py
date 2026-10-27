@@ -112,7 +112,6 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
     G = N // R
     D = w_gate.shape[1]
     RD = cos_hf.shape[1]
-    HT = H // 128
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0 and G * R == N, "LNC1: one program, rows on partitions"
     assert w_qkv.shape == (H, 3 * D) and w_o.shape == (D, H) and D % 128 == 0 and RD % 2 == 0 and RD <= D
     # The caches as the model holds them, [nb, 1, blk, D] (one kv head) or [nb, blk, D]: the kernel updates them in
@@ -125,9 +124,29 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
     else:
         nb, blk, _ = k_cache.shape
         kc3, vc3 = k_cache, v_cache
-    f32, bf16 = nl.float32, nl.bfloat16
+    bf16 = nl.bfloat16
     rg_tp = ncc.ReplicaGroup([list(cell) for cell in tp_mesh])
     y = nl.ndarray((N, H), dtype=bf16, buffer=nl.shared_hbm)
+    xb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=xb, src=x, dge_mode=DGE)
+    yb = attn_layer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
+                         mask_g, kc3, vc3, slots, g, moe_fn, n_local_experts, rg_tp, softmax_scale, ar_dtype)
+    nisa.dma_copy(dst=y, src=yb, dge_mode=DGE)
+    return y, k_cache, v_cache
+
+
+def attn_layer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
+                    mask_g, kc3, vc3, slots, g, moe_fn, n_local_experts, rg_tp, softmax_scale, ar_dtype=nl.float32):
+    """_attn_layer on rows in SBUF: xb [N, H] bf16 (the layer input) in SBUF, kc3 / vc3 the caches as [nb, blk, D]
+    (kernel-side views of the caller's tensors), returns the layer output [N, H] bf16 in SBUF."""
+    N, H = xb.shape
+    R = bt_g.shape[0]
+    G = N // R
+    D = w_gate.shape[1]
+    RD = cos_hf.shape[1]
+    HT = H // 128
+    nb, blk, _ = kc3.shape
+    f32, bf16 = nl.float32, nl.bfloat16
 
     # ---- weights first (static descriptors) ----
     wqkv_sb = nl.ndarray((128, HT, 3 * D), dtype=bf16, buffer=nl.sbuf)  # the K | V columns are used here
@@ -142,8 +161,6 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
                   dge_mode=DGE)
 
     # ---- input_layernorm; the group's rows at a register offset (dynamic APs must touch DRAM: stage hn) ----
-    xb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
-    nisa.dma_copy(dst=xb, src=x, dge_mode=DGE)
     hn = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
     rms_norm_rows(xb, in_gamma3, hn)
     hn_hbm = nl.ndarray((N, H), dtype=bf16, buffer=nl.private_hbm)
@@ -243,5 +260,4 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
         nisa.dma_copy(dst=flat.ap(pattern=[[D, N], [1, D]], offset=0, vector_offset=slot_sb, indirect_dim=0),
                       src=rows, oob_mode=nisa.oob_mode.skip)
 
-    decode_layer_tail(xb, mix, moe_fn, rg_tp, y, n_local_experts)
-    return y, k_cache, v_cache
+    return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
