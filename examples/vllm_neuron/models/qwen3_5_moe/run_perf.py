@@ -41,6 +41,9 @@ def build_llm(args):
             "num_seqs_buckets": [args.concurrency],
             "ep_degree": args.tp,
             "max_prefills_per_batch": args.prefill_batch,
+            # 0: the decode graph does not gather the full logits for logprobs (an all-gather of [batch, vocab]
+            # and its transpose on every step). vLLM's model default (20) would turn the gather on.
+            "max_logprobs": args.max_logprobs,
         },
     }
     kwargs = {}
@@ -178,6 +181,9 @@ def main():
     parser.add_argument("--prefill-tpad", type=int, default=256,
                         help="Per-row prefill length T_pad. Every prompt must fit in T_pad. The prefill "
                              "bucket is prefill_batch * T_pad. The default 256 equals max_model_len.")
+    parser.add_argument("--max-logprobs", type=int, default=0,
+                        help="neuron_config.max_logprobs. The default 0 compiles the graphs without the full-logits "
+                             "gather (the requests here ask for no logprobs); N > 0 or -1 keeps it.")
     args = parser.parse_args()
     if args.prefill_batch < 1 or args.concurrency % args.prefill_batch:
         raise ValueError(f"--prefill-batch ({args.prefill_batch}) must be >= 1 and divide "
