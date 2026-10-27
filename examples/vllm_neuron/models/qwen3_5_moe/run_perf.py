@@ -30,12 +30,22 @@ PROMPTS = [
 ]
 
 
+def auto_sampling_dp(sampling_dp, tp, decode_batch):
+    """--sampling-dp, or by default TP at TP 128 (LNC-1) when the decode batch is a multiple of TP, else 1. At TP 128
+    the all-rank top-k gather of 128 x 256 candidates costs 1-1.5 ms per decode step; sampling_dp 128 removes it
+    (sampling_dp 8 hangs at TP 128)."""
+    if sampling_dp is not None:
+        return sampling_dp
+    return tp if tp == 128 and decode_batch % tp == 0 else 1
+
+
 def build_llm(args):
+    sdp = auto_sampling_dp(args.sampling_dp, args.tp, args.concurrency)
     additional_config = {
         "neuron_config": {
             "quantization": "bf16",
             "on_device_sampling_config": (
-                {"sampling_dp_degree": args.sampling_dp} if args.sampling_dp > 1 else {}
+                {"sampling_dp_degree": sdp} if sdp > 1 else {}
             ),
             "num_batched_tokens_buckets": [args.prefill_batch * args.prefill_tpad],
             "num_seqs_buckets": [args.concurrency],
@@ -174,10 +184,11 @@ def main():
     parser.add_argument("--prefill-batch", type=int, default=1,
                         help="Prompts prefilled together in one step (batched prefill). Must divide "
                              "--concurrency. The default 1 prefills one sequence at a time.")
-    parser.add_argument("--sampling-dp", type=int, default=1,
+    parser.add_argument("--sampling-dp", type=int, default=None,
                         help="Sampling data-parallel degree (on_device_sampling_config.sampling_dp_degree). With N > 1, an "
                              "all-to-all gives each rank batch/N rows over N vocab shards, so the top-k gather "
-                             "spans TP/N ranks. The default 1 keeps the all-rank gather.")
+                             "spans TP/N ranks. 1 keeps the all-rank gather. Default: TP at TP 128 (LNC-1) when "
+                             "the decode batch is a multiple of TP, else 1.")
     parser.add_argument("--prefill-tpad", type=int, default=256,
                         help="Per-row prefill length T_pad. Every prompt must fit in T_pad. The prefill "
                              "bucket is prefill_batch * T_pad. The default 256 equals max_model_len.")

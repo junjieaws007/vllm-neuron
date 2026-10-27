@@ -10,6 +10,15 @@ os.environ["VLLM_NEURON_COMPILATION_TIMEOUT"] = "3600"
 os.environ["VLLM_WORKER_TIMEOUT"] = "3600"
 
 
+def auto_sampling_dp(sampling_dp, tp, decode_batch):
+    """--sampling-dp, or by default TP at TP 128 (LNC-1) when the decode batch is a multiple of TP, else 1. At TP 128
+    the all-rank top-k gather of 128 x 256 candidates costs 1-1.5 ms per decode step; sampling_dp 128 removes it
+    (sampling_dp 8 hangs at TP 128)."""
+    if sampling_dp is not None:
+        return sampling_dp
+    return tp if tp == 128 and decode_batch % tp == 0 else 1
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--tp", type=int, default=64,
@@ -86,10 +95,11 @@ def main():
              "batched runs; use 1 to measure true batch-1 decode latency (a single request "
              "is otherwise padded to the 128 bucket). Must be >= --concurrency.",
     )
-    parser.add_argument("--sampling-dp", type=int, default=1,
+    parser.add_argument("--sampling-dp", type=int, default=None,
                         help="Sampling data-parallel degree (on_device_sampling_config.sampling_dp_degree). With N > 1, an "
                              "all-to-all gives each rank batch/N rows over N vocab shards, so the top-k gather "
-                             "spans TP/N ranks. The default 1 keeps the all-rank gather.")
+                             "spans TP/N ranks. 1 keeps the all-rank gather. Default: TP at TP 128 (LNC-1) when "
+                             "the decode batch is a multiple of TP, else 1.")
     parser.add_argument(
         "--prefill-tpad",
         type=int,
@@ -132,11 +142,12 @@ def main():
         _pf_batch = _conc
     _prefill_total = _pf_tpad * _pf_batch
 
+    sdp = auto_sampling_dp(args.sampling_dp, args.tp, args.num_seqs_bucket)
     additional_config = {
         "neuron_config": {
             "quantization": "bf16",
             "on_device_sampling_config": (
-                {"sampling_dp_degree": args.sampling_dp} if args.sampling_dp > 1 else {}
+                {"sampling_dp_degree": sdp} if sdp > 1 else {}
             ),
             "num_batched_tokens_buckets": [_prefill_total],
             "num_seqs_buckets": [args.num_seqs_bucket],
