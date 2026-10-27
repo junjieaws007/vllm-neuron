@@ -46,7 +46,7 @@ def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, con
 @nki.jit
 def qwen35_dn_layer_kernel_bf16(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
                                 post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
-                                v_mesh=None, top_k=10, li=None, lt=None):
+                                v_mesh=None, top_k=10, li=None, lt=None, ar_bf16=False):
     """qwen35_dn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
     wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
     from .bf16_moe_block import bf16_moe_fn
@@ -59,7 +59,7 @@ def qwen35_dn_layer_kernel_bf16(x, in_gamma3, w_in, conv_cache, rec_cache, slots
         w_in, conv_w, gate_params, norm_w, w_out = (t[lt] for t in (w_in, conv_w, gate_params, norm_w, w_out))
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
-                     wgu.shape[0], dv_full, tp_mesh, v_mesh)
+                     wgu.shape[0], dv_full, tp_mesh, v_mesh, nl.bfloat16 if ar_bf16 else nl.float32)
 
 
 def _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,

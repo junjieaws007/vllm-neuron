@@ -79,6 +79,7 @@ class _Layer(torch.nn.Module):
             self.register_buffer(f"{k}_ref", dn[f"{k}_cache"].clone(), persistent=False)
             self.register_buffer(f"{k}_h1", dn[f"{k}_cache"].clone(), persistent=False)
             self.register_buffer(f"{k}_st", dn[f"{k}_cache"].clone(), persistent=False)
+            self.register_buffer(f"{k}_bf", dn[f"{k}_cache"].clone(), persistent=False)
         # GK stacks: [2, ...] with the real tensor in row 1 and zeros in row 0, built on the host (as at load). The
         # routed experts stay per layer, as the bf16 model passes them.
         for k, v in {**dn, **moe}.items():
@@ -112,7 +113,12 @@ class _Layer(torch.nn.Module):
             x, self.st_in_gamma3, self.st_w_in, self.conv_st, self.rec_st, self.slots, self.st_conv_w,
             self.st_gate_params, self.st_norm_w, w_out_st, self.st_gamma3, self.st_router_w, local_ids, self.wgu,
             self.wd, self.st_sh_gu, self.st_sh_d, self.st_sh_g, dv_full=DV, tp_mesh=self.mesh, top_k=TOP_K, li=1, lt=1)
-        return y, part, h1, y_st
+        # bf16 all-reduces (VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+        y_bf, _, _ = wrap_nki(qwen35_dn_layer_kernel_bf16)[1](
+            x, *dn, self.conv_bf, self.rec_bf, self.slots, self.conv_w, self.gate_params, self.norm_w, w_out,
+            self.gamma3, self.router_w, local_ids, self.wgu, self.wd, self.sh_gu, self.sh_d, self.sh_g, dv_full=DV,
+            tp_mesh=self.mesh, top_k=TOP_K, ar_bf16=True)
+        return y, part, h1, y_st, y_bf
 
 
 class _Moe(torch.nn.Module):
@@ -212,3 +218,18 @@ def test_dn_layer_kernel_bf16_matches_the_composed_layer(mode):
           f"|x| {x.float().abs().max():.3f} |mix| {mix.abs().max():.3f} |moe| {moe_sum.abs().max():.3f}")
     assert rank_spread == 0.0
     assert cos > 0.9999 and rel < 2e-2
+    if mode == "full":  # bf16 all-reduces: the same layer, the sums rounded in bf16
+        ybs = torch.stack([o[4].float() for o in outs])
+        rel_b = ((ybs - y_ref).abs().amax(dim=(1, 2)) / y_ref.abs().max()).max().item()
+        cos_b = min(torch.nn.functional.cosine_similarity(y.double().flatten(), y_ref.double().flatten(), dim=0).item()
+                    for y in ybs)
+        # the same error size from the sums alone: the MoE partials rounded to bf16 and summed in bf16 in rank order
+        acc = torch.zeros_like(y_ref).to(bf)
+        for p_ in parts:
+            acc = (acc.float() + p_[0].float().to(bf).float()).to(bf)
+        rel_e = ((h1 + acc).float() - y_ref).abs().max().item() / y_ref.abs().max().item()
+        print(f"WORLD={WORLD} bf16 all-reduces: max rel |y - y_ref| {rel_b:.3e} (fp32 ARs {rel:.3e}), min cos "
+              f"{cos_b:.8f}, rank spread {(ybs - ybs[0]).abs().max().item():.3e}; host emulation (bf16 partials, "
+              f"sequential bf16 sum) max rel {rel_e:.3e}")
+        assert (ybs - ybs[0]).abs().max().item() == 0.0
+        assert cos_b > 0.998 and rel_b < 3 * max(rel_e, 1e-2)  # the error of bf16 sums, not a wrong layer

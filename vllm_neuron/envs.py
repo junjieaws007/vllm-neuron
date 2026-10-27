@@ -548,8 +548,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_BACKEND_QWEN35_GK_STACKS": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_STACKS")
     ),
-    # Qwen3.5 MXFP4 decode layer kernels: run the mixer and MoE all-reduces in bf16 (the partials rounded to bf16,
-    # half the bytes) instead of fp32. The sums round in bf16, so outputs change; off by default.
+    # Qwen3.5 decode layer kernels (MXFP4 and bf16): run the mixer and MoE all-reduces in bf16 (the partials rounded to
+    # bf16, half the bytes) instead of fp32. The sums round in bf16, so outputs change; off by default.
     "VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16")) is True
     ),

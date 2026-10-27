@@ -87,7 +87,8 @@ def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_
 @nki.jit
 def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g,
                                   sin_k_g, bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids,
-                                  wgu, wd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None):
+                                  wgu, wd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None,
+                                  ar_bf16=False):
     """qwen35_attn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
     wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
     from .bf16_moe_block import bf16_moe_fn
@@ -100,7 +101,8 @@ def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1
         w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w = (t[lt] for t in (w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w))
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
-                       mask_g, k_cache, v_cache, slots, g, moe_fn, wgu.shape[0], tp_mesh, softmax_scale)
+                       mask_g, k_cache, v_cache, slots, g, moe_fn, wgu.shape[0], tp_mesh, softmax_scale,
+                       nl.bfloat16 if ar_bf16 else nl.float32)
 
 
 def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g, mask_g,

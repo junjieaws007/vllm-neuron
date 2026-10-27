@@ -84,7 +84,8 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
     """x: the normed rows (prequant, with aff) or the residual stream (with gamma3, router_w and local_ids: norm and
     router in-kernel). mesh: replica groups (rank tuples) or a ncc.ReplicaGroup for the in-kernel all-reduce.
     out [T, H] fp32 / aff_out [T, E_L] fp32: the caller's buffers (a layer kernel passes private_hbm scratch); by
-    default out is a new kernel output."""
+    default out is a new kernel output. A bf16 out (the layer kernels' ar_bf16) rounds the partial to bf16 and makes
+    the all-reduce bf16."""
     full = gamma3 is not None
     assert full != (aff is not None), "give either aff (prequant) or gamma3 + router_w + local_ids"
     T, H = x.shape
@@ -101,8 +102,9 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
     assert Is <= 32
     if out is None:
         out = nl.ndarray((T, H), dtype=f32, buffer=nl.shared_hbm)
+    odt = out.dtype  # fp32, or bf16 for a bf16 all-reduce
     # the partial goes to private HBM when it is all-reduced in-kernel (LNC-1: collective buffers must be private_hbm)
-    part = nl.ndarray((T, H), dtype=f32, buffer=nl.private_hbm) if mesh is not None else out
+    part = nl.ndarray((T, H), dtype=odt, buffer=nl.private_hbm) if mesh is not None else out
 
     # ---- expert weight streams, in the order the matmul loops consume them ----
     gu_seq = [(e, kt) for e in range(E_L) for kt in range(HT)]
@@ -246,7 +248,12 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
             else:  # last expert on Vector (it is the tail): + prod, + shared (the model's order), store
                 nisa.tensor_tensor(dst=a_n, data1=a_n, data2=prod, op=nl.add)
                 nisa.tensor_tensor(dst=a_n, data1=a_n, data2=sh_out[:, n * NCOL:(n + 1) * NCOL], op=nl.add)
-                nisa.dma_copy(dst=part[:, n * NCOL:(n + 1) * NCOL], src=a_n, dge_mode=DGE)
+                if odt == f32:
+                    nisa.dma_copy(dst=part[:, n * NCOL:(n + 1) * NCOL], src=a_n, dge_mode=DGE)
+                else:  # round the fp32 partial to bf16 for the bf16 all-reduce
+                    a_b = nl.ndarray((T, NCOL), dtype=odt, buffer=nl.sbuf)
+                    nisa.tensor_copy(dst=a_b, src=a_n)
+                    nisa.dma_copy(dst=part[:, n * NCOL:(n + 1) * NCOL], src=a_b, dge_mode=DGE)
         if e == 0:  # shared down after expert 0's down in program order (its buffers must not be reused by hT(0))
             sh_out = nl.ndarray((T, H), dtype=f32, buffer=nl.sbuf)  # added after the routed sum (the model's order)
             for n in range(NH):
@@ -256,7 +263,7 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
                 nisa.tensor_scalar(dst=sh_out[:, n * NCOL:(n + 1) * NCOL], data=pd, op0=nl.multiply, operand0=sgate)
     if mesh is not None:
         rg = mesh if isinstance(mesh, ncc.ReplicaGroup) else ncc.ReplicaGroup([list(cell) for cell in mesh])
-        red = nl.ndarray((T, H), dtype=f32, buffer=nl.private_hbm)
+        red = nl.ndarray((T, H), dtype=odt, buffer=nl.private_hbm)
         ncc.all_reduce(srcs=[part], dsts=[red], replica_group=rg, op=nl.add)
         nisa.dma_copy(dst=out, src=red, dge_mode=DGE)
     return out
