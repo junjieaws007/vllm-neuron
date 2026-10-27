@@ -607,7 +607,11 @@ def deltanet_decode_v4_body(hn_sb, w_in, conv_cache, rec_cache, slot_sb, conv_w,
     w_in_sb = nl.ndarray((128, HT, CIN), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=w_in_sb, src=w_in.reshape((HT, 128, CIN)).ap(pattern=[[CIN, 128], [128 * CIN, HT], [1, CIN]],
                                                                     offset=0), dge_mode=DGE)
-    w_out_sb = nl.ndarray((Dv, H), dtype=f32, buffer=nl.sbuf)
+    # w_out fp32, or bf16 (bf16 values, e.g. the giga kernel's stack): the out_proj then runs as a bf16 matmul, which gives
+    # the fp32 matmul's sums on bf16 values (exact products, fp32 PSUM) at the bf16 rate
+    wdt = w_out.dtype
+    assert wdt in (f32, bf16)
+    w_out_sb = nl.ndarray((Dv, H), dtype=wdt, buffer=nl.sbuf)
     nisa.dma_copy(dst=w_out_sb, src=w_out, dge_mode=DGE)
     hT = nl.ndarray((128, HT, Np), dtype=bf16, buffer=nl.sbuf)
     TB = 8  # transposes per PSUM bank, one evacuation per bank
@@ -763,7 +767,7 @@ def deltanet_decode_v4_body(hn_sb, w_in, conv_cache, rec_cache, slot_sb, conv_w,
     # ---- Stage D: out_proj (fp32, as nn.Linear on o.float()): o^T stationary (exact PE transpose), w_out streamed ----
     poT = nl.ndarray((Dv, Np), dtype=bf16, buffer=nl.psum)
     nisa.nc_transpose(dst=poT, data=res, engine=nisa.engine.tensor)
-    oT = nl.ndarray((Dv, Np), dtype=f32, buffer=nl.sbuf)
+    oT = nl.ndarray((Dv, Np), dtype=wdt, buffer=nl.sbuf)  # res is bf16: exact in either dtype
     nisa.tensor_copy(dst=oT, src=poT, engine=ACT)
     NC = 512
     for n in range(H // NC):

@@ -2956,8 +2956,10 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             self.model.register_buffer(attr, loaded, persistent=False)
         self.model.gk_stacks_loaded = bool(gk_specs)
 
-    # Decode giga-kernel stacks (step D): key -> (layer type, or None for every layer; parameter path in the layer).
-    # The decode layer kernels read stacks[i]; the per-layer parameters stay for prefill.
+    # Decode giga-kernel stacks (step D): key -> (layer type, or None for every layer; parameter path in the layer[;
+    # stack dtype, default the parameter's]). The decode layer kernels read stacks[i]; the per-layer parameters stay for
+    # prefill. dn_w_out is held in bf16: the fp32 parameter holds the bf16 checkpoint values (lossless), and the DeltaNet
+    # kernels then run the out_proj as a bf16 matmul (same sums).
     GK_STACKS = {
         "in_norm": (None, "input_layernorm.weight"),
         "moe_post_norm": (None, "mlp.experts.post_attention_layernorm.weight"),
@@ -2970,7 +2972,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         "moe_sh_d": (None, "mlp.experts.shared_down_proj_weight"),
         "moe_sh_g": (None, "mlp.experts.shared_expert_gate.weight"),
         "dn_w_in": ("linear_attention", "linear_attn.w_in"),
-        "dn_w_out": ("linear_attention", "linear_attn.w_out"),
+        "dn_w_out": ("linear_attention", "linear_attn.w_out", torch.bfloat16),
         "dn_conv_w": ("linear_attention", "linear_attn.conv1d.weight"),
         "dn_A_log": ("linear_attention", "linear_attn.A_log"),
         "dn_dt_bias": ("linear_attention", "linear_attn.dt_bias"),
@@ -3014,7 +3016,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         layers = self.model.layers
         specs = []
         for key in self.gk_stack_keys():
-            ltype, path = self.GK_STACKS[key]
+            ltype, path, *stack_dtype = self.GK_STACKS[key]
             idx = [i for i, layer in enumerate(layers) if ltype is None or layer.layer_type == ltype]
             per_layer = [mappings[f"model.layers.{i}.{path}"] for i in idx]
             per_layer = [k if isinstance(k, list) else [k] for k in per_layer]
@@ -3023,13 +3025,15 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             param0 = layers[idx[0]].get_parameter(path)
             loader = get_weight_loader(param0)
 
-            def transform(slices, rank, loader=loader, nkeys=nkeys, n=len(idx), dtype=param0.dtype):
+            dtype = stack_dtype[0] if stack_dtype else param0.dtype
+
+            def transform(slices, rank, loader=loader, nkeys=nkeys, n=len(idx), dtype=dtype):
                 assert len(slices) == nkeys * n, (len(slices), nkeys, n)
                 return torch.stack([loader.load(slices[j * nkeys:(j + 1) * nkeys], rank).to(dtype)
                                     for j in range(n)])
 
             specs.append((f"gk_{key}", [k for keys in per_layer for k in keys],
-                          SafetensorsWeightLoader(transform=transform), (len(idx), *param0.shape), param0.dtype))
+                          SafetensorsWeightLoader(transform=transform), (len(idx), *param0.shape), dtype))
         return specs
 
 
