@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: bool | None = None
+    VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
     # composers are the only sequence-parallel decode path, so a refused shape
@@ -545,6 +546,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kind). Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4. Set 1 or 0 to force it on or off for both.
     "VLLM_NEURON_BACKEND_QWEN35_GK_STACKS": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_STACKS")
+    ),
+    # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
+    # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs
+    # apart still run. Off by default: a shape that no warm-up compiled would not fail, it would run a wrong graph.
+    "VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP")) is True
     ),
     "VLLM_NEURON_QWEN3_INTREE_MLP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INTREE_MLP")) is not False

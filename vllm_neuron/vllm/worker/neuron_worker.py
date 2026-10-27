@@ -45,6 +45,7 @@ from vllm_neuron.model.interfaces import SupportsEncoderWarmup
 from vllm_neuron.utils.bucket_utils import segmented_prefill_supports_q_len
 from vllm_neuron.utils.neuron_utils import (
     in_lane_grad_mode,
+    mark_warmup_done,
     lnc1_kernels_only_for,
     set_lnc1_kernels_only,
 )
@@ -1936,6 +1937,7 @@ class NeuronWorker(WorkerBase):
 
 
         """
+        mark_warmup_done(False)  # forwards during the warm-up keep the full guard evaluation
         if self.model_runner is None or self.model_runner.model is None:
             logger.warning(
                 "Model not loaded yet. Skipping warmup. "
@@ -2139,6 +2141,13 @@ class NeuronWorker(WorkerBase):
         # bucket. Native backend and caching-precompile only. A later warm start
         # loads the package automatically, so no explicit load call runs.
         self._save_compile_cache_artifacts()
+
+        # Every graph this worker runs is compiled now, so model forwards may skip the dynamo guard evaluation
+        # (opt-in, VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP; see model_forward_context). Not when an env var
+        # skipped a warm-up phase: its graphs compile on first use, which needs the full guards. A phase that the
+        # disaggregated role skips never runs on this worker.
+        mark_warmup_done(not (envs.VLLM_NEURON_SKIP_PREFILL_DECODE_WARMUP or envs.VLLM_NEURON_SKIP_PREFILL_WARMUP
+                              or envs.VLLM_NEURON_SKIP_DECODE_WARMUP))
 
         num_batched_tokens_buckets = (
             self.model_runner.neuron_config.num_batched_tokens_buckets

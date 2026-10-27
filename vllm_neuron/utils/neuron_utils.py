@@ -106,12 +106,30 @@ def can_run_kernel(
     return device_str != "cpu"
 
 
+_warmup_done = False
+
+
+def mark_warmup_done(done: bool = True) -> None:
+    """Record (per process) whether the worker's warm-up has compiled every model graph. NeuronWorker's
+    compile_or_warm_up_model clears it when a warm-up starts and sets it when the warm-up ends, so a later warm-up
+    never runs forwards with the guard evaluation skipped."""
+    global _warmup_done
+    _warmup_done = done
+
+
 def model_forward_context(
     vllm_config: VllmConfig,
 ) -> contextlib.AbstractContextManager[None]:
-    """Context manager for model forward: skips fail_on_recompile in CPU mode."""
+    """Context manager for model forward: skips fail_on_recompile in CPU mode.
+
+    With VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP, a forward after the warm-up also skips the dynamo guard
+    evaluation (skip_guard_eval_unsafe). Each forward checks ~1 guard per graph input (~1200 inputs for Qwen3.5 60L
+    at LNC-1, ~4 ms per decode step on trn3), and the slowest of the ranks sets every collective.
+    """
     if envs.VLLM_NEURON_CPU_MODE and vllm_config.model_config.enforce_eager:
         return contextlib.nullcontext()
+    if _warmup_done and envs.VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP:
+        return torch.compiler.set_stance("fail_on_recompile", skip_guard_eval_unsafe=True)
     return torch.compiler.set_stance("fail_on_recompile")
 
 
