@@ -28,13 +28,34 @@ import nki.language as nl
 
 from .deltanet_decode import DGE, deltanet_decode_v4_body
 from .moe_block_common import rms_norm_rows
-from .mxfp4_moe_block import _moe_block
 
 
 @nki.jit
 def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
                            post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
                            v_mesh=None, top_k=10):
+    moe_fn = mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k)
+    return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
+                     wg.shape[0], dv_full, tp_mesh, v_mesh)
+
+
+@nki.jit
+def qwen35_dn_layer_kernel_bf16(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
+                                post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
+                                v_mesh=None, top_k=10):
+    """qwen35_dn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
+    wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
+    from .bf16_moe_block import bf16_moe_fn
+
+    moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
+    return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
+                     wgu.shape[0], dv_full, tp_mesh, v_mesh)
+
+
+def _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
+              n_local_experts, dv_full, tp_mesh, v_mesh):
+    """The DeltaNet decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step (see
+    decode_layer_tail)."""
     N, H = x.shape
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
     f32, bf16 = nl.float32, nl.bfloat16
@@ -54,14 +75,15 @@ def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, con
     mix = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
     deltanet_decode_v4_body(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, mix,
                             dv_full, rg_v)
-    decode_layer_tail(xb, mix, mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k),
-                      rg_tp, y, wg.shape[0])
+    decode_layer_tail(xb, mix, moe_fn, rg_tp, y, n_local_experts)
     return y, conv_cache, rec_cache
 
 
 def mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k):
     """decode_layer_tail's MoE step for the MXFP4 W4A4 block: moe_fn(h1_hbm, out, aff_out, mesh) runs _moe_block
     (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into out."""
+    from .mxfp4_moe_block import _moe_block  # MXFP4 only (trn3): not imported on the bf16 path
+
     def moe_fn(h1_hbm, out, aff_out, mesh):
         _moe_block(h1_hbm, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, mesh,
                    out=out, aff_out=aff_out)

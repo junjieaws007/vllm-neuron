@@ -73,6 +73,28 @@ def _project(srcT, w_sb, c0, cw, n):
 def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g,
                              bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids, wg, sg, wd,
                              sd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10):
+    moe_fn = mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k)
+    return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
+                       mask_g, k_cache, v_cache, slots, g, moe_fn, wg.shape[0], tp_mesh, softmax_scale)
+
+
+@nki.jit
+def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g,
+                                  sin_k_g, bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids,
+                                  wgu, wd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10):
+    """qwen35_attn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
+    wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
+    from .bf16_moe_block import bf16_moe_fn
+
+    moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
+    return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
+                       mask_g, k_cache, v_cache, slots, g, moe_fn, wgu.shape[0], tp_mesh, softmax_scale)
+
+
+def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g, mask_g,
+                k_cache, v_cache, slots, g, moe_fn, n_local_experts, tp_mesh, softmax_scale):
+    """The attention decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step (see
+    decode_layer_tail)."""
     N, H = x.shape
     R = bt_g.shape[0]
     G = N // R
@@ -200,6 +222,5 @@ def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_
         nisa.dma_copy(dst=flat.ap(pattern=[[D, N], [1, D]], offset=0, vector_offset=slot_sb, indirect_dim=0),
                       src=rows, oob_mode=nisa.oob_mode.skip)
 
-    decode_layer_tail(xb, mix, mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k),
-                      rg_tp, y, wg.shape[0])
+    decode_layer_tail(xb, mix, moe_fn, rg_tp, y, n_local_experts)
     return y, k_cache, v_cache
