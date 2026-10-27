@@ -91,20 +91,31 @@ def dn_layer_rows(xb, in_gamma3, w_in, conv_cache, rec_cache, slot_sb, conv_w, g
     rms_norm_rows(xb, in_gamma3, hn)
 
     # ---- DeltaNet mixer (v4 body) + mixer all-reduce ----
-    mix = nl.ndarray((N, H), dtype=ar_dtype, buffer=nl.private_hbm)
+    mix = dn_mixer_rows(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, dv_full, rg_v,
+                        ar_dtype)
+    return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
+
+
+def dn_mixer_rows(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, dv_full, rg_v,
+                  ar_dtype=nl.float32):
+    """The DeltaNet mixer (v4 body) on the normed rows hn [N, H] bf16 (SBUF): returns this rank's mixer partial
+    [N, H] ar_dtype in private_hbm (the source of the mixer collective)."""
+    mix = nl.ndarray(hn.shape, dtype=ar_dtype, buffer=nl.private_hbm)
     deltanet_decode_v4_body(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, mix,
                             dv_full, rg_v)
-    return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
+    return mix
 
 
 def mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k):
     """decode_layer_tail's MoE step for the MXFP4 W4A4 block: moe_fn(h1_hbm, out, aff_out, mesh) runs _moe_block
-    (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into out."""
+    (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into out.
+    With xqdq [N, H] bf16 (the giga kernel's sequence-parallel path), h1_hbm is the normed rows and xqdq their MXFP4
+    QDQ: no norm and no x QDQ in the block (the router stays); mesh None leaves the partial in out."""
     from .mxfp4_moe_block import _moe_block  # lazy: a branch without the MX modules still imports this file
 
-    def moe_fn(h1_hbm, out, aff_out, mesh):
-        _moe_block(h1_hbm, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, mesh,
-                   out=out, aff_out=aff_out)
+    def moe_fn(h1_hbm, out, aff_out, mesh, xqdq=None):
+        _moe_block(h1_hbm, post_gamma3 if xqdq is None else None, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d,
+                   sh_g, top_k, mesh, xqdq=xqdq, out=out, aff_out=aff_out)
     return moe_fn
 
 

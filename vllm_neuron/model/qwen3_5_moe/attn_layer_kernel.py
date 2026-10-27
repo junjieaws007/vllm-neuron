@@ -141,7 +141,17 @@ def attn_layer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
                     mask_g, kc3, vc3, slots, g, moe_fn, n_local_experts, rg_tp, softmax_scale, ar_dtype=nl.float32):
     """_attn_layer on rows in SBUF: xb [N, H] bf16 (the layer input) in SBUF, kc3 / vc3 the caches as [nb, blk, D]
     (kernel-side views of the caller's tensors), returns the layer output [N, H] bf16 in SBUF."""
-    N, H = xb.shape
+    mix = attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g,
+                          bt_g, mask_g, kc3, vc3, slots, g, softmax_scale, ar_dtype)
+    return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
+
+
+def attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
+                    mask_g, kc3, vc3, slots, g, softmax_scale, ar_dtype=nl.float32, hn_hbm=None):
+    """The attention mixer of attn_layer_rows (input norm, attention on the row group, K/V cache write): returns this
+    rank's mixer partial [N, H] ar_dtype in private_hbm. With hn_hbm [N, H] bf16 (HBM: the normed rows, e.g. the giga
+    kernel's all-gathered ones) xb and in_gamma3 are unused: no norm here."""
+    N, H = (xb if hn_hbm is None else hn_hbm).shape
     R = bt_g.shape[0]
     G = N // R
     D = w_gate.shape[1]
@@ -164,9 +174,12 @@ def attn_layer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
 
     # ---- input_layernorm; the group's rows at a register offset (dynamic APs must touch DRAM: stage hn) ----
     hn = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
-    rms_norm_rows(xb, in_gamma3, hn)
-    hn_hbm = nl.ndarray((N, H), dtype=bf16, buffer=nl.private_hbm)
-    nisa.dma_copy(dst=hn_hbm, src=hn, dge_mode=DGE)
+    if hn_hbm is None:
+        rms_norm_rows(xb, in_gamma3, hn)
+        hn_hbm = nl.ndarray((N, H), dtype=bf16, buffer=nl.private_hbm)
+        nisa.dma_copy(dst=hn_hbm, src=hn, dge_mode=DGE)
+    else:
+        nisa.dma_copy(dst=hn, src=hn_hbm, dge_mode=DGE)
     g_sb = nl.ndarray((1, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=g_sb, src=g)
     x_g = nl.ndarray((R, 1, H), dtype=bf16, buffer=nl.private_hbm)
@@ -261,5 +274,4 @@ def attn_layer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
         flat = cache.reshape((nb * blk, D))
         nisa.dma_copy(dst=flat.ap(pattern=[[D, N], [1, D]], offset=0, vector_offset=slot_sb, indirect_dim=0),
                       src=rows, oob_mode=nisa.oob_mode.skip)
-
-    return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
+    return mix

@@ -2419,6 +2419,11 @@ class Qwen3_5MoeModel(nn.Module):
             kw.update(tp_mesh=st["tp_mesh"], softmax_scale=at[0].self_attn.scaling)
         dummy = torch.zeros(1, 1, dtype=torch.int32, device=x.device)
         step = {k: step.get(k, dummy) for k in STEP_KEYS}
+        mesh = kw["tp_mesh"]
+        if envs.VLLM_NEURON_BACKEND_QWEN35_GK_SP and len(mesh) == 1 and x.shape[0] == len(mesh[0]) \
+                and mesh[0] == tuple(range(len(mesh[0]))):
+            # sequence-parallel residual: this rank's row is its position in the TP group (= rank here)
+            kw.update(sp=True, sp_row=rank.reshape(-1)[:1].to(torch.int32).reshape(1, 1))
         caches = {}
         for i, layer in enumerate(dn):
             caches[f"conv_{i}"] = layer.linear_attn.conv_state_cache

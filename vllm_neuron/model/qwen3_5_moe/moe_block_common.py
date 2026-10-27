@@ -99,3 +99,53 @@ def rms_norm_rows(hb, gamma3, normed):
         nisa.scalar_tensor_tensor(dst=normed[:, n * NCOL:(n + 1) * NCOL], data=hb[:, n * NCOL:(n + 1) * NCOL],
                                   op0=nl.multiply, operand0=r, op1=nl.multiply,
                                   operand1=pg)  # bf16((h * r) * gamma)
+
+
+def rms_norm_shard(xs, gamma3, normed, exact=False):
+    """rms_norm_rows on one token row held across the partitions: xs [P, C] bf16 (SBUF), xs[p, c] = x[p * C + c] with
+    H = P * C, gamma3 [3, H] bf16 (HBM, split_gamma_bf16x3), normed [P, C] bf16 (SBUF). The same ops per element as
+    rms_norm_rows; the sum of squares adds per-partition sums across the partitions (a ones matmul of their exact bf16x3
+    split, fp32 PSUM), so it may round differently from the one-partition sum. exact=True sums the squares of the row on
+    one partition as rms_norm_rows does (an HBM round trip and one H-wide pass: bit-identical to it, slower)."""
+    P, C = xs.shape
+    H = P * C
+    f32, bf16 = nl.float32, nl.bfloat16
+    g3 = nl.ndarray((P, 3, C), dtype=bf16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=g3, src=gamma3.ap(pattern=[[C, P], [H, 3], [1, C]], offset=0), dge_mode=DGE)
+    g = nl.ndarray((P, C), dtype=f32, buffer=nl.sbuf)  # hi + mid + lo == 1 + w exactly in fp32
+    nisa.tensor_tensor(dst=g, data1=g3[:, 0, :], data2=g3[:, 1, :], op=nl.add)
+    nisa.tensor_tensor(dst=g, data1=g, data2=g3[:, 2, :], op=nl.add)
+    if exact:
+        row_hbm = nl.ndarray((1, H), dtype=bf16, buffer=nl.private_hbm)
+        nisa.dma_copy(dst=row_hbm.reshape((P, C)), src=xs, dge_mode=DGE)
+        row = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=row, src=row_hbm, dge_mode=DGE)
+        sq_row = nl.ndarray((1, H), dtype=bf16, buffer=nl.sbuf)
+        ss1 = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.activation(dst=sq_row, op=nl.square, data=row, reduce_op=nl.add, reduce_res=ss1,
+                        reduce_cmd=nisa.reduce_cmd.reset_reduce)
+        src_ss, K = ss1, 1
+    else:
+        ss = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.activation(dst=normed, op=nl.square, data=xs, reduce_op=nl.add, reduce_res=ss,
+                        reduce_cmd=nisa.reduce_cmd.reset_reduce)  # the squares are discarded (normed is overwritten)
+        src_ss, K = ss, P
+    ss = src_ss
+    ss3 = nl.ndarray((K, 3), dtype=bf16, buffer=nl.sbuf)  # ss as hi + mid + lo bf16 (exact)
+    rem = ss
+    for i in range(3):
+        nisa.tensor_copy(dst=ss3[:, i:i + 1], src=rem)
+        if i < 2:
+            r_ = nl.ndarray((K, 1), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=r_, data1=rem, data2=ss3[:, i:i + 1], op=nl.subtract)
+            rem = r_
+    ones = nl.ndarray((K, P), dtype=bf16, buffer=nl.sbuf)
+    nisa.memset(dst=ones, value=1.0)
+    pt = nl.ndarray((P, 3), dtype=f32, buffer=nl.psum)  # every partition: the column sums over the K partitions
+    nisa.nc_matmul(dst=pt, stationary=ones, moving=ss3)
+    tot = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_reduce(dst=tot, op=nl.add, data=pt, axis=1, keepdims=True)
+    r = nl.ndarray((P, 1), dtype=f32, buffer=nl.sbuf)
+    nisa.activation(dst=r, op=nl.rsqrt, data=tot, scale=1.0 / H, bias=NORM_EPS)
+    nisa.scalar_tensor_tensor(dst=normed, data=xs, op0=nl.multiply, operand0=r, op1=nl.multiply,
+                              operand1=g)  # bf16((h * r) * gamma)

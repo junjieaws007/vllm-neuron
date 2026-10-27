@@ -91,6 +91,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16: bool = False
     VLLM_NEURON_BACKEND_QWEN35_GK: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_GK_SP: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -558,6 +559,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # decode giga kernel, qwen3_5_moe/qwen35_gk.py) instead of one layer kernel per layer. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_GK": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK")) is True
+    ),
+    # With VLLM_NEURON_BACKEND_QWEN35_GK, at a decode batch of one row per TP rank: keep the residual stream sequence
+    # parallel in the giga kernel (one row per rank; reduce-scatter + all-gather instead of the all-reduces, the norms
+    # and the MoE input QDQ on the row). Outputs change at the rounding level. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_GK_SP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_SP")) is True
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs

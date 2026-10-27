@@ -7,6 +7,10 @@ routed experts per layer, not stacked), per-rank out-projections and local exper
 The reference runs qwen35_dn_layer_kernel_bf16 / qwen35_attn_layer_kernel_bf16 one after the other (li / lt into the
 same stacks, each layer's output into the next) on one copy of the caches; the giga kernel runs once on another copy.
 The giga kernel runs the same bodies in the same order, so its output and every cache must be bit-identical.
+
+test_bf16_giga_kernel_sp_matches_the_giga_kernel: the sequence-parallel residual (one residual row per rank,
+reduce-scatter / all-gather instead of the all-reduces, the norms on the row) vs sp=False, with fp32 and bf16
+collectives, bit-identical with sp="exact" (the row norms sum their squares as sp=False does).
 Needs trn2 at LNC-1: NEURON_LOGICAL_NC_CONFIG=1 NEURON_RT_VIRTUAL_CORE_SIZE=1 NEURON_RT_NUM_CORES=128.
 GK_WORLD sets the rank count (default 128).
 """
@@ -58,6 +62,8 @@ def _stacks():
 
 
 class _Gk(torch.nn.Module):
+    COPIES = ("ref", "gk")
+
     def __init__(self, st, experts, dn, at):
         super().__init__()
         for k, v in {**st, **experts}.items():
@@ -65,7 +71,7 @@ class _Gk(torch.nn.Module):
         for k in ("pos", "bt", "cos_hf", "sin_hf", "slots"):
             self.register_buffer(f"at_{k}", at[k], persistent=False)
         self.register_buffer("dn_slots", dn["slots"], persistent=False)
-        for c in ("ref", "gk"):  # one copy of every cache per run
+        for c in self.COPIES:  # one copy of every cache per run
             for i in range(2):
                 self.register_buffer(f"conv_{c}{i}", dn["conv_cache"].clone(), persistent=False)
                 self.register_buffer(f"rec_{c}{i}", (dn["rec_cache"] * (1.0 + i)).clone(), persistent=False)
@@ -79,12 +85,10 @@ class _Gk(torch.nn.Module):
 
         self.gk_kernel = make_qwen35_decode_gk(TYPES, bf16=True)  # outside the traced forward (exec), as the model does
 
-    def forward(self, x, local_ids, dn_w_out, at_o, g):
+    def _inputs(self, local_ids, dn_w_out, at_o, g):
+        """The kernels' weights (GK stacks), the routed experts and the giga kernel's per-step inputs."""
         import vllm_neuron.functional as NF
-        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from vllm_neuron.model.qwen3_5_moe.attn_layer_kernel import qwen35_attn_layer_kernel_bf16
-        from vllm_neuron.model.qwen3_5_moe.dn_layer_kernel import qwen35_dn_layer_kernel_bf16
         from vllm_neuron.model.qwen3_5_moe.model_bf16 import decode_rope_tables
         from vllm_neuron.model.qwen3_5_moe.qwen35_gk import AT_KEYS, DN_KEYS, gk_all_keys
 
@@ -98,6 +102,20 @@ class _Gk(torch.nn.Module):
         w = {k: getattr(self, k) for k in gk_all_keys(True) + DN_KEYS + AT_KEYS if k not in ("dn_w_out", "at_o")}
         w.update(dn_w_out=dn_w_out, at_o=at_o)
         experts = {k: getattr(self, k) for k in self.expert_keys}
+        step = dict(local_ids=local_ids, dn_slots=self.dn_slots, cos_hf=self.at_cos_hf, sin_hf=self.at_sin_hf,
+                    cos_k=cos_k, sin_k=sin_k, bt_g=bt_g, mask=mask, kv_slots=self.at_slots, g=g)
+        return w, experts, step
+
+    def _caches(self, c):
+        return {f"{k}_{i}": getattr(self, f"{k}_{c}{i}") for k in ("conv", "rec", "k", "v") for i in range(2)}
+
+    def forward(self, x, local_ids, dn_w_out, at_o, g):
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from vllm_neuron.model.qwen3_5_moe.attn_layer_kernel import qwen35_attn_layer_kernel_bf16
+        from vllm_neuron.model.qwen3_5_moe.dn_layer_kernel import qwen35_dn_layer_kernel_bf16
+
+        w, experts, step = self._inputs(local_ids, dn_w_out, at_o, g)
         moe = [w[k] for k in ("post_g3", "router_w")]
         shared = [w[k] for k in ("sh_gu", "sh_d", "sh_g")]
 
@@ -115,18 +133,14 @@ class _Gk(torch.nn.Module):
             else:
                 y, _, _ = wrap_nki(qwen35_attn_layer_kernel_bf16)[1](
                     y, w["in_g3"], w["at_qkv"], w["at_gate"], w["at_o"], w["at_qn1"], w["at_kn1"], w["at_kn"],
-                    self.at_cos_hf, self.at_sin_hf, cos_k, sin_k, bt_g, mask, getattr(self, f"k_ref{i_at}"),
-                    getattr(self, f"v_ref{i_at}"), self.at_slots, g, *moe, local_ids, *routed, *shared,
-                    tp_mesh=self.mesh, softmax_scale=D ** -0.5, top_k=tdn.TOP_K, li=li, lt=i_at)
+                    self.at_cos_hf, self.at_sin_hf, step["cos_k"], step["sin_k"], step["bt_g"], step["mask"],
+                    getattr(self, f"k_ref{i_at}"), getattr(self, f"v_ref{i_at}"), self.at_slots, g, *moe, local_ids,
+                    *routed, *shared, tp_mesh=self.mesh, softmax_scale=D ** -0.5, top_k=tdn.TOP_K, li=li, lt=i_at)
                 i_at += 1
 
         # the giga kernel
-        step = dict(local_ids=local_ids, dn_slots=self.dn_slots, cos_hf=self.at_cos_hf, sin_hf=self.at_sin_hf,
-                    cos_k=cos_k, sin_k=sin_k, bt_g=bt_g, mask=mask, kv_slots=self.at_slots, g=g)
-        caches = dict(conv_0=self.conv_gk0, conv_1=self.conv_gk1, rec_0=self.rec_gk0, rec_1=self.rec_gk1,
-                      k_0=self.k_gk0, v_0=self.v_gk0, k_1=self.k_gk1, v_1=self.v_gk1)
-        out = wrap_nki(self.gk_kernel)[1](x, **w, **step, **caches, **experts, dv_full=tdn.DV, tp_mesh=self.mesh,
-                                          softmax_scale=D ** -0.5, top_k=tdn.TOP_K)
+        out = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("gk"), **experts, dv_full=tdn.DV,
+                                          tp_mesh=self.mesh, softmax_scale=D ** -0.5, top_k=tdn.TOP_K)
         return (y, out[0], self.conv_ref0, self.conv_gk0, self.conv_ref1, self.conv_gk1, self.rec_ref0, self.rec_gk0,
                 self.rec_ref1, self.rec_gk1, self.k_ref0, self.k_gk0, self.v_ref0, self.v_gk0, self.k_ref1, self.k_gk1,
                 self.v_ref1, self.v_gk1)
@@ -138,9 +152,8 @@ def _load(st, experts, dn, at):
     return torch.compile(_Gk(st, experts, dn, at).to("neuron:0"), fullgraph=True, backend=get_compile_backend_name())
 
 
-@pytest.mark.parametrize("pattern", [TYPES])
-def test_bf16_giga_kernel_matches_the_layer_kernels(pattern):
-    x, st, experts, dn, at = _stacks()
+def _rank_inputs():
+    """Per rank: out-projections (scaled per rank), the attention row group and the local expert ids."""
     _, w_out0 = tdn._dn_tensors()
     _, w_o0 = tat._attn_tensors()
     w_out0 = w_out0 / WORLD
@@ -148,9 +161,13 @@ def test_bf16_giga_kernel_matches_the_layer_kernels(pattern):
     at_os = [torch.stack([(w_o0.float() * (1.0 + r / WORLD) / G).to(torch.bfloat16),
                           (w_o0.float() * (1.0 - r / (2 * WORLD)) / G).to(torch.bfloat16)]) for r in range(WORLD)]
     group = [torch.tensor([[r // (WORLD // G)]], dtype=torch.int32) for r in range(WORLD)]
-    local_ids = tdn._local_ids()
-    outs = tdn._run(partial(_load, st, experts, dn, at),
-                    [(x, local_ids[r], dn_w_outs[r], at_os[r], group[r]) for r in range(WORLD)])
+    return [(tdn._local_ids()[r], dn_w_outs[r], at_os[r], group[r]) for r in range(WORLD)]
+
+
+@pytest.mark.parametrize("pattern", [TYPES])
+def test_bf16_giga_kernel_matches_the_layer_kernels(pattern):
+    x, st, experts, dn, at = _stacks()
+    outs = tdn._run(partial(_load, st, experts, dn, at), [(x, *ri) for ri in _rank_inputs()])
     names = ["y", "conv0", "conv1", "rec0", "rec1", "k0", "v0", "k1", "v1"]
     for r, o in enumerate(outs):
         for i, name in enumerate(names):
@@ -161,3 +178,56 @@ def test_bf16_giga_kernel_matches_the_layer_kernels(pattern):
                 print(f"rank {r} {name}: identical {same} (max |diff| {d:.3e}, |ref| {ref.float().abs().max():.3e})")
             assert same, f"rank {r}: the bf16 giga kernel's {name} differs from the layer kernels'"
     assert all(torch.equal(o[0], outs[0][0]) for o in outs), "the ranks' outputs differ"
+
+
+class _GkSp(_Gk):
+    """The giga kernel with sp=False and with sp (True or "exact") on two copies of the caches."""
+    COPIES = ("gk", "sp")
+
+    def __init__(self, st, experts, dn, at, ar_bf16, sp):
+        super().__init__(st, experts, dn, at)
+        self.ar_bf16, self.sp = ar_bf16, sp
+
+    def forward(self, x, local_ids, dn_w_out, at_o, g, sp_row):
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        w, experts, step = self._inputs(local_ids, dn_w_out, at_o, g)
+        kw = dict(dv_full=tdn.DV, tp_mesh=self.mesh, softmax_scale=D ** -0.5, top_k=tdn.TOP_K, ar_bf16=self.ar_bf16)
+        y = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("gk"), **experts, **kw)[0]
+        y_sp = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("sp"), **experts, sp_row=sp_row, sp=self.sp,
+                                           **kw)[0]
+        gk, sp = self._caches("gk"), self._caches("sp")
+        return (y, y_sp, *(t for k in gk for t in (gk[k], sp[k])))
+
+
+def _load_sp(st, experts, dn, at, ar_bf16, sp):
+    from vllm_neuron.envs import get_compile_backend_name
+
+    return torch.compile(_GkSp(st, experts, dn, at, ar_bf16, sp).to("neuron:0"), fullgraph=True,
+                         backend=get_compile_backend_name())
+
+
+@pytest.mark.parametrize("ar_bf16,sp", [(False, "exact"), (True, "exact"), (False, True)])
+def test_bf16_giga_kernel_sp_matches_the_giga_kernel(ar_bf16, sp):
+    """sp="exact": bit-identical to sp=False. sp=True (the model's: cross-partition sums of squares in the row norms):
+    close, reported with its rounding-level error (bf16 MoE: no fp4 rounding to amplify it)."""
+    if WORLD != N:
+        pytest.skip(f"the sequence-parallel residual needs one row per rank (N {N}, world {WORLD})")
+    x, st, experts, dn, at = _stacks()
+    rows = [torch.tensor([[r]], dtype=torch.int32) for r in range(WORLD)]
+    outs = tdn._run(partial(_load_sp, st, experts, dn, at, ar_bf16, sp),
+                    [(x, *ri, rows[r]) for r, ri in enumerate(_rank_inputs())])
+    names = ["y"] + [f"{k}{i}" for k in ("conv", "rec", "k", "v") for i in range(2)]
+    bad = []
+    for r, o in enumerate(outs):
+        for i, name in enumerate(names):
+            ref, spo = o[2 * i].float(), o[2 * i + 1].float()
+            rel = ((spo - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt().clamp(min=1e-30)).item()
+            if r == 0 or (rel > 0 and len(bad) < 8):
+                same = (o[2 * i] == o[2 * i + 1]).float().mean().item()
+                print(f"rank {r} {name}: identical {same * 100:.2f}%, rel rms {rel:.2e}, "
+                      f"max |diff| {(spo - ref).abs().max():.3e} (|ref| {ref.abs().max():.3e})")
+            if rel > (0.0 if sp == "exact" else 1e-2):
+                bad.append((r, name, rel))
+    assert not bad, f"sp={sp} differs from sp=False: {bad[:8]}"
+    assert all(torch.equal(o[1], outs[0][1]) for o in outs), "the ranks' sp outputs differ"

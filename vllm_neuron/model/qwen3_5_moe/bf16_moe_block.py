@@ -72,22 +72,24 @@ def bf16_moe_block_kernel(h, gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, 
 def bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k):
     """decode_layer_tail's MoE step for the bf16 block (dn_layer_kernel.py): moe_fn(h1_hbm, out, aff_out, mesh) runs
     _bf16_moe_block (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into
-    out."""
-    def moe_fn(h1_hbm, out, aff_out, mesh):
-        _bf16_moe_block(h1_hbm, wgu, wd, sh_gu, sh_d, sh_g, gamma3=post_gamma3, router_w=router_w, local_ids=local_ids,
-                        top_k=top_k, mesh=mesh, out=out, aff_out=aff_out)
+    out. normed=True (the giga kernel's sequence-parallel path): h1_hbm is the normed rows, no norm in the block (the
+    router stays); mesh None leaves the partial in out."""
+    def moe_fn(h1_hbm, out, aff_out, mesh, normed=False):
+        _bf16_moe_block(h1_hbm, wgu, wd, sh_gu, sh_d, sh_g, gamma3=None if normed else post_gamma3, router_w=router_w,
+                        local_ids=local_ids, top_k=top_k, mesh=mesh, out=out, aff_out=aff_out)
     return moe_fn
 
 
 def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router_w=None, local_ids=None, top_k=10,
                     mesh=None, out=None, aff_out=None):
-    """x: the normed rows (prequant, with aff) or the residual stream (with gamma3, router_w and local_ids: norm and
-    router in-kernel). mesh: replica groups (rank tuples) or a ncc.ReplicaGroup for the in-kernel all-reduce.
+    """x: the normed rows (prequant, with aff; or with router_w and local_ids: router in-kernel) or the residual stream
+    (with gamma3, router_w and local_ids: norm and router in-kernel). mesh: replica groups (rank tuples) or a ncc.ReplicaGroup for the in-kernel all-reduce.
     out [T, H] fp32 / aff_out [T, E_L] fp32: the caller's buffers (a layer kernel passes private_hbm scratch); by
     default out is a new kernel output. A bf16 out (the layer kernels' ar_bf16) rounds the partial to bf16 and makes
     the all-reduce bf16."""
-    full = gamma3 is not None
-    assert full != (aff is not None), "give either aff (prequant) or gamma3 + router_w + local_ids"
+    full = router_w is not None  # the router in-kernel (and the norm with gamma3)
+    assert full != (aff is not None), "give either aff (prequant) or router_w + local_ids (+ gamma3)"
+    assert gamma3 is None or full, "the in-kernel norm comes with the in-kernel router"
     T, H = x.shape
     E_L, _, I2 = wgu.shape
     I = I2 // 2
@@ -130,7 +132,7 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
 
     # ---- activations: normed rows, the K-on-partition layout xT[p, j, t] = normed[t, j * 128 + p] ----
     xb = nl.ndarray((T, H), dtype=bf16, buffer=nl.sbuf)
-    if full:
+    if gamma3 is not None:
         hb = nl.ndarray((T, H), dtype=bf16, buffer=nl.sbuf)
         nisa.dma_copy(dst=hb, src=x, dge_mode=DGE)
         rms_norm_rows(hb, gamma3, xb)
