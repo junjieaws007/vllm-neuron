@@ -1,0 +1,94 @@
+# SPDX-License-Identifier: Apache-2.0
+"""One Qwen3.5 DeltaNet decoder layer of the MXFP4 W4A4 decode as one NKI kernel (LNC1, one program, TP128): step M1
+of the decode giga kernel (reports/research/qwen-gk-port-plan.md).
+
+It computes Qwen3_5MoeDecoderLayer.forward on a decode batch with the v4 DeltaNet mixer and the MoE block kernel, in
+the same dtypes and order:
+  hn  = input_layernorm(x)                                     (Qwen3_5MoeRMSNorm, rms_norm_rows)
+  mix = all_reduce(deltanet_decode_v4_body(hn))                (fp32 partial per rank, in-kernel all-reduce over tp_mesh)
+  h1  = x + bf16(mix)                                          (bf16 residual add)
+  moe = all_reduce(_moe_block(h1))                             (post-attention norm, router, routed + gated shared
+                                                                expert; fp32, in-kernel all-reduce over tp_mesh)
+  y   = h1 + bf16(moe)
+The DeltaNet caches are updated in place at the slots (as deltanet_decode_kernel_v3/v4). The activations stay in SBUF
+except the collective buffers (private_hbm, as LNC1 collectives require) and h1, which _moe_block reads from HBM.
+
+Inputs: x [N, H] bf16 (the residual stream); in_gamma3 / post_gamma3 [3, H] bf16 (split_gamma_bf16x3 of 1 + w of
+input_layernorm / post_attention_layernorm); the deltanet_decode_kernel_v4 inputs (w_in, conv_cache, rec_cache, slots,
+conv_w, gate_params, norm_w, w_out, dv_full); the mxfp4_moe_block_kernel inputs (router_w, local_ids, wg, sg, wd, sd,
+sh_gu, sh_d, sh_g, top_k). tp_mesh: the replica groups (rank tuples) of the mixer and MoE all-reduces; v_mesh: those of
+the split value heads (dv_full > Dv).
+Outputs: y [N, H] bf16, then conv_cache and rec_cache.
+"""
+
+import nki
+import nki.collectives as ncc
+import nki.isa as nisa
+import nki.language as nl
+
+from .deltanet_decode import DGE, deltanet_decode_v4_body
+from .mxfp4_moe_block import _moe_block, rms_norm_rows
+
+
+@nki.jit
+def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
+                           post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
+                           v_mesh=None, top_k=10):
+    N, H = x.shape
+    assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
+    f32, bf16 = nl.float32, nl.bfloat16
+    rg_tp = ncc.ReplicaGroup([list(cell) for cell in tp_mesh])
+    rg_v = ncc.ReplicaGroup([list(cell) for cell in v_mesh]) if v_mesh is not None else None
+    y = nl.ndarray((N, H), dtype=bf16, buffer=nl.shared_hbm)
+
+    # ---- input_layernorm ----
+    xb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.dma_copy(dst=xb, src=x, dge_mode=DGE)
+    hn = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    rms_norm_rows(xb, in_gamma3, hn)
+
+    # ---- DeltaNet mixer (v4 body) + mixer all-reduce ----
+    slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=slot_sb, src=slots, dge_mode=DGE)
+    mix = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
+    deltanet_decode_v4_body(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, mix,
+                            dv_full, rg_v)
+    decode_layer_tail(xb, mix, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, rg_tp, y)
+    return y, conv_cache, rec_cache
+
+
+def decode_layer_tail(xb, mix, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, rg_tp, y):
+    """The part of a decoder layer after its mixer, shared by the DeltaNet and the attention layer kernels: the mixer
+    all-reduce, h1 = x + bf16(mix), _moe_block on h1 with its all-reduce, y = h1 + bf16(moe).
+    xb [N, H] bf16 (SBUF): the layer input; mix [N, H] fp32 (private_hbm): this rank's mixer partial; y [N, H] bf16
+    (HBM): the layer output."""
+    N, H = xb.shape
+    E_L = wg.shape[0]
+    f32, bf16 = nl.float32, nl.bfloat16
+    mix_red = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
+    ncc.all_reduce(srcs=[mix], dsts=[mix_red], replica_group=rg_tp, op=nl.add)
+
+    # ---- h1 = x + bf16(mix) ----
+    mr = nl.ndarray((N, H), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=mr, src=mix_red, dge_mode=DGE)
+    mb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=mb, src=mr)
+    h1 = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=h1, data1=xb, data2=mb, op=nl.add)
+    h1_hbm = nl.ndarray((N, H), dtype=bf16, buffer=nl.private_hbm)
+    nisa.dma_copy(dst=h1_hbm, src=h1, dge_mode=DGE)
+
+    # ---- MoE block + MoE all-reduce (in _moe_block) ----
+    moe = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
+    aff = nl.ndarray((N, E_L), dtype=f32, buffer=nl.private_hbm)
+    _moe_block(h1_hbm, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, rg_tp,
+               out=moe, aff_out=aff)
+
+    # ---- y = h1 + bf16(moe) ----
+    mo = nl.ndarray((N, H), dtype=f32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=mo, src=moe, dge_mode=DGE)
+    mob = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=mob, src=mo)
+    yb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=yb, data1=h1, data2=mob, op=nl.add)
+    nisa.dma_copy(dst=y, src=yb, dge_mode=DGE)

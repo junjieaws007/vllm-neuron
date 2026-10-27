@@ -2047,6 +2047,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 la_meta = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn")
                 if la_meta is not None:
                     state_slots = la_meta.get("state_slots")
+            if self._use_dn_layer_kernel(residual, is_decode, state_slots):
+                return self._dn_layer_kernel_decode(residual, state_slots, rank)
             hidden_states = self.linear_attn(
                 hidden_states, is_decode=is_decode,
                 attention_mask=attention_mask, state_slots=state_slots,
@@ -2071,6 +2073,68 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         hidden_states = residual + hidden_states
 
         return hidden_states
+
+
+    def _use_dn_layer_kernel(self, hidden_states: torch.Tensor, is_decode: bool, state_slots) -> bool:
+        # VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: the whole DeltaNet decode layer as one kernel (dn_layer_kernel.py,
+        # step M1 of the decode giga kernel). Needs the v3/v4 DeltaNet kernel shapes with the bound slot caches and the
+        # MXFP4 W4A4 MoE block kernel conditions.
+        la = self.linear_attn
+        if not (envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL and is_decode and la is not None
+                and state_slots is not None and getattr(la, "conv_state_cache", None) is not None):
+            return False
+        ex = self.mlp.experts
+        x = hidden_states.reshape(-1, hidden_states.shape[-1])
+        n = x.shape[0]
+        return (
+            get_logical_nc_config() == 1
+            and ex.quantization == "mxfp4_w4a4"
+            and ex._use_mx_moe_block(n)
+            and la._can_use_nki_deltanet_decode(x, n)
+            and n % 4 == 0
+            and la.hidden_size % 512 == 0
+            and la.tp_group is ex.moe_group
+        )
+
+    def _dn_layer_kernel_decode(self, hidden_states: torch.Tensor, state_slots: torch.Tensor,
+                                rank: torch.Tensor) -> torch.Tensor:
+        """forward on a decode batch of a DeltaNet layer as qwen35_dn_layer_kernel: input norm, the v4 DeltaNet mixer
+        (the slot caches updated in place), the mixer all-reduce, the residual, the MoE block with its all-reduce and
+        the residual, with the same math (see dn_layer_kernel.py)."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
+
+        from .dn_layer_kernel import qwen35_dn_layer_kernel
+        from .mxfp4_moe_block import NORM_EPS, split_gamma_bf16x3
+
+        la, ex = self.linear_attn, self.mlp.experts
+        assert self.input_layernorm.variance_epsilon == ex.rms_norm_eps == NORM_EPS and ex.norm_topk_prob
+        assert la.conv_state_cache.dtype == torch.bfloat16 and la.recurrent_state_cache.dtype == torch.float32
+        shape = hidden_states.shape
+        H = shape[-1]
+        x = hidden_states.reshape(-1, H).to(torch.bfloat16)
+        N = x.shape[0]
+        slots = state_slots[:N].to(torch.long)
+        n_slots = la.conv_state_cache.shape[0]
+        slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_slots)).to(torch.int32).reshape(N, 1)
+        A = -la.A_log.float().exp()
+        gate_params = torch.stack([A[0], la.dt_bias.float()[0]]).reshape(1, 2)
+        in_g3 = split_gamma_bf16x3(1.0 + self.input_layernorm.weight.float(), check=False)
+        post_g3 = split_gamma_bf16x3(1.0 + ex.post_attention_layernorm.weight.float(), check=False)
+        E = ex.num_local_experts
+        ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
+        local_ids = (torch.arange(E, device=x.device, dtype=torch.int32)
+                     + ep_rank.to(torch.int32) * E).to(torch.float32).reshape(1, E)
+        # The full meshes, so every rank lowers the same graph
+        tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.tp_group))
+        v_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.v_split_group)) if la.num_v_splits > 1 else None
+        y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
+            x, in_g3, la.w_in, la.conv_state_cache, la.recurrent_state_cache, slots_k, la.conv1d.weight.squeeze(1),
+            gate_params, la.norm.weight.reshape(1, la.head_v_dim), la.w_out, post_g3, ex.router_weight, local_ids,
+            ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale,
+            ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1),
+            dv_full=la.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token)
+        return y.reshape(shape).to(hidden_states.dtype)
 
 
 # =============================================================================
