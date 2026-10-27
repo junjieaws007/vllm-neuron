@@ -2153,7 +2153,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
     def _use_attn_layer_kernel(self, hidden_states: torch.Tensor, attn_metadata) -> bool:
         # VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: the whole full-attention decode layer as one kernel
         # (attn_layer_kernel.py, step M2 of the decode giga kernel). Needs a decode step with the attention row groups
-        # (one q head and one kv head per rank, one token per row) and the MXFP4 W4A4 MoE block kernel conditions.
+        # (one q head and one kv head per rank, one token per row) and the conditions of the MoE block kernel of the
+        # checkpoint: MXFP4 W4A4 (trn3) or bf16 (trn2).
         at = self.self_attn
         if not (envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL and at is not None and attn_metadata is not None):
             return False
@@ -2164,10 +2165,13 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         n = x.shape[0]
         G = at.num_attn_row_groups
+        if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
+            moe_ok = ex._use_mx_moe_block(n)
+        else:
+            moe_ok = ex._use_bf16_moe_block(x)
         return (
             get_logical_nc_config() == 1
-            and ex.quantization == "mxfp4_w4a4"
-            and ex._use_mx_moe_block(n)
+            and moe_ok
             and G > 1
             and n == meta["block_table_tensor"].shape[0]
             and n % G == 0
@@ -2189,8 +2193,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
         from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
 
-        from .attn_layer_kernel import qwen35_attn_layer_kernel
-        from .mxfp4_moe_block import NORM_EPS, split_gamma_bf16x3
+        from .attn_layer_kernel import qwen35_attn_layer_kernel, qwen35_attn_layer_kernel_bf16
+        from .moe_block_common import NORM_EPS, split_gamma_bf16x3
         from .row_block import row_block_kernel
 
         at, ex = self.self_attn, self.mlp.experts
@@ -2233,12 +2237,18 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         local_ids = (torch.arange(E, device=x.device, dtype=torch.int32)
                      + ep_rank.to(torch.int32) * E).to(torch.float32).reshape(1, E)
         tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(at.tp_group))
-        y, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
-            x, in_g3, at.qkv_weight, at.gate_weight, at.o_proj_weight, qn1, kn1, at.k_layernorm.weight.reshape(1, D),
-            cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache, slots_k, g_i32, post_g3, ex.router_weight,
-            local_ids, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale,
-            ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1),
-            tp_mesh=tp_mesh, softmax_scale=at.scaling, top_k=ex.num_experts_per_token)
+        attn_args = (x, in_g3, at.qkv_weight, at.gate_weight, at.o_proj_weight, qn1, kn1,
+                     at.k_layernorm.weight.reshape(1, D), cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache,
+                     slots_k, g_i32, post_g3, ex.router_weight, local_ids)
+        shared = (ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1))
+        kw = dict(tp_mesh=tp_mesh, softmax_scale=at.scaling, top_k=ex.num_experts_per_token)
+        if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
+            y, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
+                *attn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared,
+                **kw)
+        else:
+            y, _, _ = wrap_nki(qwen35_attn_layer_kernel_bf16)[1](
+                *attn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw)
         return y.reshape(shape).to(hidden_states.dtype)
 
 
