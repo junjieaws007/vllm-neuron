@@ -110,6 +110,13 @@ def main():
              "Short prompts can use a smaller T_pad (e.g. 64) to cut padding.",
     )
     parser.add_argument(
+        "--max-model-len",
+        type=int,
+        default=256,
+        help="max_model_len (prompt + output tokens). The default 256 fits the short prompt sets; production-length "
+             "prompts need a larger one (and --prefill-tpad up to it).",
+    )
+    parser.add_argument(
         "--prompts-file",
         type=str,
         default=None,
@@ -126,7 +133,7 @@ def main():
     # B * T_pad. B = 1 keeps classic single-sequence prefill. Requires every prompt <= T_pad.
     # B defaults to --concurrency (prefill the whole batch at once); --prefill-batch overrides
     # it to prefill in smaller chunks (decode still runs at --concurrency) to cut prefill HBM.
-    _max_model_len = 256
+    _max_model_len = args.max_model_len
     _pf_tpad = args.prefill_tpad
     if not 0 < _pf_tpad <= _max_model_len:
         raise ValueError(f"--prefill-tpad ({_pf_tpad}) must be in 1..{_max_model_len} (max_model_len)")
