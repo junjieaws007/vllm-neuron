@@ -2349,7 +2349,8 @@ class Qwen3_5MoeModel(nn.Module):
             from .qwen35_gk import make_qwen35_decode_gk
 
             self._gk_kernel = make_qwen35_decode_gk(
-                tuple("dn" if layer.layer_type == "linear_attention" else "attn" for layer in self.layers))
+                tuple("dn" if layer.layer_type == "linear_attention" else "attn" for layer in self.layers),
+                bf16=getattr(self.layers[0].mlp.experts, "quantization", "bf16") != "mxfp4_w4a4")
 
         set_weight_loader(
             self.embed_tokens.weight,
@@ -2373,7 +2374,7 @@ class Qwen3_5MoeModel(nn.Module):
         tensor and one KV cache group for all layers); returns None otherwise and the per-layer path runs."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .qwen35_gk import ALL_KEYS, AT_KEYS, DN_KEYS, STEP_KEYS
+        from .qwen35_gk import AT_KEYS, DN_KEYS, STEP_KEYS, gk_all_keys
 
         if self._gk_kernel is None:
             return None
@@ -2405,6 +2406,7 @@ class Qwen3_5MoeModel(nn.Module):
         H = shape[-1]
         x = hidden_states.reshape(-1, H).to(torch.bfloat16)
         ex = self.layers[0].mlp.experts
+        bf16 = getattr(ex, "quantization", "bf16") != "mxfp4_w4a4"
         step = {}
         kw = dict(top_k=ex.num_experts_per_token, ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
         if dn:
@@ -2424,8 +2426,13 @@ class Qwen3_5MoeModel(nn.Module):
         for j, layer in enumerate(at):  # the bound 4-D cache tensors, not views (see _attn_layer_kernel_decode)
             caches[f"k_{j}"] = layer.self_attn.k_cache
             caches[f"v_{j}"] = layer.self_attn.v_cache
-        wkeys = ALL_KEYS + (DN_KEYS if dn else ()) + (AT_KEYS if at else ())
-        out = wrap_nki(self._gk_kernel)[1](x, **{k: gk[k] for k in wkeys}, **step, **caches, **kw)
+        experts = {}
+        if bf16:  # the bf16 routed experts are not stacked: each layer's own parameters
+            for li, layer in enumerate(self.layers):
+                experts[f"wgu_{li}"] = layer.mlp.experts.gate_up_proj_weight
+                experts[f"wd_{li}"] = layer.mlp.experts.down_proj_weight
+        wkeys = gk_all_keys(bf16) + (DN_KEYS if dn else ()) + (AT_KEYS if at else ())
+        out = wrap_nki(self._gk_kernel)[1](x, **{k: gk[k] for k in wkeys}, **step, **caches, **experts, **kw)
         return out[0].reshape(shape).to(hidden_states.dtype)
 
     def gk_decode_inputs(self) -> dict:

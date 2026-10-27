@@ -1,23 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The Qwen3.5 decode giga kernel (step M3 E1): all decoder layers of an MXFP4 W4A4 decode step as one NKI kernel at
-LNC1 (one program, TP128), with the residual stream kept in SBUF between layers.
+"""The Qwen3.5 decode giga kernel (step M3 E1): all decoder layers of a decode step as one NKI kernel at LNC1 (one
+program, TP128), with the residual stream kept in SBUF between layers. Both checkpoints: MXFP4 W4A4 (trn3, the MXFP4
+MoE block) and bf16 (trn2, the bf16 MoE block, bf16_moe_block.py).
 
 Each layer runs the body of its layer kernel unchanged (dn_layer_kernel.dn_layer_rows for a DeltaNet layer,
 attn_layer_kernel.attn_layer_rows for a full-attention layer, both ending in decode_layer_tail), so the kernel computes
 the same values in the same order as the per-layer kernels. Weights come from the [L, ...] GK stacks (row li of all
 layers, row lt of the layer's type); the per-layer caches (DeltaNet conv / recurrent, attention K / V) are explicit
 keyword slots, updated in place and returned so that the graph aliases them (the GPT-OSS giga kernel passes its K / V
-the same way), so the signature is generated for the layer pattern (make_qwen35_decode_gk).
+the same way), so the signature is generated for the layer pattern (make_qwen35_decode_gk). The bf16 routed experts are
+not stacked (Qwen3_5MoeForCausalLM.gk_stack_keys): they are keyword slots too, one pair per layer.
 
 Inputs:
   x [N, H] bf16: the residual stream after the embedding;
   the GK stacks (Qwen3_5MoeModel.gk_decode_inputs: in_g3, post_g3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g over all
-  layers; dn_w_in, dn_conv_w, dn_gate_params, dn_norm_w, dn_w_out over the DeltaNet layers; at_qkv, at_gate, at_o,
+  layers, without wg, sg, wd, sd for bf16; dn_w_in, dn_conv_w, dn_gate_params, dn_norm_w, dn_w_out over the DeltaNet layers; at_qkv, at_gate, at_o,
   at_qn1, at_kn1, at_kn over the attention layers);
   per step: local_ids [1, E_L] fp32, dn_slots [N, 1] int32 (the DeltaNet state slots, out of range for pad rows), and
   for the attention layers cos_hf / sin_hf [N, RD], cos_k / sin_k / bt_g / mask (the row group's), kv_slots [N, 1]
   int32, g [1, 1] int32 (the row group), as qwen35_attn_layer_kernel takes them;
-  conv_<i> / rec_<i> (DeltaNet layer i), k_<j> / v_<j> (attention layer j): the caches.
+  conv_<i> / rec_<i> (DeltaNet layer i), k_<j> / v_<j> (attention layer j): the caches;
+  bf16 only: wgu_<l> [E_L, H, 2I] / wd_<l> [E_L, I, H] bf16, layer l's local routed experts.
 Outputs: y [N, H] bf16 (the last layer's output, before the final norm), then every cache in slot order.
 """
 
@@ -30,10 +33,12 @@ import nki.isa as nisa
 import nki.language as nl
 
 from .attn_layer_kernel import attn_layer_rows
+from .bf16_moe_block import bf16_moe_fn
 from .deltanet_decode import DGE
 from .dn_layer_kernel import dn_layer_rows, mxfp4_moe_fn
 
 ALL_KEYS = ("in_g3", "post_g3", "router_w", "wg", "sg", "wd", "sd", "sh_gu", "sh_d", "sh_g")
+BF16_ALL_KEYS = ("in_g3", "post_g3", "router_w", "sh_gu", "sh_d", "sh_g")  # the bf16 routed experts are per-layer slots
 DN_KEYS = ("dn_w_in", "dn_conv_w", "dn_gate_params", "dn_norm_w", "dn_w_out")
 AT_KEYS = ("at_qkv", "at_gate", "at_o", "at_qn1", "at_kn1", "at_kn")
 STEP_KEYS = ("local_ids", "dn_slots", "cos_hf", "sin_hf", "cos_k", "sin_k", "bt_g", "mask", "kv_slots", "g")
@@ -65,13 +70,16 @@ def _op_name_scope(prefix):
         ctx_cls.setup_loc = orig
 
 
-def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, dv_full, tp_mesh, v_mesh, softmax_scale, top_k, ar_bf16):
+def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh, softmax_scale, top_k,
+             ar_bf16):
+    """experts: None (MXFP4: the routed experts are rows of the wg / sg / wd / sd stacks) or the bf16 routed experts,
+    one (wgu, wd) per layer."""
     N, H = x.shape
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
     ar_dtype = nl.bfloat16 if ar_bf16 else nl.float32
     rg_tp = ncc.ReplicaGroup([list(cell) for cell in tp_mesh])
     rg_v = ncc.ReplicaGroup([list(cell) for cell in v_mesh]) if v_mesh is not None else None
-    n_local = w["wg"].shape[1]
+    n_local = w["wg"].shape[1] if experts is None else experts[0][0].shape[0]
     xb = nl.ndarray((N, H), dtype=nl.bfloat16, buffer=nl.sbuf)
     nisa.dma_copy(dst=xb, src=x, dge_mode=DGE)
     slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
@@ -79,8 +87,12 @@ def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, dv_full, tp_mesh, v_mes
         nisa.dma_copy(dst=slot_sb, src=step["dn_slots"], dge_mode=DGE)
     i_dn = i_at = 0
     for li, typ in enumerate(layer_types):
-        moe_fn = mxfp4_moe_fn(*(w[k][li] for k in ("post_g3", "router_w")), step["local_ids"],
-                              *(w[k][li] for k in ("wg", "sg", "wd", "sd", "sh_gu", "sh_d", "sh_g")), top_k)
+        if experts is None:
+            moe_fn = mxfp4_moe_fn(*(w[k][li] for k in ("post_g3", "router_w")), step["local_ids"],
+                                  *(w[k][li] for k in ("wg", "sg", "wd", "sd", "sh_gu", "sh_d", "sh_g")), top_k)
+        else:
+            moe_fn = bf16_moe_fn(*(w[k][li] for k in ("post_g3", "router_w")), step["local_ids"], *experts[li],
+                                 *(w[k][li] for k in ("sh_gu", "sh_d", "sh_g")), top_k)
         with _op_name_scope(f"L{li}_"):  # unique op names per layer
             if typ == "dn":
                 t = i_dn
@@ -104,32 +116,41 @@ def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, dv_full, tp_mesh, v_mes
     return (y, *conv, *rec, *kc, *vc)
 
 
-def make_qwen35_decode_gk(layer_types):
+def gk_all_keys(bf16):
+    """The all-layer GK stack keys that the giga kernel takes (the MXFP4 or the bf16 checkpoint)."""
+    return BF16_ALL_KEYS if bf16 else ALL_KEYS
+
+
+def make_qwen35_decode_gk(layer_types, bf16=False):
     """The @nki.jit giga kernel for a layer pattern (a tuple of "dn" / "attn", one per decoder layer), with one keyword
     slot per cache (cached per pattern). Call it as qwen35_decode_gk(x, **gk_stacks, **step, **caches, dv_full=...,
-    tp_mesh=..., v_mesh=..., softmax_scale=..., top_k=..., ar_bf16=...)."""
+    tp_mesh=..., v_mesh=..., softmax_scale=..., top_k=..., ar_bf16=...). bf16: the bf16 MoE block, with the routed
+    experts of layer l in the slots wgu_<l> / wd_<l>."""
     layer_types = tuple(layer_types)
-    if layer_types in _KERNELS:
-        return _KERNELS[layer_types]
+    if (layer_types, bf16) in _KERNELS:
+        return _KERNELS[(layer_types, bf16)]
     n_dn, n_at = layer_types.count("dn"), layer_types.count("attn")
     assert n_dn + n_at == len(layer_types)
     conv = [f"conv_{i}" for i in range(n_dn)]
     rec = [f"rec_{i}" for i in range(n_dn)]
     kk = [f"k_{j}" for j in range(n_at)]
     vv = [f"v_{j}" for j in range(n_at)]
-    wkeys = ALL_KEYS + (DN_KEYS if n_dn else ()) + (AT_KEYS if n_at else ())
-    params = ["x", *wkeys, *STEP_KEYS, *conv, *rec, *kk, *vv]
+    ek = [f"{k}_{li}" for li in range(len(layer_types)) for k in ("wgu", "wd")] if bf16 else []
+    wkeys = gk_all_keys(bf16) + (DN_KEYS if n_dn else ()) + (AT_KEYS if n_at else ())
+    params = ["x", *wkeys, *STEP_KEYS, *conv, *rec, *kk, *vv, *ek]
+    experts = "[" + ", ".join(f"({ek[2 * li]}, {ek[2 * li + 1]})" for li in range(len(layer_types))) + "]" if bf16 \
+        else "None"
     src = (
         f"def qwen35_decode_gk({', '.join(params)}, dv_full=None, tp_mesh=None, v_mesh=None, softmax_scale=1.0, "
         f"top_k=10, ar_bf16=False):\n"
         f"    return _gk_body(LAYER_TYPES, x, dict({', '.join(f'{k}={k}' for k in wkeys)}), "
         f"dict({', '.join(f'{k}={k}' for k in STEP_KEYS)}), [{', '.join(conv)}], [{', '.join(rec)}], "
-        f"[{', '.join(kk)}], [{', '.join(vv)}], dv_full, tp_mesh, v_mesh, softmax_scale, top_k, ar_bf16)\n"
+        f"[{', '.join(kk)}], [{', '.join(vv)}], {experts}, dv_full, tp_mesh, v_mesh, softmax_scale, top_k, ar_bf16)\n"
     )
-    fname = f"<qwen35_decode_gk {len(layer_types)}L {abs(hash(layer_types)):x}>"
+    fname = f"<qwen35_decode_gk {len(layer_types)}L{' bf16' if bf16 else ''} {abs(hash(layer_types)):x}>"
     linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)  # source for tracebacks / inspect
     ns = {"_gk_body": _gk_body, "LAYER_TYPES": layer_types}
     exec(compile(src, fname, "exec"), ns)
     kernel = nki.jit(ns["qwen35_decode_gk"])
-    _KERNELS[layer_types] = kernel
+    _KERNELS[(layer_types, bf16)] = kernel
     return kernel

@@ -554,7 +554,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16")) is True
     ),
-    # Qwen3.5 MXFP4 decode at LNC1 with the GK stacks: run all decoder layers of a decode step as one kernel (the
+    # Qwen3.5 decode at LNC1 with the GK stacks (MXFP4 or bf16): run all decoder layers of a decode step as one kernel (the
     # decode giga kernel, qwen3_5_moe/qwen35_gk.py) instead of one layer kernel per layer. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_GK": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK")) is True
