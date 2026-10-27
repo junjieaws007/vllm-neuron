@@ -243,6 +243,12 @@ def router_weight_loader(hidden_size: int) -> SafetensorsWeightLoader:
     )
 
 
+def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
+    """A decode layer kernel switch (VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL): an explicit value wins; unset
+    (None) means on for the bf16 checkpoint (it is faster on trn2) and off for MXFP4 W4A4 (no gain on trn3 yet)."""
+    return (not mxfp4) if value is None else value
+
+
 def decode_rope_tables(
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -2082,16 +2088,14 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         # step M1 of the decode giga kernel). Needs the v3/v4 DeltaNet kernel shapes with the bound slot caches and the
         # conditions of the MoE block kernel of the checkpoint: MXFP4 W4A4 (trn3) or bf16 (trn2).
         la = self.linear_attn
-        if not (envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL and is_decode and la is not None
-                and state_slots is not None and getattr(la, "conv_state_cache", None) is not None):
-            return False
         ex = self.mlp.experts
+        mx = getattr(ex, "quantization", "bf16") == "mxfp4_w4a4"
+        if not (layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL, mx) and is_decode
+                and la is not None and state_slots is not None and getattr(la, "conv_state_cache", None) is not None):
+            return False
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         n = x.shape[0]
-        if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
-            moe_ok = ex._use_mx_moe_block(n)
-        else:
-            moe_ok = ex._use_bf16_moe_block(x)
+        moe_ok = ex._use_mx_moe_block(n) if mx else ex._use_bf16_moe_block(x)
         return (
             get_logical_nc_config() == 1
             and moe_ok

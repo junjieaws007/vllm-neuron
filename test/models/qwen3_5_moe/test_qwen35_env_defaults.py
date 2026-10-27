@@ -31,3 +31,18 @@ def test_switch_is_on_when_unset(monkeypatch, name):
 def test_switch_follows_the_environment(monkeypatch, name, value, expected):
     monkeypatch.setenv(name, value)
     assert getattr(envs, name) is expected
+
+
+def test_dn_layer_kernel_switch_follows_the_checkpoint(monkeypatch):
+    """VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL unset: on for bf16, off for MXFP4 W4A4. "0" / "1" force it for both."""
+    from vllm_neuron.model.qwen3_5_moe.model_bf16 import layer_kernel_switch
+
+    name = "VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL"
+    monkeypatch.delenv(name, raising=False)
+    assert getattr(envs, name) is None
+    assert layer_kernel_switch(getattr(envs, name), mxfp4=False) is True
+    assert layer_kernel_switch(getattr(envs, name), mxfp4=True) is False
+    for value, expected in (("0", False), ("1", True)):
+        monkeypatch.setenv(name, value)
+        assert layer_kernel_switch(getattr(envs, name), mxfp4=False) is expected
+        assert layer_kernel_switch(getattr(envs, name), mxfp4=True) is expected
