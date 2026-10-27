@@ -70,7 +70,7 @@ def build_llm(args):
 
     return LLM(
         model=args.model_checkpoint,
-        max_model_len=256,
+        max_model_len=args.max_model_len,
         max_num_batched_tokens=args.prefill_batch * args.prefill_tpad,
         max_num_seqs=args.concurrency,
         block_size=128,
@@ -194,6 +194,9 @@ def main():
     parser.add_argument("--prefill-tpad", type=int, default=256,
                         help="Per-row prefill length T_pad. Every prompt must fit in T_pad. The prefill "
                              "bucket is prefill_batch * T_pad. The default 256 equals max_model_len.")
+    parser.add_argument("--max-model-len", type=int, default=256,
+                        help="max_model_len (prompt + output tokens). The default 256 fits the short prompt sets; "
+                             "production-length prompts need a larger one (and --prefill-tpad up to it).")
     parser.add_argument("--all-greedy", action="store_true",
                         help="Compile the on-device sampler for greedy decoding only (on_device_sampling_config "
                              "all_greedy: a distributed argmax, no top-k / top-p). Every request here is greedy.")
@@ -204,8 +207,8 @@ def main():
     if args.prefill_batch < 1 or args.concurrency % args.prefill_batch:
         raise ValueError(f"--prefill-batch ({args.prefill_batch}) must be >= 1 and divide "
                          f"--concurrency ({args.concurrency}).")
-    if not 0 < args.prefill_tpad <= 256:
-        raise ValueError(f"--prefill-tpad ({args.prefill_tpad}) must be in 1..256 (max_model_len).")
+    if not 0 < args.prefill_tpad <= args.max_model_len:
+        raise ValueError(f"--prefill-tpad ({args.prefill_tpad}) must be in 1..{args.max_model_len} (max_model_len).")
 
     llm = build_llm(args)
     sp = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, top_p=1.0, ignore_eos=args.ignore_eos)
