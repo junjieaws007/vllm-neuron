@@ -47,6 +47,11 @@ def _load_layer_weights_idx(layer, rank, layer_idx, skip_attn=False):
             loader = get_weight_loader(param)
             state_dict[param_name] = loader.load([slice_obj], rank)
 
+    if getattr(layer, "linear_attn", None) is not None:
+        for name, t in layer.linear_attn.load_fused_params(MODEL_PATH, weight_map, f"{ckpt_prefix}.linear_attn",
+                                                           rank).items():
+            state_dict[f"linear_attn.{name}"] = t
+
     # Attention weight mappings (only for full attention layers, not replicas)
     if not skip_attn:
         attn_single_mappings = {
@@ -182,7 +187,7 @@ class Decode4LayerWrapper(nn.Module):
                     attn = layer.linear_attn
                     conv_key = f"layer{i}_conv_states"
                     rec_key = f"layer{i}_recurrent_states"
-                    dtype = attn.out_proj.weight.dtype
+                    dtype = attn.w_out.dtype
 
                     if conv_key in prefill_states:
                         full_conv = prefill_states[conv_key][:, :, 1:]  # trim 4→3

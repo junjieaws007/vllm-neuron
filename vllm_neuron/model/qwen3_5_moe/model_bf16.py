@@ -35,6 +35,7 @@ from vllm_neuron.utils.hardware_config import get_logical_nc_config
 from vllm_neuron.utils.weight_loader import (
     SafetensorsWeightLoader,
     fused_qkv_weight_loader,
+    get_weight_loader,
     last_dim_padding_weight_loader,
     set_weight_loader,
     sharding_weight_loader,
@@ -428,14 +429,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # conv_dim_per_rank: Q and K are replicated (same size as key_dim_per_rank each), V is sharded
         self.conv_dim_per_rank = self.key_dim_per_rank * 2 + self.value_dim_per_rank
 
-        # Projections (column-sharded)
+        # Projections
         dtype = config.torch_dtype
-        self.in_proj_qkv = nn.Linear(self.hidden_size, self.conv_dim_per_rank, bias=False, dtype=dtype)
-        self.in_proj_z = nn.Linear(self.hidden_size, self.value_dim_per_rank, bias=False, dtype=dtype)
-        self.in_proj_b = nn.Linear(self.hidden_size, self.num_v_heads_per_rank, bias=False, dtype=dtype)
-        self.in_proj_a = nn.Linear(self.hidden_size, self.num_v_heads_per_rank, bias=False, dtype=dtype)
-        # Row-sharded output projection
-        self.out_proj = nn.Linear(self.value_dim_per_rank, self.hidden_size, bias=False, dtype=torch.float32)
+        self._init_projections(dtype)
 
         # Conv1d (depthwise, sharded)
         self.conv1d = nn.Conv1d(
@@ -464,6 +460,52 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
         self._setup_weight_loaders()
 
+    def _init_projections(self, dtype):
+        """w_in [hidden, conv_dim + value_dim + 2 * num_v_heads] per rank: the column-sharded in_proj_qkv, in_proj_z,
+        in_proj_b and in_proj_a weights, transposed and concatenated (CHECKPOINT_KEYS["w_in"] order). w_out
+        [value_dim, hidden] fp32 per rank: the row-sharded out_proj weight, transposed. The decode kernel streams both
+        as contiguous blocks. The paths compute x @ w_in and slice the output columns (_in_proj), never the weights.
+        Initialized as the nn.Linear weights."""
+        nv = self.num_v_heads_per_rank
+        self.in_proj_cols = (self.conv_dim_per_rank, self.value_dim_per_rank, nv, nv)
+        w_in = torch.empty(sum(self.in_proj_cols), self.hidden_size, dtype=dtype)
+        w_out = torch.empty(self.hidden_size, self.value_dim_per_rank, dtype=torch.float32)
+        for w in (w_in, w_out):
+            nn.init.kaiming_uniform_(w, a=math.sqrt(5))
+        self.w_in = nn.Parameter(w_in.t().contiguous())
+        self.w_out = nn.Parameter(w_out.t().contiguous())
+
+    # Checkpoint tensors of the fused parameters (suffixes after "<layer>.linear_attn."), in load order.
+    CHECKPOINT_KEYS = {
+        "w_in": ("in_proj_qkv.weight", "in_proj_z.weight", "in_proj_b.weight", "in_proj_a.weight"),
+        "w_out": ("out_proj.weight",),
+    }
+
+    def _in_proj(self, x: torch.Tensor):
+        """in_proj_qkv(x), in_proj_z(x), in_proj_b(x), in_proj_a(x) as one matmul with w_in."""
+        p = torch.matmul(x, self.w_in)
+        c0 = self.in_proj_cols[0]
+        c1 = c0 + self.in_proj_cols[1]
+        c2 = c1 + self.in_proj_cols[2]
+        return p[..., :c0], p[..., c0:c1], p[..., c1:c2], p[..., c2:]
+
+    def _out_proj(self, o: torch.Tensor) -> torch.Tensor:
+        """out_proj(o) on fp32(o): this rank's fp32 partial of the output."""
+        return torch.matmul(o.float(), self.w_out)
+
+    def load_fused_params(self, model_path: str, weight_map: dict, ckpt_prefix: str, rank: int) -> dict:
+        """For tests that load the parameters by checkpoint name: w_in and w_out from the checkpoint tensors
+        <ckpt_prefix>.<CHECKPOINT_KEYS> through their weight loaders, as load_weights does."""
+        from safetensors import safe_open
+
+        params = {}
+        for name, keys in self.CHECKPOINT_KEYS.items():
+            keys = [f"{ckpt_prefix}.{k}" for k in keys]
+            files = [safe_open(os.path.join(model_path, weight_map[k]), framework="pt", device="cpu") for k in keys]
+            params[name] = get_weight_loader(getattr(self, name)).load(
+                [f.get_slice(k) for f, k in zip(files, keys)], rank)
+        return params
+
     def _setup_weight_loaders(self):
         """Register sharding weight loaders for TP-parallel checkpoint loading."""
         tp = self.world_size
@@ -473,35 +515,27 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         tp_heads = self.world_size // rep_v
         # Column-parallel projections: checkpoint [out, in], param [out/TP, in] → shard dim=0
         # in_proj_qkv: Q and K replicated across ranks sharing same K head, V sharded
-        set_weight_loader(
-            self.in_proj_qkv.weight,
-            deltanet_qkv_weight_loader(
-                key_dim=self.key_dim,
-                num_k_heads=self.num_k_heads,
-                head_k_dim=self.head_k_dim,
-                value_dim_per_rank=self.value_dim_per_rank,
-            ),
+        in_proj_qkv = deltanet_qkv_weight_loader(
+            key_dim=self.key_dim,
+            num_k_heads=self.num_k_heads,
+            head_k_dim=self.head_k_dim,
+            value_dim_per_rank=self.value_dim_per_rank,
         )
-        set_weight_loader(
-            self.in_proj_z.weight,
-            sharding_weight_loader(shard_dim=0, shard_size=self.value_dim_per_rank, num_shards=tp),
+        in_proj_z = sharding_weight_loader(shard_dim=0, shard_size=self.value_dim_per_rank, num_shards=tp)
+        in_proj_ba = replicated_shard_loader(
+            sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp_heads), rep_v
         )
+        # w_in: the 4 shards [out/TP, hidden] concatenated, transposed (CHECKPOINT_KEYS["w_in"] order)
+        in_loaders = (in_proj_qkv, in_proj_z, in_proj_ba, in_proj_ba)
         set_weight_loader(
-            self.in_proj_b.weight,
-            replicated_shard_loader(
-                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp_heads), rep_v
-            ),
+            self.w_in,
+            SafetensorsWeightLoader(transform=lambda slices, rank: torch.cat(
+                [loader.load([s], rank) for loader, s in zip(in_loaders, slices, strict=True)], dim=0).t()),
         )
+        # Row-parallel output: checkpoint [hidden, value_dim], shard [hidden, value_dim/TP] → shard dim=1, transposed
+        out_proj = sharding_weight_loader(shard_dim=1, shard_size=self.value_dim_per_rank, num_shards=tp)
         set_weight_loader(
-            self.in_proj_a.weight,
-            replicated_shard_loader(
-                sharding_weight_loader(shard_dim=0, shard_size=self.num_v_heads_per_rank, num_shards=tp_heads), rep_v
-            ),
-        )
-        # Row-parallel output: checkpoint [hidden, value_dim], param [hidden, value_dim/TP] → shard dim=1
-        set_weight_loader(
-            self.out_proj.weight,
-            sharding_weight_loader(shard_dim=1, shard_size=self.value_dim_per_rank, num_shards=tp),
+            self.w_out, SafetensorsWeightLoader(transform=lambda slices, rank: out_proj.load(slices, rank).t())
         )
         # Conv1d weight: same replication logic as in_proj_qkv
         set_weight_loader(
@@ -594,10 +628,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         _dbg("input", hidden_states, _rank)
 
         # Project
-        mixed_qkv = self.in_proj_qkv(hidden_states)
-        z = self.in_proj_z(hidden_states).reshape(B, T, self.num_v_heads_per_rank, self.head_v_dim)
-        b = self.in_proj_b(hidden_states)
-        a = self.in_proj_a(hidden_states)
+        mixed_qkv, z, b, a = self._in_proj(hidden_states)
+        z = z.reshape(B, T, self.num_v_heads_per_rank, self.head_v_dim)
 
         _dbg("after_proj_qkv", mixed_qkv, _rank)
         _dbg("after_proj_z", z, _rank)
@@ -719,7 +751,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         out = torch.stack(normed, dim=1).reshape(B, T, self.value_dim_per_rank)
 
         _dbg("after_norm", out, _rank)
-        out = self.out_proj(out.float())
+        out = self._out_proj(out)
         _dbg("after_out_proj", out, _rank)
         if self.world_size > 1:
             out = self.tp_group.all_reduce(out).to(torch.bfloat16)
@@ -754,10 +786,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             conv_state, rec_state = self.conv_state, self.recurrent_state
 
         # Project
-        mixed_qkv = self.in_proj_qkv(hidden_states)  # [N, 1, conv_dim]
-        z = self.in_proj_z(hidden_states).reshape(N, self.num_v_heads_per_rank, self.head_v_dim)
-        b = self.in_proj_b(hidden_states).reshape(N, self.num_v_heads_per_rank)
-        a = self.in_proj_a(hidden_states).reshape(N, self.num_v_heads_per_rank)
+        mixed_qkv, z, b, a = self._in_proj(hidden_states)  # mixed_qkv [N, 1, conv_dim]
+        z = z.reshape(N, self.num_v_heads_per_rank, self.head_v_dim)
+        b = b.reshape(N, self.num_v_heads_per_rank)
+        a = a.reshape(N, self.num_v_heads_per_rank)
 
         if slots is not None and conv_state is None:
             return self._forward_decode_kernel_v3(mixed_qkv, z, b, a, N, B, T, slots)
@@ -824,7 +856,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             normed.append(self._gated_norm(out[:, h], z[:, h]))
         out = torch.stack(normed, dim=1).reshape(N, 1, self.value_dim_per_rank)
 
-        out = self.out_proj(out.float())
+        out = self._out_proj(out)
         if self.world_size > 1:
             out = self.tp_group.all_reduce(out).to(torch.bfloat16)
         else:
@@ -877,7 +909,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             o = self._gated_norm(kernel_out[0], z.reshape(N, Dv), local_sumsq=kernel_out[3])
         else:
             o = kernel_out[0]
-        out = self.out_proj(o.reshape(N, 1, self.value_dim_per_rank).float())
+        out = self._out_proj(o.reshape(N, 1, self.value_dim_per_rank))
         if self.world_size > 1:
             out = self.tp_group.all_reduce(out).to(torch.bfloat16)
         else:
@@ -918,7 +950,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             self._decode_slots = None
             self.conv_state = conv_new
             self.recurrent_state = rec_new.reshape(N, 1, Dk, Dv)
-        out = self.out_proj(o.reshape(N, 1, self.value_dim_per_rank).float())
+        out = self._out_proj(o.reshape(N, 1, self.value_dim_per_rank))
         if self.world_size > 1:
             out = self.tp_group.all_reduce(out).to(torch.bfloat16)
         else:
@@ -2412,23 +2444,10 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
             if layer_type == "linear_attention":
                 # DeltaNet layer weights
-                mappings[f"{layer_prefix}.linear_attn.in_proj_qkv.weight"] = (
-                    f"{ckpt_prefix}.linear_attn.in_proj_qkv.weight"
-                )
-                mappings[f"{layer_prefix}.linear_attn.in_proj_z.weight"] = (
-                    f"{ckpt_prefix}.linear_attn.in_proj_z.weight"
-                )
-                mappings[f"{layer_prefix}.linear_attn.in_proj_b.weight"] = (
-                    f"{ckpt_prefix}.linear_attn.in_proj_b.weight"
-                )
-                mappings[f"{layer_prefix}.linear_attn.in_proj_a.weight"] = (
-                    f"{ckpt_prefix}.linear_attn.in_proj_a.weight"
-                )
+                for name, keys in Qwen3_5MoeGatedDeltaNet.CHECKPOINT_KEYS.items():
+                    mappings[f"{layer_prefix}.linear_attn.{name}"] = [f"{ckpt_prefix}.linear_attn.{k}" for k in keys]
                 mappings[f"{layer_prefix}.linear_attn.conv1d.weight"] = (
                     f"{ckpt_prefix}.linear_attn.conv1d.weight"
-                )
-                mappings[f"{layer_prefix}.linear_attn.out_proj.weight"] = (
-                    f"{ckpt_prefix}.linear_attn.out_proj.weight"
                 )
                 mappings[f"{layer_prefix}.linear_attn.dt_bias"] = (
                     f"{ckpt_prefix}.linear_attn.dt_bias"

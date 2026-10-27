@@ -81,6 +81,11 @@ def _load_layer_weights(layer, rank):
             loaded = loader.load([slice_obj], rank)
             state_dict[param_name] = loaded
 
+    if getattr(layer, "linear_attn", None) is not None:
+        for name, t in layer.linear_attn.load_fused_params(MODEL_PATH, weight_map, f"{ckpt_prefix}.linear_attn",
+                                                           rank).items():
+            state_dict[f"linear_attn.{name}"] = t
+
     # MoE expert weights use different checkpoint naming
     moe_mappings = {
         "mlp.experts.gate_up_proj_weight": "mlp.experts.gate_up_proj",
@@ -275,6 +280,11 @@ def _load_layer_weights_idx(layer, rank, layer_idx, skip_attn=False):
             slice_obj = f.get_slice(ckpt_key)
             loader = get_weight_loader(param)
             state_dict[param_name] = loader.load([slice_obj], rank)
+
+    if getattr(layer, "linear_attn", None) is not None:
+        for name, t in layer.linear_attn.load_fused_params(MODEL_PATH, weight_map, f"{ckpt_prefix}.linear_attn",
+                                                           rank).items():
+            state_dict[f"linear_attn.{name}"] = t
 
     # Attention weight mappings (only for full attention layers, not replicas)
     if not skip_attn:
@@ -549,7 +559,7 @@ class DecodeLayerWrapper(nn.Module):
                     attn = layer.linear_attn
                     conv_key = f"layer{i}_conv_states"
                     rec_key = f"layer{i}_recurrent_states"
-                    dtype = attn.out_proj.weight.dtype
+                    dtype = attn.w_out.dtype
 
                     if conv_key in prefill_states:
                         full_conv = prefill_states[conv_key]  # [1, 12288, 4] from HF (kernel_size)
@@ -602,7 +612,7 @@ class DecodeDeltaNetOnlyWrapper(nn.Module):
             attn = layer.linear_attn
             conv_key = f"layer{layer_idx}_conv_states"
             rec_key = f"layer{layer_idx}_recurrent_states"
-            dtype = attn.out_proj.weight.dtype
+            dtype = attn.w_out.dtype
 
             if conv_key in prefill_states:
                 full_conv = prefill_states[conv_key]  # [1, 12288, 4]
@@ -821,7 +831,7 @@ class Decode4LayerWrapper(nn.Module):
                     attn = layer.linear_attn
                     conv_key = f"layer{i}_conv_states"
                     rec_key = f"layer{i}_recurrent_states"
-                    dtype = attn.out_proj.weight.dtype
+                    dtype = attn.w_out.dtype
 
                     # Allocate the bound caches (conv in model dtype, recurrent in float32).
                     state_len = attn.conv_kernel_size - 1
@@ -1251,7 +1261,7 @@ class PrefillDecode4LayerWrapper(nn.Module):
                     delattr(la, "recurrent_state_cache")
                 la.register_buffer(
                     "conv_state_cache",
-                    torch.zeros(1, la.conv_dim_per_rank, state_len, dtype=la.out_proj.weight.dtype),
+                    torch.zeros(1, la.conv_dim_per_rank, state_len, dtype=la.w_out.dtype),
                     persistent=False,
                 )
                 la.register_buffer(
@@ -1415,7 +1425,7 @@ class SingleLayerPrefillWrapper(nn.Module):
         state_len = la.conv_kernel_size - 1
         la.register_buffer(
             "conv_state_cache",
-            torch.zeros(1, la.conv_dim_per_rank, state_len, dtype=la.out_proj.weight.dtype),
+            torch.zeros(1, la.conv_dim_per_rank, state_len, dtype=la.w_out.dtype),
             persistent=False,
         )
         la.register_buffer(
@@ -2234,6 +2244,11 @@ def _load_layer_weights_into_dict(layer, rank, layer_idx, weight_map, state_dict
             loader = get_weight_loader(param)
             state_dict[f"{prefix}.{param_name}"] = loader.load([slice_obj], rank)
 
+    if getattr(layer, "linear_attn", None) is not None:
+        for name, t in layer.linear_attn.load_fused_params(MODEL_PATH, weight_map, f"{ckpt_prefix}.linear_attn",
+                                                           rank).items():
+            state_dict[f"{prefix}.linear_attn.{name}"] = t
+
     # MoE weights with different checkpoint naming
     moe_mappings = {
         "mlp.experts.gate_up_proj_weight": "mlp.experts.gate_up_proj",
@@ -2355,7 +2370,7 @@ class PrefillDecode4LayerB128Wrapper(nn.Module):
                 for a in ("conv_state_cache", "recurrent_state_cache"):
                     if hasattr(la, a):
                         delattr(la, a)
-                la.register_buffer("conv_state_cache", torch.zeros(batch + 1, la.conv_dim_per_rank, state_len, dtype=la.out_proj.weight.dtype), persistent=False)
+                la.register_buffer("conv_state_cache", torch.zeros(batch + 1, la.conv_dim_per_rank, state_len, dtype=la.w_out.dtype), persistent=False)
                 la.register_buffer("recurrent_state_cache", torch.zeros(batch + 1, la.num_v_heads_per_rank, la.head_k_dim, la.head_v_dim, dtype=torch.float32), persistent=False)
 
     def _prefill(self, input_ids, target_slot):

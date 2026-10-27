@@ -147,6 +147,11 @@ def _load_moe_weights(layer, rank, layer_idx=0):
             loader = get_weight_loader(param)
             state_dict[param_name] = loader.load([slice_obj], rank)
 
+    if getattr(layer, "linear_attn", None) is not None:
+        for name, t in layer.linear_attn.load_fused_params(MODEL_PATH, weight_map, f"{ckpt_prefix}.linear_attn",
+                                                           rank).items():
+            state_dict[f"linear_attn.{name}"] = t
+
     moe_mappings = {
         "mlp.experts.gate_up_proj_weight": "mlp.experts.gate_up_proj",
         "mlp.experts.down_proj_weight": "mlp.experts.down_proj",

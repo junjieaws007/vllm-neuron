@@ -60,6 +60,9 @@ def _load_deltanet_weights(deltanet: Qwen3_5MoeGatedDeltaNet, rank: int, layer_i
             loader = get_weight_loader(param)
             loaded = loader.load([slice_obj], rank)
             param.data.copy_(loaded.to(param.dtype))
+    for name, loaded in deltanet.load_fused_params(MODEL_PATH, weight_map, prefix, rank).items():
+        param = getattr(deltanet, name)
+        param.data.copy_(loaded.to(param.dtype))
 
 
 def compute_tolerances(ref: torch.Tensor, dt: torch.dtype, tp: bool = False):
@@ -107,7 +110,8 @@ def test_deltanet_weights(world_size):
         with patch("vllm_neuron.model.qwen3_5_moe.model_bf16.get_tp_group", return_value=mock_group):
             deltanet = Qwen3_5MoeGatedDeltaNet(config, layer_idx=0).to(dt)
         _load_deltanet_weights(deltanet, rank=rank)
-        shards.append(deltanet.in_proj_z.weight.data.clone())
+        c0 = deltanet.conv_dim_per_rank  # w_in columns of in_proj_z
+        shards.append(deltanet.w_in.data[:, c0:c0 + deltanet.value_dim_per_rank].t().clone())
 
     reconstructed = torch.cat(shards, dim=0)
     hf_weight = hf_sd["in_proj_z.weight"].to(dt)

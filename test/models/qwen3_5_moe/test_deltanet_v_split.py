@@ -6,7 +6,9 @@ are split across 2 consecutive ranks. Rank 2j + i holds columns [i * Dv / 2, (i 
 of head j: its V channels of in_proj_qkv and conv1d, its rows of in_proj_z, its columns of
 out_proj and of the gated-norm weight. Both ranks load the per-head in_proj_a/b, dt_bias and
 A_log of head j. The gated norm all-reduces the sum of squares over the 2 ranks of the head.
-The tests drive the real Qwen3_5MoeGatedDeltaNet._setup_weight_loaders and _gated_norm.
+The tests drive the real Qwen3_5MoeGatedDeltaNet._init_projections, _setup_weight_loaders, _in_proj, _out_proj
+and _gated_norm. The 4 input projections load into one w_in [H, conv_dim + Dv + 2] per rank and out_proj into
+w_out [Dv, H]; each block of w_in / w_out must be the shard that the separate parameter held.
 
 Run:
     pytest test/models/qwen3_5_moe/test_deltanet_v_split.py -v
@@ -42,11 +44,8 @@ def _deltanet(world_size, head_v_dim=DV):
     la.key_dim_per_rank = la.num_k_heads_per_rank * DK
     la.v_split_group = None
     conv_dim = la.key_dim_per_rank * 2 + la.value_dim_per_rank
-    la.in_proj_qkv = nn.Linear(H, conv_dim, bias=False)
-    la.in_proj_z = nn.Linear(H, la.value_dim_per_rank, bias=False)
-    la.in_proj_b = nn.Linear(H, la.num_v_heads_per_rank, bias=False)
-    la.in_proj_a = nn.Linear(H, la.num_v_heads_per_rank, bias=False)
-    la.out_proj = nn.Linear(la.value_dim_per_rank, H, bias=False)
+    la.hidden_size, la.conv_dim_per_rank = H, conv_dim
+    la._init_projections(torch.float32)
     la.conv1d = nn.Conv1d(conv_dim, conv_dim, KS, groups=conv_dim, bias=False)
     la.dt_bias = nn.Parameter(torch.ones(la.num_v_heads_per_rank))
     la.A_log = nn.Parameter(torch.zeros(la.num_v_heads_per_rank))
@@ -85,7 +84,26 @@ class _Slice:
         return self.t[idx]
 
 
+IN_PROJ = Qwen3_5MoeGatedDeltaNet.CHECKPOINT_KEYS["w_in"]
+
+
+def _load_fused(la, ckpt, rank):
+    """w_in and w_out of rank, from the checkpoint tensors that load_weights maps to them."""
+    return {name: get_weight_loader(getattr(la, name)).load([_Slice(ckpt[k.removesuffix(".weight")]) for k in keys],
+                                                            rank)
+            for name, keys in Qwen3_5MoeGatedDeltaNet.CHECKPOINT_KEYS.items()}
+
+
 def _load(la, name, ckpt, rank):
+    """The rank's shard of a checkpoint tensor; for the 4 input projections and out_proj, the block of w_in / w_out
+    that holds it, in the [out, in] layout of the separate nn.Linear weight."""
+    if f"{name}.weight" in IN_PROJ:
+        w_in = _load_fused(la, ckpt, rank)["w_in"]
+        i = IN_PROJ.index(f"{name}.weight")
+        c0 = sum(la.in_proj_cols[:i])
+        return w_in[:, c0:c0 + la.in_proj_cols[i]].t()
+    if name == "out_proj":
+        return _load_fused(la, ckpt, rank)["w_out"].t()
     param = getattr(la, name)
     param = param.weight if isinstance(param, nn.Module) else param
     # A parameter without a loader (the TP64 norm weight) gets the identity loader: the full tensor.
@@ -188,3 +206,24 @@ def test_gated_norm_without_split_is_the_module_norm():
     o = torch.randn(4, DV).to(torch.bfloat16)
     z = torch.randn(4, DV).to(torch.bfloat16)
     assert torch.equal(la._gated_norm(o, z), la.norm(o, z))
+
+
+@pytest.mark.parametrize("tp", [64, 128])
+def test_fused_projections_match_the_separate_linears(ckpt, tp):
+    """w_in / w_out have the parameter shapes and bytes of the 4 in_proj nn.Linear weights and out_proj, and
+    _in_proj / _out_proj give their outputs on the same shards."""
+    la = _deltanet(tp)
+    conv_dim, dv, nv = la.conv_dim_per_rank, la.value_dim_per_rank, la.num_v_heads_per_rank
+    assert la.w_in.shape == (H, conv_dim + dv + 2 * nv) and la.w_out.shape == (dv, H)
+    assert la.w_in.numel() == H * (conv_dim + dv + 2 * nv) and la.w_out.numel() == dv * H
+    x = torch.randn(3, 2, H)
+    o = torch.randn(3, 2, dv)
+    for r in (0, 1, tp - 1):
+        fused = _load_fused(la, ckpt, r)
+        la.w_in.data, la.w_out.data = fused["w_in"], fused["w_out"]
+        got = la._in_proj(x)
+        for i, name in enumerate(n.removesuffix(".weight") for n in IN_PROJ):
+            ref = torch.nn.functional.linear(x, _load(la, name, ckpt, r))
+            assert torch.allclose(got[i], ref, rtol=1e-5, atol=1e-5), (tp, r, name)
+        ref = torch.nn.functional.linear(o.float(), _load(la, "out_proj", ckpt, r))
+        assert torch.allclose(la._out_proj(o), ref, rtol=1e-5, atol=1e-5), (tp, r)
