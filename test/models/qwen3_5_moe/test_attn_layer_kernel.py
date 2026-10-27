@@ -72,6 +72,12 @@ class _Layer(torch.nn.Module):
             self.register_buffer(k, v, persistent=False)
         for k in ("k", "v"):  # [nb, 1, blk, D], as the model holds them (one kv head); the other calls take 3-D
             self.register_buffer(f"{k}_cache_h1", at[f"{k}_cache"].clone().unsqueeze(1).contiguous(), persistent=False)
+            self.register_buffer(f"{k}_cache_st", at[f"{k}_cache"].clone(), persistent=False)
+        # GK stacks: [2, ...] with the real tensor in row 1 and zeros in row 0, built on the host (as at load)
+        qn1, kn1 = (1.0 + at["qn_w"]).view(D, 1), (1.0 + at["kn_w"]).view(D, 1)
+        for k, v in {**moe, "in_gamma3": at["in_gamma3"], "w_qkv": at["w_qkv"], "w_gate": at["w_gate"],
+                     "qn1": qn1, "kn1": kn1, "kn_w": at["kn_w"].reshape(1, D)}.items():
+            self.register_buffer(f"st_{k}", torch.stack([torch.zeros_like(v), v]), persistent=False)
         self.register_buffer("wd0", torch.zeros_like(moe["wd"]), persistent=False)
         self.register_buffer("sh_d0", torch.zeros_like(moe["sh_d"]), persistent=False)
         self.mesh = (tuple(range(WORLD)),)
@@ -102,6 +108,13 @@ class _Layer(torch.nn.Module):
 
         h1, kc1, vc1 = kernel(self.k_cache_h1, self.v_cache_h1, self.wd0, self.sh_d0)  # zero MoE: y = h1
         y, _, _ = kernel(self.k_cache, self.v_cache, self.wd, self.sh_d)
+        # GK stacks: the same weights in row 1 of [2, ...] stacks, li = lt = 1 (w_o is per rank: an input)
+        w_o_st = torch.cat([torch.zeros_like(w_o).unsqueeze(0), w_o.unsqueeze(0)])
+        y_st, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
+            x, self.st_in_gamma3, self.st_w_qkv, self.st_w_gate, w_o_st, self.st_qn1, self.st_kn1, self.st_kn_w,
+            self.cos_hf, self.sin_hf, cos_k, sin_k, bt_g, mask, self.k_cache_st, self.v_cache_st, self.slots, g,
+            self.st_gamma3, self.st_router_w, local_ids, self.st_wg, self.st_sg, self.st_wd, self.st_sd,
+            self.st_sh_gu, self.st_sh_d, self.st_sh_g, tp_mesh=self.mesh, softmax_scale=D ** -0.5, li=1, lt=1)
 
         # reference mixer partial of the group's rows (Qwen3_5MoeAttention._decode_attention_rows)
         X_g = rows(hn).reshape(R, 1, H)
@@ -118,7 +131,7 @@ class _Layer(torch.nn.Module):
         k, v = torch.tensor_split(kv, [D], dim=-1)
         k = _rmsnorm_1p(k.view(1, N, D), self.kn_w)
         _, k = apply_rotary_pos_emb(k, k, self.cos_hf, self.sin_hf)
-        return h1, y, kc1, vc1, part, k.reshape(N, D), v
+        return h1, y, kc1, vc1, part, k.reshape(N, D), v, y_st
 
 
 def _load(at, moe):
@@ -144,6 +157,7 @@ def test_attn_layer_kernel_matches_the_composed_layer():
     local_ids = [(torch.arange(tar.E_L, dtype=torch.float32) + r * tar.E_L).reshape(1, tar.E_L) for r in range(WORLD)]
     outs = tdn._run(partial(_load, at, moe), [(x, hn, group[r], w_os[r], local_ids[r]) for r in range(WORLD)])
 
+    assert all(torch.equal(o[7], o[1]) for o in outs), "the stacked-weights call (li = lt = 1) differs"
     h1_k = outs[0][0]
     assert all(torch.equal(o[0], h1_k) for o in outs) and all(torch.equal(o[1], outs[0][1]) for o in outs)
     mix = torch.zeros(N, H, dtype=torch.float64)

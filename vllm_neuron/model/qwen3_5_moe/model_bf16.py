@@ -2031,6 +2031,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         rank: torch.Tensor | None = None,
         is_decode: bool = False,
         attention_mask: torch.Tensor | None = None,
+        gk: dict | None = None,
     ) -> torch.Tensor:
         # Self Attention / Linear Attention (all ranks have full T, no SP)
         residual = hidden_states
@@ -2055,7 +2056,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 if la_meta is not None:
                     state_slots = la_meta.get("state_slots")
             if self._use_dn_layer_kernel(residual, is_decode, state_slots):
-                return self._dn_layer_kernel_decode(residual, state_slots, rank)
+                return self._dn_layer_kernel_decode(residual, state_slots, rank, gk)
             hidden_states = self.linear_attn(
                 hidden_states, is_decode=is_decode,
                 attention_mask=attention_mask, state_slots=state_slots,
@@ -2063,7 +2064,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             )
         else:
             if self._use_attn_layer_kernel(residual, attn_metadata):
-                return self._attn_layer_kernel_decode(residual, positions, position_embeddings, attn_metadata, rank)
+                return self._attn_layer_kernel_decode(residual, positions, position_embeddings, attn_metadata, rank,
+                                                      gk)
             hidden_states = self.self_attn(
                 hidden_states=hidden_states,
                 positions=positions,
@@ -2107,7 +2109,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         )
 
     def _dn_layer_kernel_decode(self, hidden_states: torch.Tensor, state_slots: torch.Tensor,
-                                rank: torch.Tensor) -> torch.Tensor:
+                                rank: torch.Tensor, gk: dict | None = None) -> torch.Tensor:
         """forward on a decode batch of a DeltaNet layer as qwen35_dn_layer_kernel: input norm, the v4 DeltaNet mixer
         (the slot caches updated in place), the mixer all-reduce, the residual, the MoE block with its all-reduce and
         the residual, with the same math (see dn_layer_kernel.py)."""
@@ -2127,10 +2129,6 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         slots = state_slots[:N].to(torch.long)
         n_slots = la.conv_state_cache.shape[0]
         slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_slots)).to(torch.int32).reshape(N, 1)
-        A = -la.A_log.float().exp()
-        gate_params = torch.stack([A[0], la.dt_bias.float()[0]]).reshape(1, 2)
-        in_g3 = split_gamma_bf16x3(1.0 + self.input_layernorm.weight.float(), check=False)
-        post_g3 = split_gamma_bf16x3(1.0 + ex.post_attention_layernorm.weight.float(), check=False)
         E = ex.num_local_experts
         ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
         local_ids = (torch.arange(E, device=x.device, dtype=torch.int32)
@@ -2138,6 +2136,19 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         # The full meshes, so every rank lowers the same graph
         tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.tp_group))
         v_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.v_split_group)) if la.num_v_splits > 1 else None
+        if gk is not None:
+            # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the DeltaNet ones)
+            y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
+                x, gk["in_g3"], gk["dn_w_in"], la.conv_state_cache, la.recurrent_state_cache, slots_k,
+                gk["dn_conv_w"], gk["dn_gate_params"], gk["dn_norm_w"], gk["dn_w_out"], gk["post_g3"],
+                gk["router_w"], local_ids, gk["wg"], gk["sg"], gk["wd"], gk["sd"], gk["sh_gu"], gk["sh_d"],
+                gk["sh_g"], dv_full=la.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh,
+                top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx)
+            return y.reshape(shape).to(hidden_states.dtype)
+        A = -la.A_log.float().exp()
+        gate_params = torch.stack([A[0], la.dt_bias.float()[0]]).reshape(1, 2)
+        in_g3 = split_gamma_bf16x3(1.0 + self.input_layernorm.weight.float(), check=False)
+        post_g3 = split_gamma_bf16x3(1.0 + ex.post_attention_layernorm.weight.float(), check=False)
         dn_args = (x, in_g3, la.w_in, la.conv_state_cache, la.recurrent_state_cache, slots_k, la.conv1d.weight.squeeze(1),
                    gate_params, la.norm.weight.reshape(1, la.head_v_dim), la.w_out, post_g3, ex.router_weight, local_ids)
         shared = (ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1))
@@ -2184,7 +2195,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         )
 
     def _attn_layer_kernel_decode(self, hidden_states: torch.Tensor, positions: torch.Tensor, position_embeddings,
-                                  attn_metadata, rank: torch.Tensor) -> torch.Tensor:
+                                  attn_metadata, rank: torch.Tensor, gk: dict | None = None) -> torch.Tensor:
         """forward on a decode batch of a full-attention layer as qwen35_attn_layer_kernel: input norm, the row-group
         attention (Qwen3_5MoeAttention.forward_decode's math; the K/V of all rows written to the caches in-kernel), the
         mixer all-reduce, the residual, the MoE block with its all-reduce and the residual (see attn_layer_kernel.py).
@@ -2228,15 +2239,24 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         n_rows = k_cache.shape[0] * k_cache.shape[-2]
         slots = meta["slot_mapping"][:N].to(torch.long)
         slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_rows)).to(torch.int32).reshape(N, 1)
-        qn1 = (1.0 + at.q_layernorm.weight).view(D, 1)
-        kn1 = (1.0 + at.k_layernorm.weight).view(D, 1)
-        in_g3 = split_gamma_bf16x3(1.0 + self.input_layernorm.weight.float(), check=False)
-        post_g3 = split_gamma_bf16x3(1.0 + ex.post_attention_layernorm.weight.float(), check=False)
         E = ex.num_local_experts
         ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
         local_ids = (torch.arange(E, device=x.device, dtype=torch.int32)
                      + ep_rank.to(torch.int32) * E).to(torch.float32).reshape(1, E)
         tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(at.tp_group))
+        if gk is not None:
+            # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the attention ones)
+            y, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
+                x, gk["in_g3"], gk["at_qkv"], gk["at_gate"], gk["at_o"], gk["at_qn1"], gk["at_kn1"], gk["at_kn"],
+                cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache, slots_k, g_i32, gk["post_g3"],
+                gk["router_w"], local_ids, gk["wg"], gk["sg"], gk["wd"], gk["sd"], gk["sh_gu"], gk["sh_d"],
+                gk["sh_g"], tp_mesh=tp_mesh, softmax_scale=at.scaling, top_k=ex.num_experts_per_token,
+                li=self.layer_idx, lt=self.type_idx)
+            return y.reshape(shape).to(hidden_states.dtype)
+        qn1 = (1.0 + at.q_layernorm.weight).view(D, 1)
+        kn1 = (1.0 + at.k_layernorm.weight).view(D, 1)
+        in_g3 = split_gamma_bf16x3(1.0 + self.input_layernorm.weight.float(), check=False)
+        post_g3 = split_gamma_bf16x3(1.0 + ex.post_attention_layernorm.weight.float(), check=False)
         attn_args = (x, in_g3, at.qkv_weight, at.gate_weight, at.o_proj_weight, qn1, kn1,
                      at.k_layernorm.weight.reshape(1, D), cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache,
                      slots_k, g_i32, post_g3, ex.router_weight, local_ids)
@@ -2285,6 +2305,11 @@ class Qwen3_5MoeModel(nn.Module):
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
         )
         self.rotary_emb = Qwen3_5MoeRotaryEmbedding(config)
+        # Index of each layer among the layers of its type (the row of the per-type GK stacks)
+        counts = {}
+        for layer in self.layers:
+            layer.type_idx = counts.get(layer.layer_type, 0)
+            counts[layer.layer_type] = layer.type_idx + 1
 
         set_weight_loader(
             self.embed_tokens.weight,
@@ -2299,6 +2324,28 @@ class Qwen3_5MoeModel(nn.Module):
         )
         set_weight_loader(
             self.norm.weight, last_dim_padding_weight_loader(config.hidden_size)
+        )
+
+    def gk_decode_inputs(self) -> dict:
+        """The decode layer kernels' weights from the [L, ...] GK stacks (buffers gk_<key>, loaded by
+        Qwen3_5MoeForCausalLM._load_gk_stacks), with the per-layer derived tensors computed once per step for all
+        layers: the bf16x3 RMSNorm scales, the DeltaNet gate parameters, 1 + the QK norm weights. Each layer kernel
+        takes a whole stack and its layer's row, so the decode graph has one input per stack, not per layer."""
+        from .moe_block_common import split_gamma_bf16x3_rows
+
+        g = {k[3:]: v for k, v in self.named_buffers(recurse=False) if k.startswith("gk_")}
+        gp = torch.stack([-g["dn_A_log"].float().exp()[:, 0], g["dn_dt_bias"].float()[:, 0]], dim=-1)
+        return dict(
+            in_g3=split_gamma_bf16x3_rows(1.0 + g["in_norm"].float()),
+            post_g3=split_gamma_bf16x3_rows(1.0 + g["moe_post_norm"].float()),
+            router_w=g["moe_router"], wg=g["moe_gu_w"], sg=g["moe_gu_s"], wd=g["moe_d_w"], sd=g["moe_d_s"],
+            sh_gu=g["moe_sh_gu"], sh_d=g["moe_sh_d"], sh_g=g["moe_sh_g"].reshape(g["moe_sh_g"].shape[0], -1, 1),
+            dn_w_in=g["dn_w_in"], dn_w_out=g["dn_w_out"], dn_conv_w=g["dn_conv_w"].squeeze(2),
+            dn_gate_params=gp.reshape(gp.shape[0], 1, 2),
+            dn_norm_w=g["dn_norm_w"].reshape(g["dn_norm_w"].shape[0], 1, -1),
+            at_qkv=g["at_qkv"], at_gate=g["at_gate"], at_o=g["at_o"],
+            at_qn1=(1.0 + g["at_qn"]).unsqueeze(-1), at_kn1=(1.0 + g["at_kn"]).unsqueeze(-1),
+            at_kn=g["at_kn"].unsqueeze(1),
         )
 
     def forward(
@@ -2357,6 +2404,7 @@ class Qwen3_5MoeModel(nn.Module):
                 _token_indices.unsqueeze(0) <= _last_real_idx.unsqueeze(1)
             ).to(torch.float32)  # [B_seq, T_pad]
 
+        gk = self.gk_decode_inputs() if not is_prefill and getattr(self, "gk_stacks_loaded", False) else None
         for decoder_layer in self.layers:
             hidden_states = decoder_layer(
                 hidden_states,
@@ -2366,6 +2414,7 @@ class Qwen3_5MoeModel(nn.Module):
                 rank=rank,
                 is_decode=not is_prefill,
                 attention_mask=delta_mask,
+                gk=gk,
             )
 
         hidden_states = self.norm(hidden_states)
@@ -2704,6 +2753,15 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         mappings["model.norm.weight"] = "model.language_model.norm.weight"
         mappings["lm_head.weight"] = "lm_head.weight"
 
+        # GK stacks: each [L, ...] stack is a temporary parameter with a stacking loader (load_sharded_pipelined loads
+        # named parameters only), republished as a buffer after the load (as the GPT-OSS giga kernel does)
+        gk_specs = self._gk_stack_specs(mappings) if self._use_gk_stacks() else []
+        for attr, keys, loader, shape, dtype in gk_specs:
+            param = nn.Parameter(torch.empty(shape, dtype=dtype, device="meta"), requires_grad=False)
+            set_weight_loader(param, loader)
+            setattr(self.model, attr, param)
+            mappings[f"model.{attr}"] = keys
+
         checkpoint = SafetensorsCheckpoint(checkpoint_path, cache_dir)
         import time as _time
         import torch.distributed as dist
@@ -2772,6 +2830,74 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
         logger.info("TP%d: All batches complete, total weight loading %.1fs",
                     tp_rank, _time.perf_counter() - _t_total)
+        for attr, *_ in gk_specs:
+            loaded = getattr(self.model, attr).detach()
+            delattr(self.model, attr)
+            self.model.register_buffer(attr, loaded, persistent=False)
+        self.model.gk_stacks_loaded = bool(gk_specs)
+
+    # Decode giga-kernel stacks (step D): key -> (layer type, or None for every layer; parameter path in the layer).
+    # The decode layer kernels read stacks[i]; the per-layer parameters stay for prefill.
+    GK_STACKS = {
+        "in_norm": (None, "input_layernorm.weight"),
+        "moe_post_norm": (None, "mlp.experts.post_attention_layernorm.weight"),
+        "moe_router": (None, "mlp.experts.router_weight"),
+        "moe_gu_w": (None, "mlp.experts.gate_up_mx_weight"),
+        "moe_gu_s": (None, "mlp.experts.gate_up_mx_scale"),
+        "moe_d_w": (None, "mlp.experts.down_mx_weight"),
+        "moe_d_s": (None, "mlp.experts.down_mx_scale"),
+        "moe_sh_gu": (None, "mlp.experts.shared_gate_up_proj_weight"),
+        "moe_sh_d": (None, "mlp.experts.shared_down_proj_weight"),
+        "moe_sh_g": (None, "mlp.experts.shared_expert_gate.weight"),
+        "dn_w_in": ("linear_attention", "linear_attn.w_in"),
+        "dn_w_out": ("linear_attention", "linear_attn.w_out"),
+        "dn_conv_w": ("linear_attention", "linear_attn.conv1d.weight"),
+        "dn_A_log": ("linear_attention", "linear_attn.A_log"),
+        "dn_dt_bias": ("linear_attention", "linear_attn.dt_bias"),
+        "dn_norm_w": ("linear_attention", "linear_attn.norm.weight"),
+        "at_qkv": ("full_attention", "self_attn.qkv_weight"),
+        "at_gate": ("full_attention", "self_attn.gate_weight"),
+        "at_o": ("full_attention", "self_attn.o_proj_weight"),
+        "at_qn": ("full_attention", "self_attn.q_layernorm.weight"),
+        "at_kn": ("full_attention", "self_attn.k_layernorm.weight"),
+    }
+
+    def _use_gk_stacks(self) -> bool:
+        # VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: load the GK stacks and feed the decode layer kernels from them. Needs
+        # the layer kernels on (both flags) and the MXFP4 W4A4 checkpoint.
+        mx = getattr(self.model.layers[0].mlp.experts, "quantization", "bf16") == "mxfp4_w4a4"
+        return (
+            envs.VLLM_NEURON_BACKEND_QWEN35_GK_STACKS
+            and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL, mx)
+            and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL, mx)
+            and mx
+        )
+
+    def _gk_stack_specs(self, mappings: dict) -> list:
+        """(attr, checkpoint keys of all the layers, stacking loader, [L, ...] shape, dtype) for each GK stack. A stack's
+        loader runs the per-layer parameter's own weight loader (the same shard rules on every layer) on each layer's
+        checkpoint slices and stacks the results, so the stack holds exactly the per-layer parameters."""
+        from vllm_neuron.utils.weight_loader import get_weight_loader
+
+        layers = self.model.layers
+        specs = []
+        for key, (ltype, path) in self.GK_STACKS.items():
+            idx = [i for i, layer in enumerate(layers) if ltype is None or layer.layer_type == ltype]
+            per_layer = [mappings[f"model.layers.{i}.{path}"] for i in idx]
+            per_layer = [k if isinstance(k, list) else [k] for k in per_layer]
+            nkeys = len(per_layer[0])
+            assert all(len(k) == nkeys for k in per_layer), f"GK stack {key}: per-layer checkpoint key counts differ"
+            param0 = layers[idx[0]].get_parameter(path)
+            loader = get_weight_loader(param0)
+
+            def transform(slices, rank, loader=loader, nkeys=nkeys, n=len(idx), dtype=param0.dtype):
+                assert len(slices) == nkeys * n, (len(slices), nkeys, n)
+                return torch.stack([loader.load(slices[j * nkeys:(j + 1) * nkeys], rank).to(dtype)
+                                    for j in range(n)])
+
+            specs.append((f"gk_{key}", [k for keys in per_layer for k in keys],
+                          SafetensorsWeightLoader(transform=transform), (len(idx), *param0.shape), param0.dtype))
+        return specs
 
 
 # =============================================================================

@@ -61,6 +61,10 @@ class _Layer(torch.nn.Module):
         for k in ("conv", "rec"):
             self.register_buffer(f"{k}_ref", dn[f"{k}_cache"].clone(), persistent=False)
             self.register_buffer(f"{k}_h1", dn[f"{k}_cache"].clone(), persistent=False)
+            self.register_buffer(f"{k}_st", dn[f"{k}_cache"].clone(), persistent=False)
+        # GK stacks: [2, ...] with the real tensor in row 1 and zeros in row 0, built on the host (as at load)
+        for k, v in {**dn, **moe}.items():
+            self.register_buffer(f"st_{k}", torch.stack([torch.zeros_like(v), v]), persistent=False)
         self.register_buffer("wd0", torch.zeros_like(moe["wd"]), persistent=False)
         self.register_buffer("sh_d0", torch.zeros_like(moe["sh_d"]), persistent=False)
         self.mesh = (tuple(range(WORLD)),)
@@ -82,7 +86,14 @@ class _Layer(torch.nn.Module):
             x, self.in_gamma3, self.w_in, self.conv_h1, self.rec_h1, self.slots, self.conv_w, self.gate_params,
             self.norm_w, w_out, self.gamma3, self.router_w, local_ids, self.wg, self.sg, self.wd0, self.sd, self.sh_gu,
             self.sh_d0, self.sh_g, dv_full=DV, tp_mesh=self.mesh)
-        return y, part, h1
+        # GK stacks: the same weights in row 1 of [2, ...] stacks, li = lt = 1 (w_out is per rank: an input)
+        w_out_st = torch.cat([torch.zeros_like(w_out).unsqueeze(0), w_out.unsqueeze(0)])
+        y_st, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
+            x, self.st_in_gamma3, self.st_w_in, self.conv_st, self.rec_st, self.slots, self.st_conv_w,
+            self.st_gate_params, self.st_norm_w, w_out_st, self.st_gamma3, self.st_router_w, local_ids,
+            self.st_wg, self.st_sg, self.st_wd, self.st_sd, self.st_sh_gu, self.st_sh_d, self.st_sh_g,
+            dv_full=DV, tp_mesh=self.mesh, li=1, lt=1)
+        return y, part, h1, y_st
 
 
 class _Moe(torch.nn.Module):
@@ -156,6 +167,7 @@ def test_dn_layer_kernel_matches_the_composed_layer(mode):
     moe_sum = torch.stack([p.double() for p in parts]).sum(0).float()
     y_ref = (h1 + moe_sum.to(torch.bfloat16)).float()
 
+    assert all(torch.equal(o[3], o[0]) for o in outs), "the stacked-weights call (li = lt = 1) differs"
     rank_spread = (ys - ys[0]).abs().max().item()
     rel = ((ys - y_ref).abs().amax(dim=(1, 2)) / y_ref.abs().max()).max().item()
     cos = min(torch.nn.functional.cosine_similarity(y.double().flatten(), y_ref.double().flatten(), dim=0).item()

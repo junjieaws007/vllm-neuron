@@ -72,7 +72,11 @@ def _project(srcT, w_sb, c0, cw, n):
 @nki.jit
 def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g,
                              bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids, wg, sg, wd,
-                             sd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10):
+                             sd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None):
+    if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the attention layers)
+        in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g = (
+            t[li] for t in (in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g))
+        w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w = (t[lt] for t in (w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w))
     moe_fn = mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k)
     return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
                        mask_g, k_cache, v_cache, slots, g, moe_fn, wg.shape[0], tp_mesh, softmax_scale)
@@ -81,11 +85,15 @@ def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_
 @nki.jit
 def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g,
                                   sin_k_g, bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids,
-                                  wgu, wd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10):
+                                  wgu, wd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None):
     """qwen35_attn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
     wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
     from .bf16_moe_block import bf16_moe_fn
 
+    if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the attention layers)
+        in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g = (
+            t[li] for t in (in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g))
+        w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w = (t[lt] for t in (w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w))
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
                        mask_g, k_cache, v_cache, slots, g, moe_fn, wgu.shape[0], tp_mesh, softmax_scale)

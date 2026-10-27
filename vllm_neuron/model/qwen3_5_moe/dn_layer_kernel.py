@@ -33,7 +33,11 @@ from .moe_block_common import rms_norm_rows
 @nki.jit
 def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
                            post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
-                           v_mesh=None, top_k=10):
+                           v_mesh=None, top_k=10, li=None, lt=None):
+    if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the DeltaNet layers)
+        in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g = (
+            t[li] for t in (in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g))
+        w_in, conv_w, gate_params, norm_w, w_out = (t[lt] for t in (w_in, conv_w, gate_params, norm_w, w_out))
     moe_fn = mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k)
     return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
                      wg.shape[0], dv_full, tp_mesh, v_mesh)
@@ -42,11 +46,15 @@ def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, con
 @nki.jit
 def qwen35_dn_layer_kernel_bf16(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
                                 post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
-                                v_mesh=None, top_k=10):
+                                v_mesh=None, top_k=10, li=None, lt=None):
     """qwen35_dn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
     wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
     from .bf16_moe_block import bf16_moe_fn
 
+    if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the DeltaNet layers)
+        in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g = (
+            t[li] for t in (in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g))
+        w_in, conv_w, gate_params, norm_w, w_out = (t[lt] for t in (w_in, conv_w, gate_params, norm_w, w_out))
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
                      wgu.shape[0], dv_full, tp_mesh, v_mesh)
@@ -82,7 +90,7 @@ def _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_par
 def mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k):
     """decode_layer_tail's MoE step for the MXFP4 W4A4 block: moe_fn(h1_hbm, out, aff_out, mesh) runs _moe_block
     (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into out."""
-    from .mxfp4_moe_block import _moe_block  # MXFP4 only (trn3): not imported on the bf16 path
+    from .mxfp4_moe_block import _moe_block  # lazy: a branch without the MX modules still imports this file
 
     def moe_fn(h1_hbm, out, aff_out, mesh):
         _moe_block(h1_hbm, post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k, mesh,

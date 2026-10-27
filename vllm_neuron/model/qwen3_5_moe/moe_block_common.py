@@ -30,6 +30,18 @@ def split_gamma_bf16x3(gamma, check=True):
     return torch.stack([hi, mid, lo])
 
 
+def split_gamma_bf16x3_rows(gamma):
+    """split_gamma_bf16x3 for each row of [L, H]: [L, 3, H] bf16 (no check; torch ops, run in the model's graph)."""
+    import torch
+
+    g = gamma.float()
+    hi = g.to(torch.bfloat16)
+    r = g - hi.float()
+    mid = r.to(torch.bfloat16)
+    lo = (r - mid.float()).to(torch.bfloat16)
+    return torch.stack([hi, mid, lo], dim=-2)
+
+
 def _identity(n):
     """[n, n] bf16 identity in SBUF (moving operand of the fp32-output transposes in _kq_tile)."""
     ones = nl.ndarray((n, n), dtype=nl.bfloat16, buffer=nl.sbuf)
