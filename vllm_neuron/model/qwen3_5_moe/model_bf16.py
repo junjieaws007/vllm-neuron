@@ -2267,7 +2267,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         x = hidden_states.reshape(-1, H).to(torch.bfloat16)
         D = at.head_dim
         st = self._attn_step_inputs(x, positions, position_embeddings, attn_metadata, rank)
-        cos_hf, sin_hf, cos_k, sin_k, bt_g, mask = (st[k] for k in ("cos_hf", "sin_hf", "cos_k", "sin_k", "bt_g", "mask"))
+        cos_hf, sin_hf, cos_k, sin_k, bt_g, mask = (
+            st[k] for k in ("cos_hf", "sin_hf", "cos_k", "sin_k", "bt_g", "mask"))
         slots_k, g_i32, local_ids, tp_mesh = st["kv_slots"], st["g"], st["local_ids"], st["tp_mesh"]
         # The cache tensors themselves (not a squeezed view): the kernel updates them in place and returns them, and
         # a view would make the graph copy each whole cache back after every call (60L TPOT 32 -> 65 ms).
@@ -2342,6 +2343,13 @@ class Qwen3_5MoeModel(nn.Module):
         for layer in self.layers:
             layer.type_idx = counts.get(layer.layer_type, 0)
             counts[layer.layer_type] = layer.type_idx + 1
+        # The decode giga kernel for this layer pattern, built here (exec) and not in the traced forward
+        self._gk_kernel = None
+        if envs.VLLM_NEURON_BACKEND_QWEN35_GK:
+            from .qwen35_gk import make_qwen35_decode_gk
+
+            self._gk_kernel = make_qwen35_decode_gk(
+                tuple("dn" if layer.layer_type == "linear_attention" else "attn" for layer in self.layers))
 
         set_weight_loader(
             self.embed_tokens.weight,
@@ -2357,6 +2365,68 @@ class Qwen3_5MoeModel(nn.Module):
         set_weight_loader(
             self.norm.weight, last_dim_padding_weight_loader(config.hidden_size)
         )
+
+    def _gk_decode(self, hidden_states: torch.Tensor, positions: torch.Tensor, position_embeddings, attn_metadata,
+                   rank: torch.Tensor, gk: dict) -> torch.Tensor | None:
+        """VLLM_NEURON_BACKEND_QWEN35_GK: all decoder layers of a decode step as one kernel (qwen35_gk.py), with the
+        same math as the per-layer layer kernels. Needs every layer to take its layer kernel (and one state-slot
+        tensor and one KV cache group for all layers); returns None otherwise and the per-layer path runs."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .qwen35_gk import ALL_KEYS, AT_KEYS, DN_KEYS, STEP_KEYS
+
+        if self._gk_kernel is None:
+            return None
+        types, dn, at = [], [], []
+        dn_slots = at_meta = None
+        for layer in self.layers:
+            if layer.layer_type == "linear_attention":
+                meta = attn_metadata.get(f"layers.{layer.layer_idx}.linear_attn")
+                slots = meta.get("state_slots") if meta is not None else None
+                if not layer._use_dn_layer_kernel(hidden_states, True, slots):
+                    return None
+                if dn_slots is None:
+                    dn_slots = slots
+                elif slots is not dn_slots:
+                    return None
+                types.append("dn")
+                dn.append(layer)
+            else:
+                if not layer._use_attn_layer_kernel(hidden_states, attn_metadata):
+                    return None
+                meta = attn_metadata[f"layers.{layer.layer_idx}.self_attn"]
+                if at_meta is None:
+                    at_meta = meta
+                elif any(meta[k] is not at_meta[k] for k in ("block_table_tensor", "slot_mapping")):
+                    return None
+                types.append("attn")
+                at.append(layer)
+        shape = hidden_states.shape
+        H = shape[-1]
+        x = hidden_states.reshape(-1, H).to(torch.bfloat16)
+        ex = self.layers[0].mlp.experts
+        step = {}
+        kw = dict(top_k=ex.num_experts_per_token, ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+        if dn:
+            slots_k, local_ids, tp_mesh, v_mesh = dn[0]._dn_step_inputs(x, dn_slots, rank)
+            step.update(dn_slots=slots_k, local_ids=local_ids)
+            kw.update(dv_full=dn[0].linear_attn.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh)
+        if at:
+            st = at[0]._attn_step_inputs(x, positions, position_embeddings, attn_metadata, rank)
+            step.update({k: st[k] for k in STEP_KEYS if k in st})
+            kw.update(tp_mesh=st["tp_mesh"], softmax_scale=at[0].self_attn.scaling)
+        dummy = torch.zeros(1, 1, dtype=torch.int32, device=x.device)
+        step = {k: step.get(k, dummy) for k in STEP_KEYS}
+        caches = {}
+        for i, layer in enumerate(dn):
+            caches[f"conv_{i}"] = layer.linear_attn.conv_state_cache
+            caches[f"rec_{i}"] = layer.linear_attn.recurrent_state_cache
+        for j, layer in enumerate(at):  # the bound 4-D cache tensors, not views (see _attn_layer_kernel_decode)
+            caches[f"k_{j}"] = layer.self_attn.k_cache
+            caches[f"v_{j}"] = layer.self_attn.v_cache
+        wkeys = ALL_KEYS + (DN_KEYS if dn else ()) + (AT_KEYS if at else ())
+        out = wrap_nki(self._gk_kernel)[1](x, **{k: gk[k] for k in wkeys}, **step, **caches, **kw)
+        return out[0].reshape(shape).to(hidden_states.dtype)
 
     def gk_decode_inputs(self) -> dict:
         """The decode layer kernels' weights from the [L, ...] GK stacks (buffers gk_<key>, loaded by
@@ -2439,6 +2509,10 @@ class Qwen3_5MoeModel(nn.Module):
             ).to(torch.float32)  # [B_seq, T_pad]
 
         gk = self.gk_decode_inputs() if not is_prefill and getattr(self, "gk_stacks_loaded", False) else None
+        if gk is not None and envs.VLLM_NEURON_BACKEND_QWEN35_GK:
+            y = self._gk_decode(hidden_states, positions, position_embeddings, attn_metadata, rank, gk)
+            if y is not None:
+                return self.norm(y)
         for decoder_layer in self.layers:
             hidden_states = decoder_layer(
                 hidden_states,
