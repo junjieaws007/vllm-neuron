@@ -2145,7 +2145,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 x, gk["in_g3"], gk["dn_w_in"], la.conv_state_cache, la.recurrent_state_cache, slots_k,
                 gk["dn_conv_w"], gk["dn_gate_params"], gk["dn_norm_w"], gk["dn_w_out"], gk["post_g3"],
                 gk["router_w"], local_ids, *experts, gk["sh_gu"], gk["sh_d"], gk["sh_g"], dv_full=la.head_v_dim_full,
-                tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx)
+                tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx,
+                **({"ar_bf16": envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16} if mx else {}))
             return y.reshape(shape).to(hidden_states.dtype)
         A = -la.A_log.float().exp()
         gate_params = torch.stack([A[0], la.dt_bias.float()[0]]).reshape(1, 2)
@@ -2157,7 +2158,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         kw = dict(dv_full=la.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token)
         if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
             y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
-                *dn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared, **kw)
+                *dn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared, **kw,
+                ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
         else:
             y, _, _ = wrap_nki(qwen35_dn_layer_kernel_bf16)[1](
                 *dn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw)
@@ -2255,7 +2257,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 x, gk["in_g3"], gk["at_qkv"], gk["at_gate"], gk["at_o"], gk["at_qn1"], gk["at_kn1"], gk["at_kn"],
                 cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache, slots_k, g_i32, gk["post_g3"],
                 gk["router_w"], local_ids, *experts, gk["sh_gu"], gk["sh_d"], gk["sh_g"], tp_mesh=tp_mesh,
-                softmax_scale=at.scaling, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx)
+                softmax_scale=at.scaling, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx,
+                **({"ar_bf16": envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16} if mx else {}))
             return y.reshape(shape).to(hidden_states.dtype)
         qn1 = (1.0 + at.q_layernorm.weight).view(D, 1)
         kn1 = (1.0 + at.k_layernorm.weight).view(D, 1)
@@ -2269,7 +2272,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
             y, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
                 *attn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared,
-                **kw)
+                **kw, ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
         else:
             y, _, _ = wrap_nki(qwen35_attn_layer_kernel_bf16)[1](
                 *attn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw)

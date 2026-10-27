@@ -581,8 +581,8 @@ def deltanet_decode_v4_body(hn_sb, w_in, conv_cache, rec_cache, slot_sb, conv_w,
     """The v4 decode mixer of one DeltaNet layer as a plain function (not @nki.jit), for deltanet_decode_kernel_v4 and
     for a multi-layer decode kernel, in the style of the GPT-OSS giga kernel's _decode_layer_body.
     hn_sb [N, H] bf16 and slot_sb [N, 1] int32 are in SBUF (the caller loads or computes them). The weights, the
-    caches (updated in place at the slots) and out [N, H] fp32 are HBM tensors; out may be private_hbm, as the source
-    of the caller's collective. replica_group: the cells of the split value heads (needed when dv_full > Dv)."""
+    caches (updated in place at the slots) and out [N, H] fp32 (or bf16: the fp32 out_proj rounded to bf16) are HBM
+    tensors; out may be private_hbm, as the source of the caller's collective. replica_group: the cells of the split value heads (needed when dv_full > Dv)."""
     N, H = hn_sb.shape
     Dk, Dv = rec_cache.shape[2], rec_cache.shape[3]
     CD = 2 * Dk + Dv
@@ -769,6 +769,6 @@ def deltanet_decode_v4_body(hn_sb, w_in, conv_cache, rec_cache, slot_sb, conv_w,
     for n in range(H // NC):
         po = nl.ndarray((Np, NC), dtype=f32, buffer=nl.psum)
         nisa.nc_matmul(dst=po, stationary=oT, moving=w_out_sb[:, n * NC:(n + 1) * NC])
-        ob_n = nl.ndarray((Np, NC), dtype=f32, buffer=nl.sbuf)
+        ob_n = nl.ndarray((Np, NC), dtype=out.dtype, buffer=nl.sbuf)  # fp32, or bf16 for a bf16 all-reduce
         nisa.tensor_copy(dst=ob_n, src=po, engine=ACT)
         nisa.dma_copy(dst=out[:, n * NC:(n + 1) * NC], src=ob_n, dge_mode=DGE)

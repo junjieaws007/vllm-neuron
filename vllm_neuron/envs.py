@@ -89,6 +89,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -546,6 +547,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kind). Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4. Set 1 or 0 to force it on or off for both.
     "VLLM_NEURON_BACKEND_QWEN35_GK_STACKS": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_STACKS")
+    ),
+    # Qwen3.5 MXFP4 decode layer kernels: run the mixer and MoE all-reduces in bf16 (the partials rounded to bf16,
+    # half the bytes) instead of fp32. The sums round in bf16, so outputs change; off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16")) is True
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs

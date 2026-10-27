@@ -72,14 +72,16 @@ def _project(srcT, w_sb, c0, cw, n):
 @nki.jit
 def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g,
                              bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids, wg, sg, wd,
-                             sd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None):
+                             sd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None,
+                             ar_bf16=False):
     if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the attention layers)
         in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g = (
             t[li] for t in (in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g))
         w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w = (t[lt] for t in (w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w))
     moe_fn = mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k)
     return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
-                       mask_g, k_cache, v_cache, slots, g, moe_fn, wg.shape[0], tp_mesh, softmax_scale)
+                       mask_g, k_cache, v_cache, slots, g, moe_fn, wg.shape[0], tp_mesh, softmax_scale,
+                       nl.bfloat16 if ar_bf16 else nl.float32)
 
 
 @nki.jit
@@ -102,9 +104,9 @@ def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1
 
 
 def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g, mask_g,
-                k_cache, v_cache, slots, g, moe_fn, n_local_experts, tp_mesh, softmax_scale):
-    """The attention decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step (see
-    decode_layer_tail)."""
+                k_cache, v_cache, slots, g, moe_fn, n_local_experts, tp_mesh, softmax_scale, ar_dtype=nl.float32):
+    """The attention decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step and ar_dtype
+    the dtype of the two all-reduces (see decode_layer_tail)."""
     N, H = x.shape
     R = bt_g.shape[0]
     G = N // R
@@ -216,7 +218,7 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
     for j in range(DT):
         nisa.nc_transpose(dst=paT[:, j, :], data=a[:, j * 128:(j + 1) * 128], engine=nisa.engine.tensor)
     nisa.tensor_copy(dst=aT, src=paT, engine=ACT)
-    part = nl.ndarray((R, H), dtype=f32, buffer=nl.sbuf)  # fp32(bf16(a @ w_o)): XLA's bf16 o_proj output
+    part = nl.ndarray((R, H), dtype=ar_dtype, buffer=nl.sbuf)  # (fp32 of) bf16(a @ w_o): XLA's bf16 o_proj output
     for n in range(H // NC):
         po = nl.ndarray((R, NC), dtype=f32, buffer=nl.psum)
         for j in range(DT):
@@ -226,8 +228,8 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
         nisa.tensor_copy(dst=part[:, n * NC:(n + 1) * NC], src=pb)
 
     # ---- mix: zero rows, the group's rows at the register offset ----
-    mix = nl.ndarray((N, H), dtype=f32, buffer=nl.private_hbm)
-    zero = nl.ndarray((N, H), dtype=f32, buffer=nl.sbuf)
+    mix = nl.ndarray((N, H), dtype=ar_dtype, buffer=nl.private_hbm)
+    zero = nl.ndarray((N, H), dtype=ar_dtype, buffer=nl.sbuf)
     nisa.memset(dst=zero, value=0.0, engine=nisa.engine.gpsimd)
     nisa.dma_copy(dst=mix, src=zero, dge_mode=DGE)
     nisa.dma_copy(dst=mix.reshape((G, R, H)).ap(pattern=[[H, R], [1, H]], offset=0, scalar_offset=g_sb,

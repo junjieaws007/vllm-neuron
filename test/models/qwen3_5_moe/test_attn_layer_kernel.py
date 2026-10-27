@@ -73,6 +73,7 @@ class _Layer(torch.nn.Module):
         for k in ("k", "v"):  # [nb, 1, blk, D], as the model holds them (one kv head); the other calls take 3-D
             self.register_buffer(f"{k}_cache_h1", at[f"{k}_cache"].clone().unsqueeze(1).contiguous(), persistent=False)
             self.register_buffer(f"{k}_cache_st", at[f"{k}_cache"].clone(), persistent=False)
+            self.register_buffer(f"{k}_cache_bf", at[f"{k}_cache"].clone(), persistent=False)
         # GK stacks: [2, ...] with the real tensor in row 1 and zeros in row 0, built on the host (as at load)
         qn1, kn1 = (1.0 + at["qn_w"]).view(D, 1), (1.0 + at["kn_w"]).view(D, 1)
         for k, v in {**moe, "in_gamma3": at["in_gamma3"], "w_qkv": at["w_qkv"], "w_gate": at["w_gate"],
@@ -101,13 +102,14 @@ class _Layer(torch.nn.Module):
         kn1 = (1.0 + self.kn_w).view(D, 1)
         args = (self.in_gamma3, self.w_qkv, self.w_gate, w_o, qn1, kn1, self.kn_w.reshape(1, D), self.cos_hf,
                 self.sin_hf, cos_k, sin_k, bt_g, mask)
-        def kernel(kc, vc, wd, sh_d):
+        def kernel(kc, vc, wd, sh_d, ar_bf16=False):
             return wrap_nki(qwen35_attn_layer_kernel)[1](
                 x, *args, kc, vc, self.slots, g, self.gamma3, self.router_w, local_ids, self.wg, self.sg, wd,
-                self.sd, self.sh_gu, sh_d, self.sh_g, tp_mesh=self.mesh, softmax_scale=D ** -0.5)
+                self.sd, self.sh_gu, sh_d, self.sh_g, tp_mesh=self.mesh, softmax_scale=D ** -0.5, ar_bf16=ar_bf16)
 
         h1, kc1, vc1 = kernel(self.k_cache_h1, self.v_cache_h1, self.wd0, self.sh_d0)  # zero MoE: y = h1
         y, _, _ = kernel(self.k_cache, self.v_cache, self.wd, self.sh_d)
+        y_bf, _, _ = kernel(self.k_cache_bf, self.v_cache_bf, self.wd, self.sh_d, ar_bf16=True)  # bf16 all-reduces
         # GK stacks: the same weights in row 1 of [2, ...] stacks, li = lt = 1 (w_o is per rank: an input)
         w_o_st = torch.cat([torch.zeros_like(w_o).unsqueeze(0), w_o.unsqueeze(0)])
         y_st, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
@@ -131,7 +133,7 @@ class _Layer(torch.nn.Module):
         k, v = torch.tensor_split(kv, [D], dim=-1)
         k = _rmsnorm_1p(k.view(1, N, D), self.kn_w)
         _, k = apply_rotary_pos_emb(k, k, self.cos_hf, self.sin_hf)
-        return h1, y, kc1, vc1, part, k.reshape(N, D), v, y_st
+        return h1, y, kc1, vc1, part, k.reshape(N, D), v, y_st, y_bf
 
 
 def _load(at, moe):
@@ -186,4 +188,16 @@ def test_attn_layer_kernel_matches_the_composed_layer():
     rel, cos = _rel_cos(outs[0][1].float(), y_ref)
     print(f"WORLD={WORLD} y (full layer, MoE on the kernel's h1): rel {rel:.3e} cos {cos:.8f}")
     assert cos > 0.9999 and rel < 2e-2
+    # bf16 all-reduces: the same layer, the sums rounded in bf16 (vs the fp32-AR reference on the fp32-AR h1)
+    assert all(torch.equal(o[8], outs[0][8]) for o in outs), "the bf16-AR y differs between ranks"
+    rel_b, cos_b = _rel_cos(outs[0][8].float(), y_ref)
+    # the same error size from the sums alone: the MoE partials rounded to bf16 and summed in bf16 in rank order
+    acc = torch.zeros_like(h1_k)
+    for p_ in parts:
+        acc = (acc.float() + p_.float().to(torch.bfloat16).float()).to(torch.bfloat16)
+    rel_e, _ = _rel_cos((h1_k + acc).float(), y_ref)
+    print(f"WORLD={WORLD} y with bf16 all-reduces: rel {rel_b:.3e} cos {cos_b:.8f}; equal to the fp32-AR y "
+          f"{int((outs[0][8] == outs[0][1]).sum())} of {outs[0][1].numel()}; host emulation (bf16 partials, "
+          f"sequential bf16 sum) rel {rel_e:.3e}")
+    assert cos_b > 0.998 and rel_b < 3 * max(rel_e, 1e-2)  # the error of bf16 sums, not a wrong layer
 
