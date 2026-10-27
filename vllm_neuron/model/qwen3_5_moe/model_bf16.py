@@ -2870,10 +2870,12 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
     def _use_gk_stacks(self) -> bool:
         # VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: load the GK stacks and feed the decode layer kernels from them. Needs
-        # both layer kernels on (layer_kernel_switch: on by default for bf16, off for MXFP4 W4A4).
+        # LNC-1 (where the layer kernels run) and both layer kernels on (layer_kernel_switch: by default on for bf16
+        # and off for MXFP4 W4A4, as this switch is).
         mx = self._gk_mxfp4()
         return (
-            envs.VLLM_NEURON_BACKEND_QWEN35_GK_STACKS
+            get_logical_nc_config() == 1
+            and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GK_STACKS, mx)
             and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL, mx)
             and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL, mx)
         )

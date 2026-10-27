@@ -34,7 +34,8 @@ def test_switch_follows_the_environment(monkeypatch, name, value, expected):
 
 
 @pytest.mark.parametrize("name", ["VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL",
-                                  "VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL"])
+                                  "VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL",
+                                  "VLLM_NEURON_BACKEND_QWEN35_GK_STACKS"])
 def test_layer_kernel_switch_follows_the_checkpoint(monkeypatch, name):
     """A decode layer kernel switch unset: on for bf16, off for MXFP4 W4A4. "0" / "1" force it for both."""
     from vllm_neuron.model.qwen3_5_moe.model_bf16 import layer_kernel_switch
