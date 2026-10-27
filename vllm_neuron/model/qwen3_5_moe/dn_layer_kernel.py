@@ -52,8 +52,10 @@ def qwen35_dn_layer_kernel_bf16(x, in_gamma3, w_in, conv_cache, rec_cache, slots
     from .bf16_moe_block import bf16_moe_fn
 
     if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the DeltaNet layers)
-        in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g = (
-            t[li] for t in (in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g))
+        in_gamma3, post_gamma3, router_w, sh_gu, sh_d, sh_g = (
+            t[li] for t in (in_gamma3, post_gamma3, router_w, sh_gu, sh_d, sh_g))
+        # the routed experts: a [L, E_L, ...] stack, or this layer's [E_L, ...] tensor (bf16 in the model)
+        wgu, wd = (t[li] if len(t.shape) == 4 else t for t in (wgu, wd))
         w_in, conv_w, gate_params, norm_w, w_out = (t[lt] for t in (w_in, conv_w, gate_params, norm_w, w_out))
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,

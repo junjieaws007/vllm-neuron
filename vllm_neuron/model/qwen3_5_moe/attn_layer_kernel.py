@@ -91,8 +91,10 @@ def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1
     from .bf16_moe_block import bf16_moe_fn
 
     if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the attention layers)
-        in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g = (
-            t[li] for t in (in_gamma3, post_gamma3, router_w, wgu, wd, sh_gu, sh_d, sh_g))
+        in_gamma3, post_gamma3, router_w, sh_gu, sh_d, sh_g = (
+            t[li] for t in (in_gamma3, post_gamma3, router_w, sh_gu, sh_d, sh_g))
+        # the routed experts: a [L, E_L, ...] stack, or this layer's [E_L, ...] tensor (bf16 in the model)
+        wgu, wd = (t[li] if len(t.shape) == 4 else t for t in (wgu, wd))
         w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w = (t[lt] for t in (w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w))
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,

@@ -2137,13 +2137,15 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.tp_group))
         v_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.v_split_group)) if la.num_v_splits > 1 else None
         if gk is not None:
-            # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the DeltaNet ones)
-            y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
+            # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the DeltaNet ones).
+            # The bf16 routed experts stay per-layer (a stack of them would not fit next to the prefill parameters).
+            mx = getattr(ex, "quantization", "bf16") == "mxfp4_w4a4"
+            experts = (gk["wg"], gk["sg"], gk["wd"], gk["sd"]) if mx else (ex.gate_up_proj_weight, ex.down_proj_weight)
+            y, _, _ = wrap_nki(qwen35_dn_layer_kernel if mx else qwen35_dn_layer_kernel_bf16)[1](
                 x, gk["in_g3"], gk["dn_w_in"], la.conv_state_cache, la.recurrent_state_cache, slots_k,
                 gk["dn_conv_w"], gk["dn_gate_params"], gk["dn_norm_w"], gk["dn_w_out"], gk["post_g3"],
-                gk["router_w"], local_ids, gk["wg"], gk["sg"], gk["wd"], gk["sd"], gk["sh_gu"], gk["sh_d"],
-                gk["sh_g"], dv_full=la.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh,
-                top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx)
+                gk["router_w"], local_ids, *experts, gk["sh_gu"], gk["sh_d"], gk["sh_g"], dv_full=la.head_v_dim_full,
+                tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx)
             return y.reshape(shape).to(hidden_states.dtype)
         A = -la.A_log.float().exp()
         gate_params = torch.stack([A[0], la.dt_bias.float()[0]]).reshape(1, 2)
@@ -2245,13 +2247,15 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                      + ep_rank.to(torch.int32) * E).to(torch.float32).reshape(1, E)
         tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(at.tp_group))
         if gk is not None:
-            # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the attention ones)
-            y, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
+            # GK stacks: whole [L, ...] tensors and this layer's rows (li among all layers, lt among the attention ones).
+            # The bf16 routed experts stay per-layer (a stack of them would not fit next to the prefill parameters).
+            mx = getattr(ex, "quantization", "bf16") == "mxfp4_w4a4"
+            experts = (gk["wg"], gk["sg"], gk["wd"], gk["sd"]) if mx else (ex.gate_up_proj_weight, ex.down_proj_weight)
+            y, _, _ = wrap_nki(qwen35_attn_layer_kernel if mx else qwen35_attn_layer_kernel_bf16)[1](
                 x, gk["in_g3"], gk["at_qkv"], gk["at_gate"], gk["at_o"], gk["at_qn1"], gk["at_kn1"], gk["at_kn"],
                 cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache, slots_k, g_i32, gk["post_g3"],
-                gk["router_w"], local_ids, gk["wg"], gk["sg"], gk["wd"], gk["sd"], gk["sh_gu"], gk["sh_d"],
-                gk["sh_g"], tp_mesh=tp_mesh, softmax_scale=at.scaling, top_k=ex.num_experts_per_token,
-                li=self.layer_idx, lt=self.type_idx)
+                gk["router_w"], local_ids, *experts, gk["sh_gu"], gk["sh_d"], gk["sh_g"], tp_mesh=tp_mesh,
+                softmax_scale=at.scaling, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx)
             return y.reshape(shape).to(hidden_states.dtype)
         qn1 = (1.0 + at.q_layernorm.weight).view(D, 1)
         kn1 = (1.0 + at.k_layernorm.weight).view(D, 1)
@@ -2335,10 +2339,12 @@ class Qwen3_5MoeModel(nn.Module):
 
         g = {k[3:]: v for k, v in self.named_buffers(recurse=False) if k.startswith("gk_")}
         gp = torch.stack([-g["dn_A_log"].float().exp()[:, 0], g["dn_dt_bias"].float()[:, 0]], dim=-1)
+        mx = dict(wg=g["moe_gu_w"], sg=g["moe_gu_s"], wd=g["moe_d_w"], sd=g["moe_d_s"]) if "moe_gu_w" in g else {}
         return dict(
+            **mx,  # MXFP4 routed experts only: the bf16 ones stay per-layer (Qwen3_5MoeForCausalLM.gk_stack_keys)
             in_g3=split_gamma_bf16x3_rows(1.0 + g["in_norm"].float()),
             post_g3=split_gamma_bf16x3_rows(1.0 + g["moe_post_norm"].float()),
-            router_w=g["moe_router"], wg=g["moe_gu_w"], sg=g["moe_gu_s"], wd=g["moe_d_w"], sd=g["moe_d_s"],
+            router_w=g["moe_router"],
             sh_gu=g["moe_sh_gu"], sh_d=g["moe_sh_d"], sh_g=g["moe_sh_g"].reshape(g["moe_sh_g"].shape[0], -1, 1),
             dn_w_in=g["dn_w_in"], dn_w_out=g["dn_w_out"], dn_conv_w=g["dn_conv_w"].squeeze(2),
             dn_gate_params=gp.reshape(gp.shape[0], 1, 2),
@@ -2864,14 +2870,24 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
     def _use_gk_stacks(self) -> bool:
         # VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: load the GK stacks and feed the decode layer kernels from them. Needs
-        # the layer kernels on (both flags) and the MXFP4 W4A4 checkpoint.
-        mx = getattr(self.model.layers[0].mlp.experts, "quantization", "bf16") == "mxfp4_w4a4"
+        # both layer kernels on (layer_kernel_switch: on by default for bf16, off for MXFP4 W4A4).
+        mx = self._gk_mxfp4()
         return (
             envs.VLLM_NEURON_BACKEND_QWEN35_GK_STACKS
             and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL, mx)
             and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL, mx)
-            and mx
         )
+
+    def _gk_mxfp4(self) -> bool:
+        return getattr(self.model.layers[0].mlp.experts, "quantization", "bf16") == "mxfp4_w4a4"
+
+    def gk_stack_keys(self) -> list:
+        """The GK_STACKS keys of this checkpoint. The bf16 routed experts (96 MiB per layer and rank at EP128) are not
+        stacked: a stack next to the per-layer parameters that prefill reads would not fit in HBM at LNC-1. The decode
+        layer kernels take them per layer."""
+        if self._gk_mxfp4():
+            return list(self.GK_STACKS)
+        return [k for k in self.GK_STACKS if not k.startswith(("moe_gu_", "moe_d_"))]
 
     def _gk_stack_specs(self, mappings: dict) -> list:
         """(attr, checkpoint keys of all the layers, stacking loader, [L, ...] shape, dtype) for each GK stack. A stack's
@@ -2881,7 +2897,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
         layers = self.model.layers
         specs = []
-        for key, (ltype, path) in self.GK_STACKS.items():
+        for key in self.gk_stack_keys():
+            ltype, path = self.GK_STACKS[key]
             idx = [i for i, layer in enumerate(layers) if ltype is None or layer.layer_type == ltype]
             per_layer = [mappings[f"model.layers.{i}.{path}"] for i in idx]
             per_layer = [k if isinstance(k, list) else [k] for k in per_layer]
