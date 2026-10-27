@@ -244,7 +244,8 @@ def router_weight_loader(hidden_size: int) -> SafetensorsWeightLoader:
 
 
 def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
-    """A decode layer kernel switch (VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL): an explicit value wins; unset
+    """A decode layer kernel switch (VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL, _ATTN_LAYER_KERNEL): an explicit
+    value wins; unset
     (None) means on for the bf16 checkpoint (it is faster on trn2) and off for MXFP4 W4A4 (no gain on trn3 yet)."""
     return (not mxfp4) if value is None else value
 
@@ -2156,19 +2157,18 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         # (one q head and one kv head per rank, one token per row) and the conditions of the MoE block kernel of the
         # checkpoint: MXFP4 W4A4 (trn3) or bf16 (trn2).
         at = self.self_attn
-        if not (envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL and at is not None and attn_metadata is not None):
+        ex = self.mlp.experts
+        mx = getattr(ex, "quantization", "bf16") == "mxfp4_w4a4"
+        if not (layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL, mx) and at is not None
+                and attn_metadata is not None):
             return False
         meta = attn_metadata.get(f"layers.{self.layer_idx}.self_attn")
         if meta is None or meta["max_query_len"] > meta["decode_token_threshold"]:
             return False
-        ex = self.mlp.experts
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         n = x.shape[0]
         G = at.num_attn_row_groups
-        if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
-            moe_ok = ex._use_mx_moe_block(n)
-        else:
-            moe_ok = ex._use_bf16_moe_block(x)
+        moe_ok = ex._use_mx_moe_block(n) if mx else ex._use_bf16_moe_block(x)
         return (
             get_logical_nc_config() == 1
             and moe_ok
