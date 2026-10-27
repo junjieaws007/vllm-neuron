@@ -44,9 +44,11 @@ def build_llm(args):
     additional_config = {
         "neuron_config": {
             "quantization": "bf16",
-            "on_device_sampling_config": (
-                {"sampling_dp_degree": sdp} if sdp > 1 else {}
-            ),
+            "on_device_sampling_config": {
+                **({"sampling_dp_degree": sdp} if sdp > 1 else {}),
+                # greedy decoding only: the sampler takes the distributed argmax instead of top-k / top-p
+                **({"all_greedy": True} if args.all_greedy else {}),
+            },
             "num_batched_tokens_buckets": [args.prefill_batch * args.prefill_tpad],
             "num_seqs_buckets": [args.concurrency],
             "ep_degree": args.tp,
@@ -192,6 +194,9 @@ def main():
     parser.add_argument("--prefill-tpad", type=int, default=256,
                         help="Per-row prefill length T_pad. Every prompt must fit in T_pad. The prefill "
                              "bucket is prefill_batch * T_pad. The default 256 equals max_model_len.")
+    parser.add_argument("--all-greedy", action="store_true",
+                        help="Compile the on-device sampler for greedy decoding only (on_device_sampling_config "
+                             "all_greedy: a distributed argmax, no top-k / top-p). Every request here is greedy.")
     parser.add_argument("--max-logprobs", type=int, default=0,
                         help="neuron_config.max_logprobs. The default 0 compiles the graphs without the full-logits "
                              "gather (the requests here ask for no logprobs); N > 0 or -1 keeps it.")
