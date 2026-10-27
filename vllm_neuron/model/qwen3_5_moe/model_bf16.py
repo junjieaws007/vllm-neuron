@@ -2055,6 +2055,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 num_prefill_seqs=num_prefill_seqs,
             )
         else:
+            if self._use_attn_layer_kernel(residual, attn_metadata):
+                return self._attn_layer_kernel_decode(residual, positions, position_embeddings, attn_metadata, rank)
             hidden_states = self.self_attn(
                 hidden_states=hidden_states,
                 positions=positions,
@@ -2134,6 +2136,98 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale,
             ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1),
             dv_full=la.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token)
+        return y.reshape(shape).to(hidden_states.dtype)
+
+
+    def _use_attn_layer_kernel(self, hidden_states: torch.Tensor, attn_metadata) -> bool:
+        # VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: the whole full-attention decode layer as one kernel
+        # (attn_layer_kernel.py, step M2 of the decode giga kernel). Needs a decode step with the attention row groups
+        # (one q head and one kv head per rank, one token per row) and the MXFP4 W4A4 MoE block kernel conditions.
+        at = self.self_attn
+        if not (envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL and at is not None and attn_metadata is not None):
+            return False
+        meta = attn_metadata.get(f"layers.{self.layer_idx}.self_attn")
+        if meta is None or meta["max_query_len"] > meta["decode_token_threshold"]:
+            return False
+        ex = self.mlp.experts
+        x = hidden_states.reshape(-1, hidden_states.shape[-1])
+        n = x.shape[0]
+        G = at.num_attn_row_groups
+        return (
+            get_logical_nc_config() == 1
+            and ex.quantization == "mxfp4_w4a4"
+            and ex._use_mx_moe_block(n)
+            and G > 1
+            and n == meta["block_table_tensor"].shape[0]
+            and n % G == 0
+            and n % 4 == 0
+            and at.num_attention_heads_per_rank == 1
+            and at.num_key_value_heads_per_rank == 1
+            and at.attn_group is at.tp_group
+            and at.tp_group is ex.moe_group
+            and can_run_kernel(x)
+        )
+
+    def _attn_layer_kernel_decode(self, hidden_states: torch.Tensor, positions: torch.Tensor, position_embeddings,
+                                  attn_metadata, rank: torch.Tensor) -> torch.Tensor:
+        """forward on a decode batch of a full-attention layer as qwen35_attn_layer_kernel: input norm, the row-group
+        attention (Qwen3_5MoeAttention.forward_decode's math; the K/V of all rows written to the caches in-kernel), the
+        mixer all-reduce, the residual, the MoE block with its all-reduce and the residual (see attn_layer_kernel.py).
+        The group's control rows (rope tables, block table, mask) are selected here with row_block_kernel."""
+        import vllm_neuron.functional as NF
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+        from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
+
+        from .attn_layer_kernel import qwen35_attn_layer_kernel
+        from .mxfp4_moe_block import NORM_EPS, split_gamma_bf16x3
+        from .row_block import row_block_kernel
+
+        at, ex = self.self_attn, self.mlp.experts
+        assert self.input_layernorm.variance_epsilon == ex.rms_norm_eps == NORM_EPS and ex.norm_topk_prob
+        meta = attn_metadata[f"layers.{self.layer_idx}.self_attn"]
+        block_table, block_size = meta["block_table_tensor"], meta["block_size"]
+        S_ctx = meta["max_blocks_per_seq"] * block_size
+        shape = hidden_states.shape
+        H = shape[-1]
+        x = hidden_states.reshape(-1, H).to(torch.bfloat16)
+        N = x.shape[0]
+        G = at.num_attn_row_groups
+        R = N // G
+        D = at.head_dim
+        g_i32 = at._row_group(rank).to(torch.int32).reshape(1, 1)
+
+        def group_rows(t):  # rows [g R, (g + 1) R) of t, one hardware-DGE DMA at a register offset
+            rest = t.shape[1:]
+            return wrap_nki(row_block_kernel)[1](t.reshape(G, R, -1), g_i32).reshape(R, *rest)
+
+        cos, sin = position_embeddings
+        cos_hf, sin_hf = cos.reshape(N, -1).to(at.dtype), sin.reshape(N, -1).to(at.dtype)
+        cos_k, sin_k = decode_rope_tables(group_rows(cos_hf), group_rows(sin_hf), R, 1, at.dtype)
+        pos_g = group_rows(positions.reshape(N, 1)).reshape(1, R)
+        mask = NF.gen_attention_decode_mask(pos_ids=pos_g.to(torch.float32), bs=R, q_head=1, s_active=1,
+                                            s_prior=S_ctx, start_pos=None, block_len=block_size)
+        bt_g = group_rows(block_table)
+        # The cache tensors themselves (not a squeezed view): the kernel updates them in place and returns them, and
+        # a view would make the graph copy each whole cache back after every call (60L TPOT 32 -> 65 ms).
+        k_cache, v_cache = at.k_cache, at.v_cache
+        n_rows = k_cache.shape[0] * k_cache.shape[-2]
+        slots = meta["slot_mapping"][:N].to(torch.long)
+        slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_rows)).to(torch.int32).reshape(N, 1)
+        qn1 = (1.0 + at.q_layernorm.weight).view(D, 1)
+        kn1 = (1.0 + at.k_layernorm.weight).view(D, 1)
+        in_g3 = split_gamma_bf16x3(1.0 + self.input_layernorm.weight.float(), check=False)
+        post_g3 = split_gamma_bf16x3(1.0 + ex.post_attention_layernorm.weight.float(), check=False)
+        E = ex.num_local_experts
+        ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
+        local_ids = (torch.arange(E, device=x.device, dtype=torch.int32)
+                     + ep_rank.to(torch.int32) * E).to(torch.float32).reshape(1, E)
+        tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(at.tp_group))
+        y, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
+            x, in_g3, at.qkv_weight, at.gate_weight, at.o_proj_weight, qn1, kn1, at.k_layernorm.weight.reshape(1, D),
+            cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache, slots_k, g_i32, post_g3, ex.router_weight,
+            local_ids, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale,
+            ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1),
+            tp_mesh=tp_mesh, softmax_scale=at.scaling, top_k=ex.num_experts_per_token)
         return y.reshape(shape).to(hidden_states.dtype)
 
 

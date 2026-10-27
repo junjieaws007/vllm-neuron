@@ -70,8 +70,8 @@ class _Layer(torch.nn.Module):
         super().__init__()
         for k, v in {**at, **moe}.items():
             self.register_buffer(k, v, persistent=False)
-        for k in ("k", "v"):
-            self.register_buffer(f"{k}_cache_h1", at[f"{k}_cache"].clone(), persistent=False)
+        for k in ("k", "v"):  # [nb, 1, blk, D], as the model holds them (one kv head); the other calls take 3-D
+            self.register_buffer(f"{k}_cache_h1", at[f"{k}_cache"].clone().unsqueeze(1).contiguous(), persistent=False)
         self.register_buffer("wd0", torch.zeros_like(moe["wd"]), persistent=False)
         self.register_buffer("sh_d0", torch.zeros_like(moe["sh_d"]), persistent=False)
         self.mesh = (tuple(range(WORLD)),)

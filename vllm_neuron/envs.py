@@ -87,6 +87,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
     # composers are the only sequence-parallel decode path, so a refused shape
@@ -530,6 +531,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     "VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL")) is True
+    ),
+    "VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL")) is True
     ),
     "VLLM_NEURON_QWEN3_INTREE_MLP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INTREE_MLP")) is not False

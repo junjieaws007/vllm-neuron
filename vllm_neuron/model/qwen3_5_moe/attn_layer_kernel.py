@@ -103,7 +103,16 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
     HT = H // 128
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0 and G * R == N, "LNC1: one program, rows on partitions"
     assert w_qkv.shape == (H, 3 * D) and w_o.shape == (D, H) and D % 128 == 0 and RD % 2 == 0 and RD <= D
-    nb, blk, _ = k_cache.shape
+    # The caches as the model holds them, [nb, 1, blk, D] (one kv head) or [nb, blk, D]: the kernel updates them in
+    # place and returns them, so they must be the graph's own tensors (a view, e.g. a squeeze, makes the graph copy
+    # the whole cache back after the kernel). The 3-D views here are kernel-side reshapes, free.
+    if len(k_cache.shape) == 4:
+        assert k_cache.shape[1] == 1 and v_cache.shape[1] == 1, "one kv head per rank"
+        nb, _, blk, _ = k_cache.shape
+        kc3, vc3 = k_cache.reshape((nb, blk, D)), v_cache.reshape((nb, blk, D))
+    else:
+        nb, blk, _ = k_cache.shape
+        kc3, vc3 = k_cache, v_cache
     f32, bf16 = nl.float32, nl.bfloat16
     rg_tp = ncc.ReplicaGroup([list(cell) for cell in tp_mesh])
     y = nl.ndarray((N, H), dtype=bf16, buffer=nl.shared_hbm)
@@ -141,7 +150,7 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
         rmsnorm_QK_pre_rope_W_Q=qn_w1, rmsnorm_QK_pre_rope_W_K=kn_w1, cos=cos_k_g, sin=sin_k_g,
         rope_contiguous_layout=True, rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=0.0,
         rmsnorm_QK_post_rope_W_Q=None, rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False,
-        active_blocks_table=bt_g, K_cache=k_cache, V_cache=v_cache, attention_mask=mask_g, sink=None,
+        active_blocks_table=bt_g, K_cache=kc3, V_cache=vc3, attention_mask=mask_g, sink=None,
         update_cache=False, kv_cache_update_idx=None, W_out=None, bias_out=None,
         quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None, input_dequant_scale_out=None,
         transposed_out=False, out_in_sb=False, softmax_scale=softmax_scale)
@@ -217,7 +226,7 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
     # ---- K/V cache write at the slots, after the attention call (it reads the prior positions only) ----
     slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=slot_sb, src=slots, dge_mode=DGE)
-    for cache, rows in ((k_cache, kc), (v_cache, v)):
+    for cache, rows in ((kc3, kc), (vc3, v)):
         flat = cache.reshape((nb * blk, D))
         nisa.dma_copy(dst=flat.ap(pattern=[[D, N], [1, D]], offset=0, vector_offset=slot_sb, indirect_dim=0),
                       src=rows, oob_mode=nisa.oob_mode.skip)
