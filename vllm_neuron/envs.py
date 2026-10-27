@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR: bool = True
     VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_KERNEL: bool = True
     VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_BF16_MOE_BLOCK: bool = True
     VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -502,6 +503,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # default. Set 0 to keep zero-weight replicas that compute all rows.
     "VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS")) is not False
+    ),
+    # Qwen3.5 bf16 decode MoE at LNC-1 as one NKI kernel (bf16_moe_block.py): the routed experts and the gated
+    # shared expert, with the weights streamed in the order of the matmuls. On by default (LNC-1 decode with
+    # expert parallelism only). Set 0 to use the separate router and MoE TKG kernels.
+    "VLLM_NEURON_BACKEND_QWEN35_BF16_MOE_BLOCK": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_BF16_MOE_BLOCK")) is not False
     ),
     # Qwen3.5 MoE decode: also use the dynamic all-expert path at dense routing
     # (tokens x top_k > experts). It skips the local experts that get no token, which

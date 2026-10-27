@@ -1505,6 +1505,55 @@ class Qwen3_5MoeExperts(nn.Module):
             activation_fn=ActFnType.SiLU,
         )
 
+    def _use_bf16_moe_block(self, hidden_states: torch.Tensor) -> bool:
+        """bf16_moe_block_prequant_kernel: LNC-1 decode (one program, T <= 128 tokens) with the fused MoE all-reduce
+        and expert parallelism, 2 or more local experts and a shared expert slice of at most 32 columns."""
+        return (
+            envs.VLLM_NEURON_BACKEND_QWEN35_BF16_MOE_BLOCK
+            and can_run_kernel(hidden_states)
+            and get_logical_nc_config() == 1
+            and hidden_states.numel() // hidden_states.shape[-1] <= 128
+            and self._use_fused_moe_all_reduce()
+            and self.ep_degree > 1
+            and self.num_local_experts >= 2
+            and self.shared_intermediate_size_per_rank <= 32
+        )
+
+    def _bf16_moe_block_decode(self, hidden_states: torch.Tensor, ep_rank: torch.Tensor) -> torch.Tensor:
+        """The LNC-1 decode MoE block (routed experts + gated shared expert) as one kernel, then the fused fp32
+        MoE all-reduce. The norm and the router stay in the graph (the same calls as _routed_decode_lnc1)."""
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .bf16_moe_block import bf16_moe_block_prequant_kernel
+        from .row_block import row_block_kernel
+
+        H = hidden_states.shape[-1]
+        x = hidden_states.reshape(-1, H)
+        T_real = x.shape[0]
+        T = max(4, -(-T_real // 4) * 4)  # the kernel takes T % 4 == 0; zero rows give zero outputs
+        if T > T_real:
+            x = torch.cat([x, torch.zeros(T - T_real, H, dtype=x.dtype, device=x.device)], dim=0)
+        E_L = self.num_local_experts
+        normed = self.post_attention_layernorm(x)
+        expert_affinities = NF.router(
+            hidden_states=normed,
+            router_weights=self.router_weight,
+            top_k=self.num_experts_per_token,
+            activation="softmax",
+            computation_dtype=torch.bfloat16,
+            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
+        )
+        # This rank's columns [ep_rank * E_L, (ep_rank + 1) * E_L) of the scattered [T, E] affinities, as one
+        # register-offset DMA (a runtime index_select lowers to GpSimd gathers).
+        aff_groups = expert_affinities.reshape(T, self.total_num_experts // E_L, E_L).transpose(0, 1).contiguous()
+        aff_local = wrap_nki(row_block_kernel)[1](aff_groups, ep_rank.reshape(1, 1).to(torch.int32)).float()
+        out = wrap_nki(bf16_moe_block_prequant_kernel)[1](
+            normed, aff_local, self.gate_up_proj_weight, self.down_proj_weight,
+            self.shared_gate_up_proj_weight, self.shared_down_proj_weight,
+            self.shared_expert_gate.weight.reshape(H, 1))
+        out = self.moe_group.all_reduce(out[:T_real]).to(hidden_states.dtype)
+        return out.reshape(hidden_states.shape)
+
     def _shared_expert_forward(self, hidden_states: torch.Tensor, reduce: bool = True) -> torch.Tensor:
         """Shared expert: always-on SiLU-gated MLP with TP all-reduce + output gate.
 
@@ -1583,6 +1632,9 @@ class Qwen3_5MoeExperts(nn.Module):
             dict(is_all_expert_dynamic=True, block_size=num_tokens, n_static_blocks=0)
             if use_dynamic else {}
         )
+
+        if self._use_bf16_moe_block(hidden_states):
+            return self._bf16_moe_block_decode(hidden_states, ep_rank)
 
         if get_logical_nc_config() == 1:
             # nkilib moe_block_tkg needs 2 programs for bf16 weights. At LNC-1, run the norm, the
