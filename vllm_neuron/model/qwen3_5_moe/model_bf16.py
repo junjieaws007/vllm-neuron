@@ -2080,7 +2080,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
     def _use_dn_layer_kernel(self, hidden_states: torch.Tensor, is_decode: bool, state_slots) -> bool:
         # VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: the whole DeltaNet decode layer as one kernel (dn_layer_kernel.py,
         # step M1 of the decode giga kernel). Needs the v3/v4 DeltaNet kernel shapes with the bound slot caches and the
-        # MXFP4 W4A4 MoE block kernel conditions.
+        # conditions of the MoE block kernel of the checkpoint: MXFP4 W4A4 (trn3) or bf16 (trn2).
         la = self.linear_attn
         if not (envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL and is_decode and la is not None
                 and state_slots is not None and getattr(la, "conv_state_cache", None) is not None):
@@ -2088,10 +2088,13 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         ex = self.mlp.experts
         x = hidden_states.reshape(-1, hidden_states.shape[-1])
         n = x.shape[0]
+        if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
+            moe_ok = ex._use_mx_moe_block(n)
+        else:
+            moe_ok = ex._use_bf16_moe_block(x)
         return (
             get_logical_nc_config() == 1
-            and ex.quantization == "mxfp4_w4a4"
-            and ex._use_mx_moe_block(n)
+            and moe_ok
             and la._can_use_nki_deltanet_decode(x, n)
             and n % 4 == 0
             and la.hidden_size % 512 == 0
@@ -2106,8 +2109,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
         from libtorch_neuronx_lite.parallel.replica_mesh import resolve_full_mesh
 
-        from .dn_layer_kernel import qwen35_dn_layer_kernel
-        from .mxfp4_moe_block import NORM_EPS, split_gamma_bf16x3
+        from .dn_layer_kernel import qwen35_dn_layer_kernel, qwen35_dn_layer_kernel_bf16
+        from .moe_block_common import NORM_EPS, split_gamma_bf16x3
 
         la, ex = self.linear_attn, self.mlp.experts
         assert self.input_layernorm.variance_epsilon == ex.rms_norm_eps == NORM_EPS and ex.norm_topk_prob
@@ -2130,12 +2133,16 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         # The full meshes, so every rank lowers the same graph
         tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.tp_group))
         v_mesh = tuple(tuple(c) for c in resolve_full_mesh(la.v_split_group)) if la.num_v_splits > 1 else None
-        y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
-            x, in_g3, la.w_in, la.conv_state_cache, la.recurrent_state_cache, slots_k, la.conv1d.weight.squeeze(1),
-            gate_params, la.norm.weight.reshape(1, la.head_v_dim), la.w_out, post_g3, ex.router_weight, local_ids,
-            ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale,
-            ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1),
-            dv_full=la.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token)
+        dn_args = (x, in_g3, la.w_in, la.conv_state_cache, la.recurrent_state_cache, slots_k, la.conv1d.weight.squeeze(1),
+                   gate_params, la.norm.weight.reshape(1, la.head_v_dim), la.w_out, post_g3, ex.router_weight, local_ids)
+        shared = (ex.shared_gate_up_proj_weight, ex.shared_down_proj_weight, ex.shared_expert_gate.weight.reshape(H, 1))
+        kw = dict(dv_full=la.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token)
+        if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
+            y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
+                *dn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared, **kw)
+        else:
+            y, _, _ = wrap_nki(qwen35_dn_layer_kernel_bf16)[1](
+                *dn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw)
         return y.reshape(shape).to(hidden_states.dtype)
 
 
