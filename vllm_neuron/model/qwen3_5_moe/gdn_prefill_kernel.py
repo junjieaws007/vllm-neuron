@@ -79,16 +79,16 @@ def _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, ndb):
     Each substitution step is X += d @ ((A * R) @ X), as HF's row-by-row substitution but a block row at a time.
     bd8_sb / bd32_sb [C, C] are the block-diagonal masks; r8T_sb, r32T_sb lists of [C, C] masks R^T."""
     f32 = nl.float32
-    d = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=d, src=eye_sb)
-    mp = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=mp, data1=M, data2=bd8_sb, op=nl.multiply)
+    # d | mp side by side, so mp @ d and mp @ mp are one matmul on the same stationary (bit-identical columns)
+    dm = nl.ndarray((C, 2 * C), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=dm[:, 0:C], src=eye_sb)
+    nisa.tensor_tensor(dst=dm[:, C:2 * C], data1=M, data2=bd8_sb, op=nl.multiply)
     for _ in range(ndb):
-        mpT = _transpose(mp, C, C)
-        t1 = _mm(mpT, d, C, C)                              # mp @ d
-        nisa.tensor_tensor(dst=d, data1=d, data2=t1, op=nl.add)
-        t2 = _mm(mpT, mp, C, C)                             # mp @ mp
-        nisa.tensor_copy(dst=mp, src=t2)
+        mpT = _transpose(dm[:, C:2 * C], C, C)
+        t = _mm(mpT, dm, C, 2 * C)                          # [mp @ d | mp @ mp]
+        nisa.tensor_tensor(dst=dm[:, 0:C], data1=dm[:, 0:C], data2=t[:, 0:C], op=nl.add)
+        nisa.tensor_copy(dst=dm[:, C:2 * C], src=t[:, C:2 * C])
+    d = dm[:, 0:C]
     MT = _transpose(M, C, C)
     # level 2: 32 x 32 diagonal blocks (D32 = M * bd32; bd32 is symmetric, so D32^T = M^T * bd32)
     d32T = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
@@ -200,11 +200,11 @@ def gdn_prefill_kernel(
             # ---- load chunk tiles [C,D] natural (partition = seq position) ----
             q = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
             k = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            vb = nl.ndarray((C, Dv), dtype=nl.float32, buffer=nl.sbuf)
+            vk = nl.ndarray((C, Dv + D), dtype=nl.float32, buffer=nl.sbuf)  # vb | kb * gexp: one moving operand
             kb = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=q, src=q_h[h, c0:c0 + C, 0:D])
             nisa.dma_copy(dst=k, src=k_h[h, c0:c0 + C, 0:D])
-            nisa.dma_copy(dst=vb, src=vb_h[h, c0:c0 + C, 0:Dv])
+            nisa.dma_copy(dst=vk[:, 0:Dv], src=vb_h[h, c0:c0 + C, 0:Dv])
             nisa.dma_copy(dst=kb, src=kb_h[h, c0:c0 + C, 0:D])
             if not gbatch:
                 # gbatch loads the whole head's g once, outside the loop -> no per-chunk g DMA.
@@ -259,10 +259,9 @@ def gdn_prefill_kernel(
 
             # ===== Stage 6: u = attn @ vb [C,Dv]; w = attn @ (kb*gexp) [C,D] =====
             attnT = _transpose(attn, C, C)                      # [C,C]  (attn^T)
-            u = _mm(attnT, vb, C, Dv)                           # attn @ vb
-            kbg = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=kbg, data=kb, op0=nl.multiply, operand0=gexp)
-            w = _mm(attnT, kbg, C, D)                           # attn @ (kb*gexp)
+            nisa.tensor_scalar(dst=vk[:, Dv:Dv + D], data=kb, op0=nl.multiply, operand0=gexp)
+            uw = _mm(attnT, vk, C, Dv + D)                      # [attn @ vb | attn @ (kb*gexp)] (u | w), one matmul
+            u, w = uw[:, 0:Dv], uw[:, Dv:Dv + D]
 
             # ===== Stage 7: A = (q@k^T) * decay  [C,C]  (keeps j<=c via decay) =====
             qT = _transpose(q, C, D)                            # [D,C]
@@ -280,8 +279,8 @@ def gdn_prefill_kernel(
 
             # ===== Stage 9: Y = A @ u [C,Dv]; P = qg - A @ w [C,D] =====
             AT = _transpose(A, C, C)                            # [C,C]  (A^T)
-            Y = _mm(AT, u, C, Dv)                               # A @ u
-            Aw = _mm(AT, w, C, D)                               # A @ w
+            Yaw = _mm(AT, uw, C, Dv + D)                        # [A @ u | A @ w], one matmul
+            Y, Aw = Yaw[:, 0:Dv], Yaw[:, Dv:Dv + D]
             P = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=P, data1=qg, data2=Aw, op=nl.subtract)
 
