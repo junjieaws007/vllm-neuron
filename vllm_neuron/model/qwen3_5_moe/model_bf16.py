@@ -269,6 +269,30 @@ def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+# Sequence-parallel prefill (VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP): set by Qwen3_5MoeModel.forward while it traces a
+# prefill whose residual stream is sharded over the TP ranks by rows (each rank holds T / TP rows between the layers).
+_PREFILL_SP = False
+
+
+def prefill_sp_rows(t: torch.Tensor, world_size: int) -> bool:
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP for a prefill of t's rows over world_size TP ranks: at least
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS rows, a multiple of world_size, with the fused MoE all-reduce in prefill
+    (VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and ..._MOE_FUSED_AR_PREFILL: the unfused MoE's separate routed and shared
+    all-reduces would stay full-T)."""
+    rows = t.numel() // t.shape[-1]
+    return (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP and world_size > 1
+            and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL
+            and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS and rows % world_size == 0)
+
+
+def prefill_all_reduce(group, t: torch.Tensor) -> torch.Tensor:
+    """group.all_reduce(t) for a mixer / MoE output partial t; in a sequence-parallel prefill, the reduce-scatter of
+    t's rows instead: this rank's T / TP rows of the sum."""
+    if _PREFILL_SP:
+        return group.reduce_scatter(t.reshape(-1, t.shape[-1]), dim=0)
+    return group.all_reduce(t)
+
+
 def prefill_bf16_mm(t: torch.Tensor) -> bool:
     """VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM for a prefill-size input t (more than 128 tokens): the DeltaNet
     out_proj and the shared expert run as bf16 matmuls, as the HF modules do, instead of fp32 matmuls."""
@@ -279,7 +303,7 @@ def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """norm(x) (a Qwen3_5MoeRMSNorm). Under VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL, a bf16 x of more than 128
     rows runs the same norm as the NKI kernel rms_norm_prefill_kernel (it sums the squares in another order: at most one
     bf16 ulp apart), which keeps the reduction over H off XLA's full-activation transposes."""
-    if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL and x.dtype == torch.bfloat16 and _prefill_rows(x):
+    if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL and x.dtype == torch.bfloat16 and (_prefill_rows(x) or _PREFILL_SP):
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         from .moe_block_common import split_gamma_bf16x3
@@ -812,7 +836,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         out = self._out_proj(out)
         _dbg("after_out_proj", out, _rank)
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(prefill_ar_input(out)).to(torch.bfloat16)
+            out = prefill_all_reduce(self.tp_group, prefill_ar_input(out)).to(torch.bfloat16)
         else:
             out = out.to(torch.bfloat16)
         _dbg("after_all_reduce", out, _rank)
@@ -1312,7 +1336,7 @@ class Qwen3_5MoeAttention(nn.Module):
             attn_output = attn_output * self._first_group_mask(rank, attn_output.dtype)
 
         if self.attn_tp_size > 1:
-            attn_output = self.attn_group.all_reduce(attn_output)
+            attn_output = prefill_all_reduce(self.attn_group, attn_output)
 
         return attn_output.contiguous()
 
@@ -1867,8 +1891,11 @@ class Qwen3_5MoeExperts(nn.Module):
         rank: torch.Tensor,
         num_prefill_seqs: int = 1,
     ):
-        # Pre-MLP RMSNorm
+        # Pre-MLP RMSNorm (in a sequence-parallel prefill on this rank's T / TP rows, then the normed rows are gathered)
         hidden_states = prefill_rms_norm(self.post_attention_layernorm, hidden_states)
+        if _PREFILL_SP:
+            assert self._use_fused_moe_all_reduce(), "sequence-parallel prefill needs the fused MoE all-reduce"
+            hidden_states = self.tp_group.all_gather(hidden_states.reshape(-1, hidden_states.shape[-1]), dim=0)
 
         # Shared expert: this rank's gated partial when the routed and shared all-reduces are fused
         fused_ar = self._use_fused_moe_all_reduce() and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL
@@ -2049,7 +2076,7 @@ class Qwen3_5MoeExperts(nn.Module):
         if fused_ar:
             # One all-reduce of the routed + gated shared partials (the gate is per token and the same on every rank)
             fused = prefill_ar_input(routed_output.float() + shared_output)
-            return self.moe_group.all_reduce(fused).to(hidden_states.dtype)
+            return prefill_all_reduce(self.moe_group, fused).to(hidden_states.dtype)
 
         # All-reduce routed output (each rank computed its local experts, sum to get full result)
         if self.moe_group.world_size > 1:
@@ -2135,9 +2162,12 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         attention_mask: torch.Tensor | None = None,
         gk: dict | None = None,
     ) -> torch.Tensor:
-        # Self Attention / Linear Attention (all ranks have full T, no SP)
+        # Self Attention / Linear Attention (all ranks have full T, except in a sequence-parallel prefill: there the
+        # residual stream holds this rank's T / TP rows, and the normed rows are gathered for the mixer)
         residual = hidden_states
         hidden_states = prefill_rms_norm(self.input_layernorm, hidden_states)
+        if _PREFILL_SP and not is_decode:
+            hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
 
         # Batched-prefill fan-out count (B_seq). Read once from this layer's own metadata so
         # BOTH the attention/DeltaNet and the MoE get it; 1 for decode / single-seq prefill
@@ -2630,17 +2660,31 @@ class Qwen3_5MoeModel(nn.Module):
             y = self._gk_decode(hidden_states, positions, position_embeddings, attn_metadata, rank, gk)
             if y is not None:
                 return self.norm(y)
-        for decoder_layer in self.layers:
-            hidden_states = decoder_layer(
-                hidden_states,
-                positions=positions,
-                position_embeddings=position_embeddings,
-                attn_metadata=attn_metadata,
-                rank=rank,
-                is_decode=not is_prefill,
-                attention_mask=delta_mask,
-                gk=gk,
-            )
+        global _PREFILL_SP
+        tp = self.layers[0].tp_group
+        sp = is_prefill and prefill_sp_rows(hidden_states, tp.world_size)
+        if sp:
+            # Sequence-parallel prefill: this rank's T / TP rows of the residual stream between the layers; each
+            # mixer / MoE all-reduce becomes a reduce-scatter, and the normed rows are all-gathered for the next op.
+            shape = hidden_states.shape
+            hidden_states = shard_select(hidden_states.reshape(-1, shape[-1]), 0, tp)
+        _PREFILL_SP = sp
+        try:
+            for decoder_layer in self.layers:
+                hidden_states = decoder_layer(
+                    hidden_states,
+                    positions=positions,
+                    position_embeddings=position_embeddings,
+                    attn_metadata=attn_metadata,
+                    rank=rank,
+                    is_decode=not is_prefill,
+                    attention_mask=delta_mask,
+                    gk=gk,
+                )
+        finally:
+            _PREFILL_SP = False
+        if sp:
+            hidden_states = tp.all_gather(hidden_states, dim=0).reshape(shape)
 
         hidden_states = self.norm(hidden_states)
 

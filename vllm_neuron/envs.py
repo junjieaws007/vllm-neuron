@@ -98,6 +98,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP: bool = False
     VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -604,6 +606,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR covers decode-size batches only). Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL")) is True
+    ),
+    # Qwen3.5 sequence-parallel prefill (with VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL): between the layers each
+    # TP rank holds T / TP rows of the residual stream; the mixer and MoE all-reduces become reduce-scatters and the normed
+    # rows are all-gathered, so the residual adds and norms run on T / TP rows. Prefills of at least
+    # VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS rows (default 2048; a multiple of the TP size). Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP")) is True
+    ),
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS", "2048")
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs
