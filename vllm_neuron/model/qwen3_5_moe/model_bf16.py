@@ -453,6 +453,19 @@ def _torch_causal_conv1d(hidden_states: torch.Tensor, weight: torch.Tensor, seq_
     return torch.nn.functional.silu(out[:, :, :seq_len])
 
 
+def _causal_conv1d_shift(x: torch.Tensor, weight: torch.Tensor, seq_len: int) -> torch.Tensor:
+    """The last seq_len outputs of _torch_causal_conv1d, token-major (VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT).
+    x [B, K - 1 + seq_len, C]: the conv state, then the new tokens; weight [C, K]. Output [B, seq_len, C] =
+    silu(sum_j weight[:, j] * x[:, t + j]), as K shifted multiply-adds in fp32 and one rounding to x's dtype (nn.Conv1d
+    is a cross-correlation). Deviates from HF's nn.Conv1d for a Neuron reason: XLA lowers the depthwise conv to
+    transposes and per-channel matmuls, ~600 us per DeltaNet layer at 8192 rows on trn3."""
+    w = weight.float()
+    acc = x[:, 0:seq_len].float() * w[:, 0]
+    for j in range(1, weight.shape[-1]):
+        acc = acc + x[:, j:j + seq_len].float() * w[:, j]
+    return torch.nn.functional.silu(acc.to(x.dtype))
+
+
 def _torch_chunk_gated_delta_rule(
     query, key, value, g, beta, chunk_size=64, initial_state=None, output_final_state=False,
     return_chunk0_state=False,
@@ -763,7 +776,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         state_len = self.conv_kernel_size - 1
         # Always init states (Dynamo can't handle None→Tensor guard changes)
         self._init_states(B, hidden_states.device, hidden_states.dtype)
-        mixed_qkv_t = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)
+        conv_shift = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT
+        if conv_shift:  # token-major [B, state_len + T, conv_dim], with the conv state before this prefill's update
+            mixed_qkv_x = torch.cat([self.conv_state.transpose(1, 2), mixed_qkv], dim=1)
+        else:
+            mixed_qkv_t = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)
         # Update conv_state with the last kernel_size-1 positions.
         # With a padding mask (Neuron static-shape bucket), the real tokens may not be at the
         # tail of the padded tensor, so gather the last `state_len` REAL positions instead of
@@ -786,9 +803,12 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # continues from it (in-place scatter -> survives the prefill->decode graph boundary).
         if state_slots is not None and getattr(self, "conv_state_cache", None) is not None:
             self.conv_state_cache.index_copy_(0, state_slots[:B].to(torch.long), conv_state_new.to(self.conv_state_cache.dtype))
-        mixed_qkv_t = _torch_causal_conv1d(mixed_qkv_t, self.conv1d.weight.squeeze(1), T + state_len)
-        # Take only last T outputs
-        mixed_qkv_conv = mixed_qkv_t[:, :, -T:].transpose(1, 2)
+        if conv_shift:
+            mixed_qkv_conv = _causal_conv1d_shift(mixed_qkv_x, self.conv1d.weight.squeeze(1), T)
+        else:
+            mixed_qkv_t = _torch_causal_conv1d(mixed_qkv_t, self.conv1d.weight.squeeze(1), T + state_len)
+            # Take only last T outputs
+            mixed_qkv_conv = mixed_qkv_t[:, :, -T:].transpose(1, 2)
         # Zero the conv OUTPUT at padding positions. The inter-chunk recurrent-state update
         # (state += k^T @ v_new) uses k and v, which the g/beta masking does NOT zero — so
         # nonzero padding q/k/v (padding token embed(0) -> in_proj -> conv, incl. the causal
