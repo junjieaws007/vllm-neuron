@@ -6,15 +6,15 @@ gdn_full_prefill_kernel): the per-chunk math of torch_chunk_gated_delta_rule_mas
 u, w, A, Y, P, KU, G) and the cross-chunk recurrence, for every head and chunk in one call. Changes: grid 1, batch
 folded into the head axis (the recurrent state is per head), no initial state (Qwen3.5 prefill starts from zero),
 no debug outputs, chunk 128 only, and a stable (I - M)^-1 (_stable_inverse: 8 x 8 diagonal blocks by doubling, then
-block forward substitution). The source branch's 32 x 32 doubling loses the result on runs of repeated tokens (identical
-keys, beta near 1, decay near 0): 20x off at a 32-token run, 3e13x at 128, against 1e-6 at 8. Equal to HF's row-by-row
-forward substitution up to fp32 association.
+block forward substitution to 32 x 32 blocks and to the full chunk). The source branch's 32 x 32 doubling loses the
+result on runs of repeated tokens (identical keys, beta near 1, decay near 0): 20x off at a 32-token run, 3e13x at 128,
+against 1e-6 at 8. Equal to HF's row-by-row forward substitution up to fp32 association.
 
 Inputs (head-major fp32, prepared by chunk_gated_delta_rule_nki as the torch path's prologue):
   q_h, k_h, kb_h : [H, Tp, D]  (q, k l2-normed; q scaled by 1/sqrt(D); kb = k * beta; Tp = N * C, zero padded)
   vb_h           : [H, Tp, Dv] (v * beta)
   g_h            : [H, Tp]     log-decay (the chunk cumsum and exp run in the kernel)
-  eye, tril_incl, strict_lower : [C, C] fp32 masks; eye_d : [D, D] identity; inv_bd, inv_stepT : the inverse's masks
+  eye, tril_incl, strict_lower : [C, C] fp32 masks; eye_d : [D, D] identity; inv_bd8, inv_bd32, inv_r8T, inv_r32T : the inverse's masks
 Outputs: out [H, Tp, Dv] fp32, final state [H, D, Dv] fp32.
 
 nc_matmul: dst[M, N] = stationary[K, M]^T @ moving[K, N], K on the partitions of both operands.
@@ -55,47 +55,62 @@ def _transpose(src, P, F):
     return dst
 
 
-def _stable_inverse(M, eye_sb, bd_sb, stepT_sb, C, sub, ndb):
+def _substitute(X, d, dT, AT, masksT, C):
+    """Block forward substitution, one block row per mask: X += d @ ((A * R) @ X) for each R (masksT[k] = R^T, AT =
+    A^T, dT = d^T: the stationary operands are transposed). X starts as d, the inverse of the diagonal blocks."""
+    f32 = nl.float32
+    for rT in masksT:
+        aT = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=aT, data1=AT, data2=rT, op=nl.multiply)
+        t = _mm(aT, X, C, C)                                # (A * R) @ X: this block row's sum over earlier blocks
+        u = _mm(dT, t, C, C)                                # d @ t
+        nisa.tensor_tensor(dst=X, data1=X, data2=u, op=nl.add)
+
+
+def _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, ndb):
     """(I - M)^-1 for strictly lower triangular M [C, C] (fp32, SBUF), stable for near-singular chunks (runs of repeated
     tokens: identical keys, beta near 1, decay near 0, where (I - M)^-1 stays bounded but the powers of M grow like
-    binomial coefficients). Two levels, all full-tile ops (no partition-offset slices):
-      1. the sub x sub diagonal blocks D = M * bd by doubling, d = prod (I + D^(2^k)): powers of a sub-block are at most
-         C(sub - 1, sub / 2 - 1) (35 at sub 8), harmless in fp32 (a 32-block doubling reaches ~3e8 and lost the result);
-      2. block forward substitution over the C / sub block rows, as HF's row-by-row substitution but a block row at a
-         time: X = Dinv, then for block row s: X += Dinv @ ((M * R_s) @ X), R_s = rows of block s x columns of blocks < s.
-    bd_sb [C, C] is the block-diagonal mask, stepT_sb[s - 1] [C, C] = R_s^T (stationary operands are transposed)."""
+    binomial coefficients). Three levels, all full-tile ops (no partition-offset slices):
+      1. the 8 x 8 diagonal blocks by doubling, prod (I + D8^(2^k)) with D8 = M * bd8: powers of an 8-block are at most
+         C(7, 3) = 35, harmless in fp32 (a 32-block doubling reaches ~3e8 and lost the result);
+      2. the 32 x 32 diagonal blocks from them, by block forward substitution over the 4 sub-block rows of every
+         32-block at once (D32 = M * bd32, masks r8T);
+      3. the full inverse from those, by block forward substitution over the 4 block rows of 32 (masks r32T).
+    Each substitution step is X += d @ ((A * R) @ X), as HF's row-by-row substitution but a block row at a time.
+    bd8_sb / bd32_sb [C, C] are the block-diagonal masks; r8T_sb, r32T_sb lists of [C, C] masks R^T."""
     f32 = nl.float32
     d = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=d, src=eye_sb)
     mp = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=mp, data1=M, data2=bd_sb, op=nl.multiply)
+    nisa.tensor_tensor(dst=mp, data1=M, data2=bd8_sb, op=nl.multiply)
     for _ in range(ndb):
         mpT = _transpose(mp, C, C)
         t1 = _mm(mpT, d, C, C)                              # mp @ d
         nisa.tensor_tensor(dst=d, data1=d, data2=t1, op=nl.add)
         t2 = _mm(mpT, mp, C, C)                             # mp @ mp
         nisa.tensor_copy(dst=mp, src=t2)
-    dT = _transpose(d, C, C)                                # Dinv^T (stationary of Dinv @ .)
     MT = _transpose(M, C, C)
+    # level 2: 32 x 32 diagonal blocks (D32 = M * bd32; bd32 is symmetric, so D32^T = M^T * bd32)
+    d32T = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_tensor(dst=d32T, data1=MT, data2=bd32_sb, op=nl.multiply)
     X = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=X, src=d)
-    for s in range(1, C // sub):
-        msT = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=msT, data1=MT, data2=stepT_sb[s - 1], op=nl.multiply)
-        t = _mm(msT, X, C, C)                               # (M * R_s) @ X: block row s of the sum over blocks < s
-        u = _mm(dT, t, C, C)                                # Dinv @ t
-        nisa.tensor_tensor(dst=X, data1=X, data2=u, op=nl.add)
-    return X
+    _substitute(X, d, _transpose(d, C, C), d32T, r8T_sb, C)
+    # level 3: the full inverse
+    Y = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
+    nisa.tensor_copy(dst=Y, src=X)
+    _substitute(Y, X, _transpose(X, C, C), MT, r32T_sb, C)
+    return Y
 
 
 @nki.jit
 def gdn_prefill_kernel(
-    q_h, k_h, kb_h, vb_h, g_h, eye, tril_incl, strict_lower, eye_d, inv_bd, inv_stepT,
-    H=1, N=1, C=1, D=1, Dv=1, inv_sub=8, inv_ndb=3, gbatch=1,
+    q_h, k_h, kb_h, vb_h, g_h, eye, tril_incl, strict_lower, eye_d, inv_bd8, inv_bd32, inv_r8T, inv_r32T,
+    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1,
 ):
     """Per-chunk GDN math + cross-chunk scan for H heads x N chunks. Compile-time ints: H, N, C (128), D, Dv (<= 128),
-    inv_sub (diagonal block of the stable inverse, 8), inv_ndb = log2(inv_sub). inv_bd [C, C] and inv_stepT
-    [C / inv_sub - 1, C, C]: the inverse's masks (_stable_inverse). gbatch: the source branch's g-chain batching."""
+    inv_ndb = 3 (doubling steps of the stable inverse's 8 x 8 blocks). inv_bd8, inv_bd32 [C, C], inv_r8T, inv_r32T
+    [3, C, C]: the inverse's masks (_stable_inverse). gbatch: the source branch's g-chain batching."""
     Tp = N * C
     kernel_assert(C == _PARTITION_MAX, "C (chunk) must be 128 (the source branch's free-axis C<128 inverse does not compile on trn3)")
     kernel_assert(D <= _PARTITION_MAX and Dv <= _PARTITION_MAX, "head dims must be <= 128")
@@ -114,13 +129,16 @@ def gdn_prefill_kernel(
     nisa.dma_copy(dst=tril_sb, src=tril_incl[0:C, 0:C])
     nisa.dma_copy(dst=slow_sb, src=strict_lower[0:C, 0:C])
     # masks of the stable inverse (Stage 5), loaded once
-    bd_sb = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=bd_sb, src=inv_bd[0:C, 0:C])
-    stepT_sb = []
-    for s in range(C // inv_sub - 1):
-        t = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
-        nisa.dma_copy(dst=t, src=inv_stepT[s, 0:C, 0:C])
-        stepT_sb.append(t)
+    bd8_sb = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=bd8_sb, src=inv_bd8[0:C, 0:C])
+    bd32_sb = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+    nisa.dma_copy(dst=bd32_sb, src=inv_bd32[0:C, 0:C])
+    r8T_sb, r32T_sb = [], []
+    for s in range(3):
+        for src, dst in ((inv_r8T, r8T_sb), (inv_r32T, r32T_sb)):
+            t = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=t, src=src[s, 0:C, 0:C])
+            dst.append(t)
     # [D,D] identity for G (Stage 10) — decoupled from C so C<D is legal.
     eyeD_sb = nl.ndarray((D, D), dtype=nl.float32, buffer=nl.sbuf)
     nisa.dma_copy(dst=eyeD_sb, src=eye_d[0:D, 0:D])
@@ -237,7 +255,7 @@ def gdn_prefill_kernel(
             nisa.tensor_scalar(dst=M, data=M, op0=nl.multiply, operand0=-1.0)
 
             # ===== Stage 5: attn = (I - M)^-1 =====
-            attn = _stable_inverse(M, eye_sb, bd_sb, stepT_sb, C, inv_sub, inv_ndb)
+            attn = _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, inv_ndb)
 
             # ===== Stage 6: u = attn @ vb [C,Dv]; w = attn @ (kb*gexp) [C,D] =====
             attnT = _transpose(attn, C, C)                      # [C,C]  (attn^T)
@@ -334,14 +352,20 @@ def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128):
     tril_incl = torch.tril(torch.ones(C, C, dtype=torch.float32, device=dev))
     strict_lower = torch.tril(torch.ones(C, C, dtype=torch.float32, device=dev), diagonal=-1)
     eye_d = torch.eye(D, dtype=torch.float32, device=dev)
-    sub = 8  # the stable inverse's diagonal blocks
-    blk = torch.arange(C, device=dev) // sub
-    inv_bd = (blk[:, None] == blk[None, :]).to(torch.float32)
-    steps = torch.arange(1, C // sub, device=dev)[:, None, None]
-    inv_stepT = ((blk[None, None, :] == steps) & (blk[None, :, None] < steps)).to(torch.float32)  # R_s^T[j, i]
+    # masks of the stable inverse: 8 x 8 and 32 x 32 block diagonals, and per substitution step R^T (rows of one block
+    # row, columns of the earlier blocks): within each 32-block for its 4 sub-blocks of 8, then over the 4 blocks of 32
+    i = torch.arange(C, device=dev)
+    b8, b32, s8 = i // 8, i // 32, (i % 32) // 8
+    inv_bd8 = (b8[:, None] == b8[None, :]).to(torch.float32)
+    inv_bd32 = (b32[:, None] == b32[None, :]).to(torch.float32)
+    t = torch.arange(1, 4, device=dev)[:, None, None]
+    # R[i, j] = (row block == t) & (column block < t); the kernel takes R^T: [t, j, i]
+    inv_r8T = ((s8[None, None, :] == t) & (s8[None, :, None] < t)).to(torch.float32)
+    inv_r32T = ((b32[None, None, :] == t) & (b32[None, :, None] < t)).to(torch.float32)
     tensors = (query.reshape(B * H, Tp, D), key.reshape(B * H, Tp, D), kb.reshape(B * H, Tp, D),
-               vb.reshape(B * H, Tp, Dv), g.reshape(B * H, Tp), eye, tril_incl, strict_lower, eye_d, inv_bd, inv_stepT)
-    consts = dict(H=B * H, N=Tp // C, C=C, D=D, Dv=Dv, inv_sub=sub, inv_ndb=(sub - 1).bit_length(), gbatch=1)
+               vb.reshape(B * H, Tp, Dv), g.reshape(B * H, Tp), eye, tril_incl, strict_lower, eye_d, inv_bd8, inv_bd32,
+               inv_r8T, inv_r32T)
+    consts = dict(H=B * H, N=Tp // C, C=C, D=D, Dv=Dv, inv_ndb=3, gbatch=1)
     return tensors, consts
 
 
