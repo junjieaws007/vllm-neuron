@@ -93,6 +93,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_GK: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GK_SP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T: int = 129
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: bool | None = None
@@ -584,6 +585,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
     "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL")
+    ),
+    # With the GDN prefill kernel: the shortest prefill row length T (tokens per sequence, padded) that takes the kernel
+    # (chunk 128; shorter rows pad to one chunk). Default 129: rows of 128 or fewer tokens take the torch path.
+    "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T", "129")
     ),
     # Qwen3.5 prefill (more than 128 tokens): run the DeltaNet mixer and shared-expert all-reduces in bf16 (the fp32
     # partials rounded to bf16, half the bytes; the bf16 routed-expert all-reduce is bf16 already). The sums round in

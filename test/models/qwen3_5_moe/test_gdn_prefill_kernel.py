@@ -3,8 +3,9 @@
 torch_chunk_gated_delta_rule_masked (chunk 64, HF's row-by-row solve), both from the same fp32 inputs (bf16 values,
 as the model's conv output), on the TP128 per-rank shapes: 1 V head (Dv 64 of a split head), its K head (D 128).
 The kernel's (I - M)^-1 is a blocked inverse, so outputs and final states match up to fp32 association.
-Cases: b1 2176 tokens (17 chunks of 128), 2 sequences x 256, 200 tokens (padded to 256), 4 x 2048 (a b128 step), and
-runs of 8 / 64 / 128 identical keys with beta near 1 and weak decay (the near-singular solve that repeated tokens give:
+Cases: b1 2176 tokens (17 chunks of 128), 2 sequences x 256, 200 tokens (padded to 256), 4 x 2048 (a b128 step), short
+rows padded to one chunk (8 x 64 as the b128 short-prompt step's rows under VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T,
+4 x 64 with identical-key runs, 2 x 40), and runs of 8 / 64 / 128 identical keys with beta near 1 and weak decay (the near-singular solve that repeated tokens give:
 a 32 x 32 doubling inverse is 20x off at a 32-token run). Needs a Neuron device: NEURON_PLATFORM_TARGET_OVERRIDE=trn3 (or trn2)
 NEURON_LOGICAL_NC_CONFIG=1, runtime 2.35.
 """
@@ -30,6 +31,7 @@ def _inputs(B, T, seed, run=0):
 
 
 @pytest.mark.parametrize("B,T,C,run", [(1, 2176, 128, 0), (2, 256, 128, 0), (1, 200, 128, 0), (4, 2048, 128, 0),
+                                       (8, 64, 128, 0), (4, 64, 128, 16), (2, 40, 128, 0),
                                        (1, 512, 128, 8), (1, 512, 128, 64), (2, 512, 128, 128)])
 def test_gdn_prefill_kernel_matches_the_torch_path(B, T, C, run):
     from vllm_neuron.model.qwen3_5_moe.delta_rule_chunked import torch_chunk_gated_delta_rule_masked
