@@ -265,6 +265,12 @@ def gdn_prefill_min_t() -> int:
     return v if v is not None else (64 if _BF16_CHECKPOINT else 129)
 
 
+def unloaded_parameters(module: nn.Module) -> list[str]:
+    """Names of module's parameters still on the meta device: not loaded. load_weights loads with strict=False, which drops
+    unmapped checkpoint keys and missing parameters silently (a checkpoint under another key prefix would load nothing)."""
+    return [n for n, p in module.named_parameters() if p.device.type == "meta"]
+
+
 def bf16_switch(value: bool | None) -> bool:
     """A switch of the trn2 bf16 stack (decode: the giga kernel, its sequence-parallel residual, bf16 layer all-reduces;
     prefill: the GDN kernel, bf16 all-reduces and matmuls, the norm kernel, router sharding, the fused MoE all-reduce,
@@ -3196,6 +3202,10 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                                         requires_grad=False,
                                     ))
 
+                missing = unloaded_parameters(self)
+                if missing:
+                    raise RuntimeError(f"TP{tp_rank}: {len(missing)} parameters were not loaded from {checkpoint_path} "
+                                       f"(still on the meta device), e.g. {missing[:8]}")
                 del rank_sharded_checkpoint
             else:
                 logger.info("TP%d: [batch %d/%d] Waiting (my_batch=%d)",
