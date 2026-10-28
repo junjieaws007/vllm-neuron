@@ -3,7 +3,7 @@
 
 The fused DeltaNet decode kernel, the decode-only fused fp32 MoE all-reduce, the LNC-1
 decode attention row groups and the LNC-1 bf16 MoE block kernel are on by default. "0" turns
-each one off. The giga kernel's sequence-parallel residual is opt-in. The GDN prefill kernel is off unless set to 1.
+each one off. The giga kernel's sequence-parallel residual is opt-in. The prefill switches (GDN kernel, bf16 all-reduces, NKI norm, bf16 matmuls) are off unless set to 1.
 
 Run:
     pytest test/models/qwen3_5_moe/test_qwen35_env_defaults.py -v
@@ -62,9 +62,10 @@ def test_gk_sp_is_opt_in(monkeypatch, value, expected):
 
 
 @pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
-def test_gdn_prefill_kernel_is_opt_in(monkeypatch, value, expected):
-    """VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL (the DeltaNet prefill delta rule as one NKI kernel) is off unless set."""
-    name = "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL"
+@pytest.mark.parametrize("name", ["VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL",
+                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16"])
+def test_prefill_switches_are_opt_in(monkeypatch, name, value, expected):
+    """The prefill switches (GDN kernel, bf16 all-reduces, NKI norm, bf16 matmuls) are off unless set."""
     if value is None:
         monkeypatch.delenv(name, raising=False)
     else:

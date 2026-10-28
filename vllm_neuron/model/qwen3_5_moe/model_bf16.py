@@ -250,6 +250,19 @@ def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
     return (not mxfp4) if value is None else value
 
 
+def _prefill_rows(t: torch.Tensor) -> bool:
+    """t holds more than 128 token rows (a prefill; decode batches have at most 128)."""
+    return t.numel() // t.shape[-1] > 128
+
+
+def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
+    """The partial a Qwen3.5 prefill all-reduce sums: rounded to bf16 under VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16
+    for prefill-size inputs (more than 128 tokens), else unchanged. Decode-size inputs keep their dtype."""
+    if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16 and _prefill_rows(t):
+        return t.to(torch.bfloat16)
+    return t
+
+
 def decode_rope_tables(
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -768,7 +781,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         out = self._out_proj(out)
         _dbg("after_out_proj", out, _rank)
         if self.world_size > 1:
-            out = self.tp_group.all_reduce(out).to(torch.bfloat16)
+            out = self.tp_group.all_reduce(prefill_ar_input(out)).to(torch.bfloat16)
         else:
             out = out.to(torch.bfloat16)
         _dbg("after_all_reduce", out, _rank)
@@ -1666,7 +1679,7 @@ class Qwen3_5MoeExperts(nn.Module):
             return torch.sigmoid(self.shared_expert_gate(hidden_states)).float() * output
         # All-reduce across full TP group
         if self.tp_group.world_size > 1:
-            output = self.tp_group.all_reduce(output)
+            output = self.tp_group.all_reduce(prefill_ar_input(output))
         output = output.to(hidden_states.dtype)
         # Apply shared expert gate: sigmoid(linear(x)) * output
         output = torch.sigmoid(self.shared_expert_gate(hidden_states)) * output
