@@ -94,6 +94,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_GK_SP: bool = False
     VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -579,6 +580,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bf16, so outputs change. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16")) is True
+    ),
+    # Qwen3.5 prefill (more than 128 tokens): the decoder layers' input norm and the MoE's post-attention norm as an NKI
+    # kernel (prefill_norm_kernel.py) instead of XLA ops (at most one bf16 ulp apart). Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL")) is True
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs

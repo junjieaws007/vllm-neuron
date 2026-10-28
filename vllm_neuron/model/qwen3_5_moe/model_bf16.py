@@ -263,6 +263,21 @@ def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
+    """norm(x) (a Qwen3_5MoeRMSNorm). Under VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL, a bf16 x of more than 128
+    rows runs the same norm as the NKI kernel rms_norm_prefill_kernel (it sums the squares in another order: at most one
+    bf16 ulp apart), which keeps the reduction over H off XLA's full-activation transposes."""
+    if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL and x.dtype == torch.bfloat16 and _prefill_rows(x):
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        from .moe_block_common import split_gamma_bf16x3
+        from .prefill_norm_kernel import rms_norm_prefill_kernel
+
+        g3 = split_gamma_bf16x3(1.0 + norm.weight.float(), check=False)
+        return wrap_nki(rms_norm_prefill_kernel)[1](x.reshape(-1, x.shape[-1]), g3).reshape(x.shape)
+    return norm(x)
+
+
 def decode_rope_tables(
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -1795,7 +1810,7 @@ class Qwen3_5MoeExperts(nn.Module):
         num_prefill_seqs: int = 1,
     ):
         # Pre-MLP RMSNorm
-        hidden_states = self.post_attention_layernorm(hidden_states)
+        hidden_states = prefill_rms_norm(self.post_attention_layernorm, hidden_states)
 
         # Shared expert
         shared_output = self._shared_expert_forward(hidden_states)
@@ -2055,7 +2070,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
     ) -> torch.Tensor:
         # Self Attention / Linear Attention (all ranks have full T, no SP)
         residual = hidden_states
-        hidden_states = self.input_layernorm(hidden_states)
+        hidden_states = prefill_rms_norm(self.input_layernorm, hidden_states)
 
         # Batched-prefill fan-out count (B_seq). Read once from this layer's own metadata so
         # BOTH the attention/DeltaNet and the MoE get it; 1 for decode / single-seq prefill
