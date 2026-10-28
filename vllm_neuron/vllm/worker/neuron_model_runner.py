@@ -4702,122 +4702,112 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             len(req_ids),
         )
 
-        # Calculate padding for each request
-        padded_segments = []
-        position_segments = []
-        rotary_segments = [] if rotary_position_ids is not None else None
-        current_pos = 0
-        total_padding_added = 0
-
+        # Per-request counts. A request missing from self.requests keeps its
+        # num_scheduled_tokens_padded[i] tokens and gets no padding.
+        num_reqs = len(req_ids)
+        actual = np.empty(num_reqs, dtype=np.int64)
+        padded = np.empty(num_reqs, dtype=np.int64)
         for i, req_id in enumerate(req_ids):
-            # Check if request exists
             if req_id not in self.requests:
                 logger.warning(
                     "INPUT_PADDING: Request %s not found in self.requests, "
                     "skipping padding",
                     req_id,
                 )
-                # Use original tokens without padding
-                actual_tokens = num_scheduled_tokens_padded[i]
-                actual_input_ids = input_ids[current_pos : current_pos + actual_tokens]
-                actual_positions = positions[current_pos : current_pos + actual_tokens]
-                padded_segments.append(actual_input_ids)
-                position_segments.append(actual_positions)
-                if rotary_segments is not None:
-                    rotary_segments.append(
-                        rotary_position_ids[
-                            :, current_pos : current_pos + actual_tokens
-                        ]
-                    )
-                current_pos += actual_tokens
+                actual[i] = padded[i] = num_scheduled_tokens_padded[i]
                 continue
-
-            req_state = self.requests[req_id]
-            # NOTE: Use same prefill detection as has_prefill above (handles prefix caching)
-            num_prompt_tokens = req_state.num_prompt_tokens
-            is_prefill = req_state.num_computed_tokens < num_prompt_tokens
-
+            actual_tokens = scheduler_output.num_scheduled_tokens[req_id]
             scheduled_tokens_padded = scheduler_output.num_scheduled_tokens_padded[
                 req_id
             ]
-            actual_tokens = scheduler_output.num_scheduled_tokens[req_id]
-            padding_needed = scheduled_tokens_padded - actual_tokens
-            padding_map[req_id] = padding_needed
+            padding_map[req_id] = scheduled_tokens_padded - actual_tokens
+            actual[i] = actual_tokens
+            padded[i] = scheduled_tokens_padded
+        # Rows with padding_needed <= 0 keep their actual tokens only.
+        pad = np.maximum(padded - actual, 0)
+        total_padding_added = int(pad.sum())
+        # Row i reads input[starts[i] : starts[i] + actual[i]] (clamped to the
+        # input length, like a slice), then appends pad[i] padding tokens.
+        starts = np.cumsum(actual) - actual
 
-            # Extract actual tokens
-            actual_input_ids = input_ids[current_pos : current_pos + actual_tokens]
-            actual_positions = positions[current_pos : current_pos + actual_tokens]
-            actual_rotary = (
-                rotary_position_ids[:, current_pos : current_pos + actual_tokens]
-                if rotary_position_ids is not None
-                else None
+        def _layout(src_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            """Gather layout for a source of length src_len.
+
+            Returns (src_index, real_mask, row) over the output positions: real
+            positions read src_index, padding positions have real_mask False.
+            """
+            lo = np.minimum(starts, src_len)
+            real = np.minimum(starts + actual, src_len) - lo
+            seg = real + pad
+            row = np.repeat(np.arange(num_reqs), seg)
+            offset = np.arange(int(seg.sum())) - np.repeat(np.cumsum(seg) - seg, seg)
+            return lo[row] + offset, offset < real[row], row
+
+        def _out_dtype(dtype: torch.dtype, pad_dtype: torch.dtype) -> torch.dtype:
+            # torch.cat type promotion of the old per-request concatenation.
+            if not total_padding_added:
+                return dtype
+            return torch.promote_types(dtype, pad_dtype)
+
+        layout_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+
+        def _gather(
+            src: torch.Tensor, pad_dtype: torch.dtype, pad_fill: torch.Tensor | None
+        ) -> torch.Tensor:
+            """Padded copy of a [..., T] tensor; pad_fill gives each row's pad value."""
+            src_len = src.shape[-1]
+            if src_len not in layout_cache:
+                layout_cache[src_len] = _layout(src_len)
+            index, is_real, row = layout_cache[src_len]
+            index_t = torch.from_numpy(index[is_real])
+            real_t = torch.from_numpy(is_real)
+            out = torch.zeros(
+                (*src.shape[:-1], index.shape[0]),
+                dtype=_out_dtype(src.dtype, pad_dtype),
             )
+            out[..., real_t] = src[..., index_t].to(out.dtype)
+            if pad_fill is not None and total_padding_added:
+                out[..., ~real_t] = pad_fill[torch.from_numpy(row[~is_real])]
+            return out
 
-            if padding_needed > 0:
-                # Create padding tokens (use token_id=0)
-                pad_ids = torch.zeros(padding_needed, dtype=torch.int32)
-                # INVARIANT: Padding positions must be <= last real position.
-                # _compute_slot_mapping_cpu processes these before the padding
-                # overwrite; unbounded values cause OOB in block_table lookup.
-                last_pos = (
-                    actual_positions[-1].item() if len(actual_positions) > 0 else 0
-                )
-                pad_positions = torch.full(
-                    (padding_needed,), last_pos, dtype=torch.long
-                )
+        # Padding positions repeat the row's last real position (0 for a row with
+        # no real tokens). INVARIANT: padding positions must be <= last real
+        # position; _compute_slot_mapping_cpu processes these before the padding
+        # overwrite, and unbounded values cause OOB in block_table lookup.
+        pos_lo = np.minimum(starts, positions.shape[0])
+        pos_real = np.minimum(starts + actual, positions.shape[0]) - pos_lo
+        last_pos = torch.zeros(num_reqs, dtype=torch.long)
+        has_real = pos_real > 0
+        if has_real.any():
+            last_pos[torch.from_numpy(has_real)] = positions[
+                torch.from_numpy(pos_lo[has_real] + pos_real[has_real] - 1)
+            ].to(torch.long)
 
-                # Concatenate actual + padding
-                padded_input_ids = torch.cat([actual_input_ids, pad_ids])
-                padded_positions = torch.cat([actual_positions, pad_positions])
+        # Padding token id is 0, padding M-RoPE position is 0.
+        final_input_ids = _gather(input_ids, torch.int32, None)
+        final_positions = _gather(positions, torch.long, last_pos)
+        final_rotary = (
+            _gather(rotary_position_ids, torch.long, None)
+            if rotary_position_ids is not None
+            else None
+        )
 
-                if actual_rotary is not None:
-                    pad_rotary = torch.zeros(3, padding_needed, dtype=torch.long)
-                    padded_rotary = torch.cat([actual_rotary, pad_rotary], dim=1)
-                else:
-                    padded_rotary = None
-
-                total_padding_added += padding_needed
-
-                # Enhanced logging
+        if logger.isEnabledFor(logging.DEBUG):
+            for i, req_id in enumerate(req_ids):
+                if req_id not in self.requests:
+                    continue
+                req_state = self.requests[req_id]
+                is_prefill = req_state.num_computed_tokens < req_state.num_prompt_tokens
                 logger.debug(
                     "INPUT_PADDING: Request %s (%s): actual=%s, scheduled=%s, "
-                    "padding=%s, input_ids: %s -> %s, positions: [%s..%s] + "
-                    "%s padding tokens at position %s",
+                    "padding=%s, last position %s",
                     req_id,
                     "PREFILL" if is_prefill else "DECODE",
-                    actual_tokens,
-                    scheduled_tokens_padded,
-                    padding_needed,
-                    actual_input_ids.shape,
-                    padded_input_ids.shape,
-                    actual_positions[0].item(),
-                    actual_positions[-1].item(),
-                    padding_needed,
-                    last_pos,
+                    actual[i],
+                    padded[i],
+                    pad[i],
+                    last_pos[i].item(),
                 )
-            else:
-                padded_input_ids = actual_input_ids
-                padded_positions = actual_positions
-                padded_rotary = actual_rotary
-                logger.debug(
-                    "INPUT_PADDING: Request %s (%s): actual=%s, no padding needed",
-                    req_id,
-                    "PREFILL" if is_prefill else "DECODE",
-                    actual_tokens,
-                )
-
-            padded_segments.append(padded_input_ids)
-            position_segments.append(padded_positions)
-            if rotary_segments is not None:
-                rotary_segments.append(padded_rotary)
-            current_pos += actual_tokens
-
-        # Concatenate all segments
-        final_input_ids = torch.cat(padded_segments)
-        final_positions = torch.cat(position_segments)
-        final_rotary = (
-            torch.cat(rotary_segments, dim=1) if rotary_segments is not None else None
-        )
 
         original_size = input_ids.shape[0]
         final_size = final_input_ids.shape[0]
@@ -4841,8 +4831,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # row's tokens/positions must be identical and positions must be [0..real-1, pad...].
         # If rows differ (or layout is interleaved) the model's [B_seq,T_pad] reshape scrambles
         # -> identical-garbage output for most rows.
-        if len(padded_segments) > 1:
-            _nseg = len(padded_segments)
+        if num_reqs > 1:
+            _nseg = num_reqs
             _tpad = final_size // _nseg
             _ii = final_input_ids.tolist()
             _pp = final_positions.tolist()
