@@ -256,6 +256,14 @@ def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
 _BF16_CHECKPOINT = False
 
 
+def gdn_prefill_min_t() -> int:
+    """The shortest prefill row length that takes the GDN prefill kernel: VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T,
+    or unset 64 for the bf16 checkpoint (the 64-token rows of a batched short-prompt prefill, accuracy-neutral in the GPU
+    teacher-forced score) and 129 for MXFP4 W4A4 (not measured on short rows)."""
+    v = envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T
+    return v if v is not None else (64 if _BF16_CHECKPOINT else 129)
+
+
 def bf16_switch(value: bool | None) -> bool:
     """A switch of the trn2 bf16 stack (decode: the giga kernel, its sequence-parallel residual, bf16 layer all-reduces;
     prefill: the GDN kernel, bf16 all-reduces and matmuls, the norm kernel, router sharding, the fused MoE all-reduce,
@@ -806,7 +814,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 return_chunk0_state=True,
             )
         elif (bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL)
-              and T >= envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T and not _DEBUG_DECODE):
+              and T >= gdn_prefill_min_t() and not _DEBUG_DECODE):
             # The NKI kernel has no initial state: it relies on _init_states above having zeroed self.recurrent_state
             # (it keeps the state only under DEBUG_DECODE, which takes the torch path). A prefill that continues a
             # state (chunked prefill, prefix caching) would need the kernel's seeded variant.

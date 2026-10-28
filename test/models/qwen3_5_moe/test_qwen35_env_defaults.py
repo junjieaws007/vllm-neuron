@@ -74,3 +74,20 @@ def test_bf16_stack_switch_follows_the_checkpoint(monkeypatch, name, value, bf16
     assert mb.bf16_switch(getattr(envs, name)) is bf16
     monkeypatch.setattr(mb, "_BF16_CHECKPOINT", False)
     assert mb.bf16_switch(getattr(envs, name)) is mxfp4
+
+
+@pytest.mark.parametrize("value,bf16,mxfp4", [(None, 64, 129), ("128", 128, 128), ("200", 200, 200)])
+def test_gdn_prefill_min_t_follows_the_checkpoint(monkeypatch, value, bf16, mxfp4):
+    """VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T: unset is 64 for the bf16 checkpoint and 129 for MXFP4 W4A4; a value
+    wins for both."""
+    import vllm_neuron.model.qwen3_5_moe.model_bf16 as mb
+
+    name = "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", True)
+    assert mb.gdn_prefill_min_t() == bf16
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", False)
+    assert mb.gdn_prefill_min_t() == mxfp4
