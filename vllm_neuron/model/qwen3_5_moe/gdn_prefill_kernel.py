@@ -57,14 +57,17 @@ def _transpose(src, P, F):
 
 def _substitute(X, d, dT, AT, masksT, C):
     """Block forward substitution, one block row per mask: X += d @ ((A * R) @ X) for each R (masksT[k] = R^T, AT =
-    A^T, dT = d^T: the stationary operands are transposed). X starts as d, the inverse of the diagonal blocks."""
+    A^T, dT = d^T: the stationary operands are transposed). X starts as d, the inverse of the diagonal blocks.
+    A generator: yields after each step (see _interleave)."""
     f32 = nl.float32
     for rT in masksT:
         aT = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=aT, data1=AT, data2=rT, op=nl.multiply)
         t = _mm(aT, X, C, C)                                # (A * R) @ X: this block row's sum over earlier blocks
+        yield
         u = _mm(dT, t, C, C)                                # d @ t
         nisa.tensor_tensor(dst=X, data1=X, data2=u, op=nl.add)
+        yield
 
 
 def _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, ndb):
@@ -77,7 +80,8 @@ def _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, ndb):
          32-block at once (D32 = M * bd32, masks r8T);
       3. the full inverse from those, by block forward substitution over the 4 block rows of 32 (masks r32T).
     Each substitution step is X += d @ ((A * R) @ X), as HF's row-by-row substitution but a block row at a time.
-    bd8_sb / bd32_sb [C, C] are the block-diagonal masks; r8T_sb, r32T_sb lists of [C, C] masks R^T."""
+    bd8_sb / bd32_sb [C, C] are the block-diagonal masks; r8T_sb, r32T_sb lists of [C, C] masks R^T.
+    A generator: yields after each step and returns the inverse (Y = yield from _stable_inverse(...))."""
     f32 = nl.float32
     # d | mp side by side, so mp @ d and mp @ mp are one matmul on the same stationary (bit-identical columns)
     dm = nl.ndarray((C, 2 * C), dtype=f32, buffer=nl.sbuf)
@@ -88,6 +92,7 @@ def _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, ndb):
         t = _mm(mpT, dm, C, 2 * C)                          # [mp @ d | mp @ mp]
         nisa.tensor_tensor(dst=dm[:, 0:C], data1=dm[:, 0:C], data2=t[:, 0:C], op=nl.add)
         nisa.tensor_copy(dst=dm[:, C:2 * C], src=t[:, C:2 * C])
+        yield
     d = dm[:, 0:C]
     MT = _transpose(M, C, C)
     # level 2: 32 x 32 diagonal blocks (D32 = M * bd32; bd32 is symmetric, so D32^T = M^T * bd32)
@@ -95,22 +100,43 @@ def _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, ndb):
     nisa.tensor_tensor(dst=d32T, data1=MT, data2=bd32_sb, op=nl.multiply)
     X = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=X, src=d)
-    _substitute(X, d, _transpose(d, C, C), d32T, r8T_sb, C)
+    yield
+    yield from _substitute(X, d, _transpose(d, C, C), d32T, r8T_sb, C)
     # level 3: the full inverse
     Y = nl.ndarray((C, C), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=Y, src=X)
-    _substitute(Y, X, _transpose(X, C, C), MT, r32T_sb, C)
+    yield from _substitute(Y, X, _transpose(X, C, C), MT, r32T_sb, C)
     return Y
+
+
+def _interleave(bodies, width):
+    """Run the generators of `bodies` (an iterable) `width` at a time, one step of each in turn, so the instructions of
+    independent chunk bodies interleave in program order: one body's matmul fills the Tensor engine while another waits
+    on the Vector engine (one body alone keeps each engine about half idle). At most one body starts per round, so the
+    active bodies stay at different stages. Bodies of the same code yield the same number of times, so they end in
+    start order: the scans of one head's chunks stay in chunk order."""
+    active, it, more = [], iter(bodies), True
+    while active or more:
+        if more and len(active) < width:
+            nxt = next(it, None)
+            if nxt is None:
+                more = False
+            else:
+                active.append(nxt)
+        for g in list(active):
+            if next(g, StopIteration) is StopIteration:
+                active.remove(g)
 
 
 @nki.jit
 def gdn_prefill_kernel(
     q_h, k_h, kb_h, vb_h, g_h, eye, tril_incl, strict_lower, eye_d, inv_bd8, inv_bd32, inv_r8T, inv_r32T,
-    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1,
+    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1, interleave=1,
 ):
     """Per-chunk GDN math + cross-chunk scan for H heads x N chunks. Compile-time ints: H, N, C (128), D, Dv (<= 128),
     inv_ndb = 3 (doubling steps of the stable inverse's 8 x 8 blocks). inv_bd8, inv_bd32 [C, C], inv_r8T, inv_r32T
-    [3, C, C]: the inverse's masks (_stable_inverse). gbatch: the source branch's g-chain batching."""
+    [3, C, C]: the inverse's masks (_stable_inverse). gbatch: the source branch's g-chain batching. interleave: chunk
+    bodies in flight at once (_interleave; 1 = one after another)."""
     Tp = N * C
     kernel_assert(C == _PARTITION_MAX, "C (chunk) must be 128 (the source branch's free-axis C<128 inverse does not compile on trn3)")
     kernel_assert(D <= _PARTITION_MAX and Dv <= _PARTITION_MAX, "head dims must be <= 128")
@@ -190,133 +216,157 @@ def gdn_prefill_kernel(
             glast_all[h] = _mm(ones_1C, gsum_row, C, N)         # [C,N] every row = g_last_i
             glastD_all[h] = _mm(ones_1D, gsum_row, D, N)        # [D,N] every row = g_last_i
 
-    for h in range(H):
-        # cross-chunk recurrent state S[D, Dv], zero per head (each head of each sequence is its own chain).
-        S_sb = nl.zeros((D, Dv), dtype=nl.float32, buffer=nl.sbuf)  # recurrent state
+    # cross-chunk recurrent state S[D, Dv] per head, zero at the head's first chunk (each head of each sequence is its
+    # own chain). Stages 3-10 of a chunk do not depend on S, so chunk bodies interleave (_interleave); only Stage 11
+    # (the scan, after the body's last yield) reads and writes S, in chunk order.
+    S_all = [None] * H
 
-        for i in range(N):
-            c0 = i * C
+    def _body(h, i):
+        if i == 0:
+            S_all[h] = nl.zeros((D, Dv), dtype=nl.float32, buffer=nl.sbuf)
+        S_sb = S_all[h]
+        c0 = i * C
 
-            # ---- load chunk tiles [C,D] natural (partition = seq position) ----
-            q = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            k = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            vk = nl.ndarray((C, Dv + D), dtype=nl.float32, buffer=nl.sbuf)  # vb | kb * gexp: one moving operand
-            kb = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.dma_copy(dst=q, src=q_h[h, c0:c0 + C, 0:D])
-            nisa.dma_copy(dst=k, src=k_h[h, c0:c0 + C, 0:D])
-            nisa.dma_copy(dst=vk[:, 0:Dv], src=vb_h[h, c0:c0 + C, 0:Dv])
-            nisa.dma_copy(dst=kb, src=kb_h[h, c0:c0 + C, 0:D])
-            if not gbatch:
-                # gbatch loads the whole head's g once, outside the loop -> no per-chunk g DMA.
-                grow = nl.ndarray((1, C), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.dma_copy(dst=grow, src=g_h[h:h + 1, c0:c0 + C])
+        # ---- load chunk tiles [C,D] natural (partition = seq position) ----
+        q = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        k = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        vk = nl.ndarray((C, Dv + D), dtype=nl.float32, buffer=nl.sbuf)  # vb | kb * gexp: one moving operand
+        kb = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=q, src=q_h[h, c0:c0 + C, 0:D])
+        nisa.dma_copy(dst=k, src=k_h[h, c0:c0 + C, 0:D])
+        nisa.dma_copy(dst=vk[:, 0:Dv], src=vb_h[h, c0:c0 + C, 0:Dv])
+        nisa.dma_copy(dst=kb, src=kb_h[h, c0:c0 + C, 0:D])
+        if not gbatch:
+            # gbatch loads the whole head's g once, outside the loop -> no per-chunk g DMA.
+            grow = nl.ndarray((1, C), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.dma_copy(dst=grow, src=g_h[h:h + 1, c0:c0 + C])
 
-            if gbatch:
-                # Stages 1-2 already computed for every chunk above; take column i. These are
-                # free-axis slices of resident SBUF tiles — no matmul, no transpose, no reduce.
-                gcum = gcum_all[h][0:C, i:i + 1]                # [C,1]
-                gexp = gexp_all[h][0:C, i:i + 1]                # [C,1]
-                glast_col = glast_all[h][0:C, i:i + 1]          # [C,1]
-                glast_col_D = glastD_all[h][0:D, i:i + 1]       # [D,1]
-            else:
-                # ===== Stage 1: gcum[c] = sum_{j<=c} g[j]   ([C,1] column) =====
-                gcol = _transpose(grow, 1, C)                       # [C,1]  g as column
-                gcum = _mm(triu_sb, gcol, C, 1)                     # triu^T @ gcol -> [C,1]
+        if gbatch:
+            # Stages 1-2 already computed for every chunk above; take column i. These are
+            # free-axis slices of resident SBUF tiles — no matmul, no transpose, no reduce.
+            gcum = gcum_all[h][0:C, i:i + 1]                # [C,1]
+            gexp = gexp_all[h][0:C, i:i + 1]                # [C,1]
+            glast_col = glast_all[h][0:C, i:i + 1]          # [C,1]
+            glast_col_D = glastD_all[h][0:D, i:i + 1]       # [D,1]
+        else:
+            # ===== Stage 1: gcum[c] = sum_{j<=c} g[j]   ([C,1] column) =====
+            gcol = _transpose(grow, 1, C)                       # [C,1]  g as column
+            gcum = _mm(triu_sb, gcol, C, 1)                     # triu^T @ gcol -> [C,1]
 
-                # ===== Stage 2: gexp = exp(gcum) [C,1]; g_last = gcum[C-1] =====
-                gexp = nl.ndarray((C, 1), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.activation(dst=gexp, op=nl.exp, data=gcum)
-                # g_last (= sum of all g) broadcast to a [C,1] column across partitions.
-                gsum = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
-                nisa.tensor_reduce(dst=gsum, op=nl.add, data=grow, axis=(1,))
-                glast_col = _mm(ones_1C, gsum, C, 1)                # [C,1] every row = g_last
-                glast_col_D = _mm(ones_1D, gsum, D, 1)              # [D,1] every row = g_last (for Stage 10, C-independent)
+            # ===== Stage 2: gexp = exp(gcum) [C,1]; g_last = gcum[C-1] =====
+            gexp = nl.ndarray((C, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.activation(dst=gexp, op=nl.exp, data=gcum)
+            # g_last (= sum of all g) broadcast to a [C,1] column across partitions.
+            gsum = nl.ndarray((1, 1), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_reduce(dst=gsum, op=nl.add, data=grow, axis=(1,))
+            glast_col = _mm(ones_1C, gsum, C, 1)                # [C,1] every row = g_last
+            glast_col_D = _mm(ones_1D, gsum, D, 1)              # [D,1] every row = g_last (for Stage 10, C-independent)
 
-            # ===== Stage 3: decay[c,j] = exp(gcum[c]-gcum[j]) * (j<=c) [C,C] =====
-            gcum_row = _transpose(gcum, C, 1)                   # [1,C]  gcum as row (index j)
-            gcum_row_bc = _mm(ones_1C, gcum_row, C, C)          # [C,C] every row = gcum_row
-            diff = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=diff, data=gcum_row_bc, op0=nl.subtract,
-                               operand0=gcum, reverse0=True)     # gcum[c] - gcum[j]
-            # Zero the strict-upper (j>c) BEFORE exp (matches torch .tril().exp()):
-            # those diffs are large positive for steep decay and would exp->inf, then
-            # 0*inf -> NaN. Masking to 0 first gives exp(0)=1, killed by the final tril.
-            nisa.tensor_tensor(dst=diff, data1=diff, data2=tril_sb, op=nl.multiply)
-            decay = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=decay, op=nl.exp, data=diff)
-            nisa.tensor_tensor(dst=decay, data1=decay, data2=tril_sb, op=nl.multiply)
+        yield
 
-            # ===== Stage 4: M = -(kb@k^T) * decay * strict_lower  [C,C] =====
-            kbT = _transpose(kb, C, D)                          # [D,C]
-            kT = _transpose(k, C, D)                            # [D,C]
-            M = _mm(kbT, kT, C, C)                              # kb @ k^T  [C,C]
-            nisa.tensor_tensor(dst=M, data1=M, data2=decay, op=nl.multiply)
-            nisa.tensor_tensor(dst=M, data1=M, data2=slow_sb, op=nl.multiply)
-            nisa.tensor_scalar(dst=M, data=M, op0=nl.multiply, operand0=-1.0)
+        # ===== Stage 3: decay[c,j] = exp(gcum[c]-gcum[j]) * (j<=c) [C,C] =====
+        gcum_row = _transpose(gcum, C, 1)                   # [1,C]  gcum as row (index j)
+        gcum_row_bc = _mm(ones_1C, gcum_row, C, C)          # [C,C] every row = gcum_row
+        diff = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=diff, data=gcum_row_bc, op0=nl.subtract,
+                           operand0=gcum, reverse0=True)     # gcum[c] - gcum[j]
+        # Zero the strict-upper (j>c) BEFORE exp (matches torch .tril().exp()):
+        # those diffs are large positive for steep decay and would exp->inf, then
+        # 0*inf -> NaN. Masking to 0 first gives exp(0)=1, killed by the final tril.
+        nisa.tensor_tensor(dst=diff, data1=diff, data2=tril_sb, op=nl.multiply)
+        decay = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=decay, op=nl.exp, data=diff)
+        nisa.tensor_tensor(dst=decay, data1=decay, data2=tril_sb, op=nl.multiply)
 
-            # ===== Stage 5: attn = (I - M)^-1 =====
-            attn = _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, inv_ndb)
+        yield
 
-            # ===== Stage 6: u = attn @ vb [C,Dv]; w = attn @ (kb*gexp) [C,D] =====
-            attnT = _transpose(attn, C, C)                      # [C,C]  (attn^T)
-            nisa.tensor_scalar(dst=vk[:, Dv:Dv + D], data=kb, op0=nl.multiply, operand0=gexp)
-            uw = _mm(attnT, vk, C, Dv + D)                      # [attn @ vb | attn @ (kb*gexp)] (u | w), one matmul
-            u, w = uw[:, 0:Dv], uw[:, Dv:Dv + D]
+        # ===== Stage 4: M = -(kb@k^T) * decay * strict_lower  [C,C] =====
+        kbT = _transpose(kb, C, D)                          # [D,C]
+        kT = _transpose(k, C, D)                            # [D,C]
+        M = _mm(kbT, kT, C, C)                              # kb @ k^T  [C,C]
+        nisa.tensor_tensor(dst=M, data1=M, data2=decay, op=nl.multiply)
+        nisa.tensor_tensor(dst=M, data1=M, data2=slow_sb, op=nl.multiply)
+        nisa.tensor_scalar(dst=M, data=M, op0=nl.multiply, operand0=-1.0)
 
-            # ===== Stage 7: A = (q@k^T) * decay  [C,C]  (keeps j<=c via decay) =====
-            qT = _transpose(q, C, D)                            # [D,C]
-            A = _mm(qT, kT, C, C)                               # q @ k^T
-            nisa.tensor_tensor(dst=A, data1=A, data2=decay, op=nl.multiply)
+        yield
 
-            # ===== Stage 8: qg = q*gexp [C,D]; k_decay = k*exp(g_last-gcum) [C,D] =====
-            qg = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=qg, data=q, op0=nl.multiply, operand0=gexp)
-            kdec_scale = nl.ndarray((C, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=kdec_scale, data1=glast_col, data2=gcum, op=nl.subtract)
-            nisa.activation(dst=kdec_scale, op=nl.exp, data=kdec_scale)
-            k_decay = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=k_decay, data=k, op0=nl.multiply, operand0=kdec_scale)
+        # ===== Stage 5: attn = (I - M)^-1 =====
+        attn = yield from _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, inv_ndb)
 
-            # ===== Stage 9: Y = A @ u [C,Dv]; P = qg - A @ w [C,D] =====
-            AT = _transpose(A, C, C)                            # [C,C]  (A^T)
-            Yaw = _mm(AT, uw, C, Dv + D)                        # [A @ u | A @ w], one matmul
-            Y, Aw = Yaw[:, 0:Dv], Yaw[:, Dv:Dv + D]
-            P = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=P, data1=qg, data2=Aw, op=nl.subtract)
+        yield
 
-            # ===== Stage 10: KU = k_decay^T @ u [D,Dv]; G^T = e^{g_last}*I_D - (k_decay^T@w)^T =====
-            # OPT#3 (2026-07-19): compute G^T DIRECTLY instead of G-then-transpose. The scan uses
-            # ONLY G^T (GS = G@S = _mm(GT, S)); G itself is never needed in production. Since
-            # e^{g_last}*I_D is DIAGONAL (hence symmetric), G^T = e^{g_last}*I_D - (k_decay^T@w)^T
-            #  = e^{g_last}*I_D - w^T@k_decay. And w^T@k_decay is the SAME matmul as the old
-            # Gkw=k_decay^T@w with the two operands SWAPPED (nc_matmul already transposes its
-            # stationary), so GkwT costs an identical matmul — but the separate _transpose(G,D,D)
-            # in Stage 11 (one [D,D] tensor-engine transpose + its PSUM/SBUF tiles, PER CHUNK) is
-            # ELIMINATED. Bit-exact: identical accumulation order (sum over the same partition K),
-            # identical subtraction order; the operand-swap yields the exact transpose.
-            KU = _mm(k_decay, u, D, Dv)                         # k_decay^T @ u  [D,Dv]
-            GkwT = _mm(w, k_decay, D, D)                        # w^T @ k_decay = (k_decay^T@w)^T  [D,D]
-            glast_exp_D = nl.ndarray((D, 1), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.activation(dst=glast_exp_D, op=nl.exp, data=glast_col_D)  # [D,1], C-independent
-            GT = nl.ndarray((D, D), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=GT, data=eyeD_sb, op0=nl.multiply,
-                               operand0=glast_exp_D)             # e^{g_last} * I_D  (diagonal = symmetric)
-            nisa.tensor_tensor(dst=GT, data1=GT, data2=GkwT, op=nl.subtract)  # GT = e^{g_last}I_D - (k_decay^T@w)^T
+        # ===== Stage 6: u = attn @ vb [C,Dv]; w = attn @ (kb*gexp) [C,D] =====
+        attnT = _transpose(attn, C, C)                      # [C,C]  (attn^T)
+        nisa.tensor_scalar(dst=vk[:, Dv:Dv + D], data=kb, op0=nl.multiply, operand0=gexp)
+        uw = _mm(attnT, vk, C, Dv + D)                      # [attn @ vb | attn @ (kb*gexp)] (u | w), one matmul
+        u, w = uw[:, 0:Dv], uw[:, Dv:Dv + D]
 
-            # ===== Stage 11: scan  out_i = Y + P@S ;  S = KU + G@S =====
-            PT = _transpose(P, C, D)                            # [D,C]  (P^T)
-            PS = _mm(PT, S_sb, C, Dv)                           # P @ S  [C,Dv]
-            out_cd = nl.ndarray((C, Dv), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=out_cd, data1=Y, data2=PS, op=nl.add)
-            GS = _mm(GT, S_sb, D, Dv)                           # G @ S  [D,Dv]
-            S_new = nl.ndarray((D, Dv), dtype=nl.float32, buffer=nl.sbuf)
-            nisa.tensor_tensor(dst=S_new, data1=KU, data2=GS, op=nl.add)
-            nisa.tensor_copy(dst=S_sb, src=S_new)               # carry forward
+        yield
 
-            # ===== Stage 12: write out_i (static offset) =====
-            nisa.dma_copy(dst=out_hbm[h, c0:c0 + C, 0:Dv], src=out_cd)
+        # ===== Stage 7: A = (q@k^T) * decay  [C,C]  (keeps j<=c via decay) =====
+        qT = _transpose(q, C, D)                            # [D,C]
+        A = _mm(qT, kT, C, C)                               # q @ k^T
+        nisa.tensor_tensor(dst=A, data1=A, data2=decay, op=nl.multiply)
 
-        nisa.dma_copy(dst=state_hbm[h, 0:D, 0:Dv], src=S_sb)
+        yield
+
+        # ===== Stage 8: qg = q*gexp [C,D]; k_decay = k*exp(g_last-gcum) [C,D] =====
+        qg = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=qg, data=q, op0=nl.multiply, operand0=gexp)
+        kdec_scale = nl.ndarray((C, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=kdec_scale, data1=glast_col, data2=gcum, op=nl.subtract)
+        nisa.activation(dst=kdec_scale, op=nl.exp, data=kdec_scale)
+        k_decay = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=k_decay, data=k, op0=nl.multiply, operand0=kdec_scale)
+
+        yield
+
+        # ===== Stage 9: Y = A @ u [C,Dv]; P = qg - A @ w [C,D] =====
+        AT = _transpose(A, C, C)                            # [C,C]  (A^T)
+        Yaw = _mm(AT, uw, C, Dv + D)                        # [A @ u | A @ w], one matmul
+        Y, Aw = Yaw[:, 0:Dv], Yaw[:, Dv:Dv + D]
+        P = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=P, data1=qg, data2=Aw, op=nl.subtract)
+
+        yield
+
+        # ===== Stage 10: KU = k_decay^T @ u [D,Dv]; G^T = e^{g_last}*I_D - (k_decay^T@w)^T =====
+        # OPT#3 (2026-07-19): compute G^T DIRECTLY instead of G-then-transpose. The scan uses
+        # ONLY G^T (GS = G@S = _mm(GT, S)); G itself is never needed in production. Since
+        # e^{g_last}*I_D is DIAGONAL (hence symmetric), G^T = e^{g_last}*I_D - (k_decay^T@w)^T
+        #  = e^{g_last}*I_D - w^T@k_decay. And w^T@k_decay is the SAME matmul as the old
+        # Gkw=k_decay^T@w with the two operands SWAPPED (nc_matmul already transposes its
+        # stationary), so GkwT costs an identical matmul — but the separate _transpose(G,D,D)
+        # in Stage 11 (one [D,D] tensor-engine transpose + its PSUM/SBUF tiles, PER CHUNK) is
+        # ELIMINATED. Bit-exact: identical accumulation order (sum over the same partition K),
+        # identical subtraction order; the operand-swap yields the exact transpose.
+        KU = _mm(k_decay, u, D, Dv)                         # k_decay^T @ u  [D,Dv]
+        GkwT = _mm(w, k_decay, D, D)                        # w^T @ k_decay = (k_decay^T@w)^T  [D,D]
+        glast_exp_D = nl.ndarray((D, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=glast_exp_D, op=nl.exp, data=glast_col_D)  # [D,1], C-independent
+        GT = nl.ndarray((D, D), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=GT, data=eyeD_sb, op0=nl.multiply,
+                           operand0=glast_exp_D)             # e^{g_last} * I_D  (diagonal = symmetric)
+        nisa.tensor_tensor(dst=GT, data1=GT, data2=GkwT, op=nl.subtract)  # GT = e^{g_last}I_D - (k_decay^T@w)^T
+
+        yield
+
+        # ===== Stage 11: scan  out_i = Y + P@S ;  S = KU + G@S =====
+        PT = _transpose(P, C, D)                            # [D,C]  (P^T)
+        PS = _mm(PT, S_sb, C, Dv)                           # P @ S  [C,Dv]
+        out_cd = nl.ndarray((C, Dv), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=out_cd, data1=Y, data2=PS, op=nl.add)
+        GS = _mm(GT, S_sb, D, Dv)                           # G @ S  [D,Dv]
+        S_new = nl.ndarray((D, Dv), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=S_new, data1=KU, data2=GS, op=nl.add)
+        nisa.tensor_copy(dst=S_sb, src=S_new)               # carry forward
+
+        # ===== Stage 12: write out_i (static offset) =====
+        nisa.dma_copy(dst=out_hbm[h, c0:c0 + C, 0:Dv], src=out_cd)
+        if i == N - 1:
+            nisa.dma_copy(dst=state_hbm[h, 0:D, 0:Dv], src=S_sb)
+
+    _interleave((_body(h, i) for h in range(H) for i in range(N)), interleave)
 
     return out_hbm, state_hbm
 
@@ -364,7 +414,9 @@ def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128):
     tensors = (query.reshape(B * H, Tp, D), key.reshape(B * H, Tp, D), kb.reshape(B * H, Tp, D),
                vb.reshape(B * H, Tp, Dv), g.reshape(B * H, Tp), eye, tril_incl, strict_lower, eye_d, inv_bd8, inv_bd32,
                inv_r8T, inv_r32T)
-    consts = dict(H=B * H, N=Tp // C, C=C, D=D, Dv=Dv, inv_ndb=3, gbatch=1)
+    # interleave 8: trn3 LNC1 kernel time 1834 -> 697 us at 4 x 2048 (a b128 step), 508 -> 208 us at 1 x 2176 (b1);
+    # 6 is 718 / 201 us, 4 is 771 / 236 us
+    consts = dict(H=B * H, N=Tp // C, C=C, D=D, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8)
     return tensors, consts
 
 
