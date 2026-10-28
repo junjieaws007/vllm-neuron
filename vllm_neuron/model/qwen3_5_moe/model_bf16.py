@@ -622,6 +622,13 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             torch.matmul(x, w[:, c2:]),
         )
 
+    def _split_in_proj(self, p: torch.Tensor):
+        """The in_proj_qkv, in_proj_z, in_proj_b and in_proj_a outputs: column slices of p = x @ w_in."""
+        c0 = self.in_proj_cols[0]
+        c1 = c0 + self.in_proj_cols[1]
+        c2 = c1 + self.in_proj_cols[2]
+        return p[..., :c0], p[..., c0:c1], p[..., c1:c2], p[..., c2:]
+
     def _out_proj(self, o: torch.Tensor) -> torch.Tensor:
         """out_proj(o) on fp32(o): this rank's fp32 partial of the output. A prefill-size o under
         VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: HF's bf16 out_proj (w_out holds the bf16 checkpoint values), whose
@@ -754,6 +761,17 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             out = out.reshape(-1, out.shape[-1])
         return out
 
+    def _prefill_dn_prologue(self, T: int, attention_mask: torch.Tensor | None) -> bool:
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: conv, gates and l2norm in gdn_prefill_prologue_kernel. Only
+        where the GDN prefill kernel runs (zero initial states; no chunk-0 or conv debug captures), with T a multiple of
+        128 and one key and one value head per rank."""
+        return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE
+                    and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL) and T > 128 and T % 128 == 0 and not _DEBUG_DECODE
+                    and self.num_k_heads_per_rank == 1 and self.num_v_heads_per_rank == 1
+                    and getattr(self, "recurrent_chunk0_cache", None) is None
+                    and getattr(self, "qkv_conv_debug", None) is None
+                    and (attention_mask is None or attention_mask.shape[1] == T))
+
     def _forward_prefill(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None) -> torch.Tensor:
         """Multi-token forward (prefill). Updates conv_state and recurrent_state."""
         # Zero padding positions so they don't corrupt conv/recurrent state (matches HF)
@@ -764,8 +782,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
         _dbg("input", hidden_states, _rank)
 
-        # Project
-        mixed_qkv, z, b, a = self._in_proj(hidden_states)
+        # Project (the DN prologue kernel reads the whole in_proj output)
+        dn_prologue = self._prefill_dn_prologue(T, attention_mask)
+        p = torch.matmul(hidden_states, self.w_in) if dn_prologue else None
+        mixed_qkv, z, b, a = self._in_proj(hidden_states) if p is None else self._split_in_proj(p)
         z = z.reshape(B, T, self.num_v_heads_per_rank, self.head_v_dim)
 
         _dbg("after_proj_qkv", mixed_qkv, _rank)
@@ -803,6 +823,18 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # continues from it (in-place scatter -> survives the prefill->decode graph boundary).
         if state_slots is not None and getattr(self, "conv_state_cache", None) is not None:
             self.conv_state_cache.index_copy_(0, state_slots[:B].to(torch.long), conv_state_new.to(self.conv_state_cache.dtype))
+        if dn_prologue:
+            from .gdn_prefill_kernel import chunk_gated_delta_rule_nki_from_proj
+
+            mask = (attention_mask.reshape(B, T).to(torch.float32) if attention_mask is not None
+                    else torch.ones(B, T, dtype=torch.float32, device=p.device))
+            gate_params = torch.stack([-self.A_log.float().exp(), self.dt_bias.float()], dim=-1)  # [1, 2]: A, dt_bias
+            out, final_state = chunk_gated_delta_rule_nki_from_proj(
+                p, self.conv1d.weight.squeeze(1), mask, gate_params, self.head_k_dim, self.head_v_dim)
+            self.recurrent_state = final_state.detach()
+            if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
+                self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), final_state.detach().to(self.recurrent_state_cache.dtype))
+            return self._prefill_out(out, z, B, T, _rank)
         if conv_shift:
             mixed_qkv_conv = _causal_conv1d_shift(mixed_qkv_x, self.conv1d.weight.squeeze(1), T)
         else:
@@ -881,7 +913,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # DEBUG: persist the state AFTER CHUNK 0 (real tokens only) to localize padding leak.
         if _want_chunk0 and state_slots is not None:
             self.recurrent_chunk0_cache.index_copy_(0, state_slots[:B].to(torch.long), chunk0_state.detach().to(self.recurrent_chunk0_cache.dtype))
+        return self._prefill_out(out, z, B, T, _rank)
 
+    def _prefill_out(self, out: torch.Tensor, z: torch.Tensor, B: int, T: int, _rank) -> torch.Tensor:
+        """The prefill mixer after the delta rule: gated norm of out [B, T, Hv, Dv] with z, out_proj, all-reduce."""
         _dbg("after_delta_rule", out, _rank)
 
         # Gated output norm
