@@ -13,6 +13,22 @@ from nkilib.core.utils.common_types import (
 from nkilib.core.moe_block.moe_block_tkg import moe_block_tkg
 
 
+def _optional_moe_block_tkg_kwargs(n_static_blocks: Optional[int]) -> dict:
+    """Return the optional keyword arguments for the nkilib moe_block_tkg kernel.
+
+    An nki_library build older than 920f2139 does not have the n_static_blocks
+    argument. Pass it only when the caller sets it, so that the default call
+    works with both old and new builds.
+
+    Example:
+        >>> _optional_moe_block_tkg_kwargs(None)
+        {}
+        >>> _optional_moe_block_tkg_kwargs(4)
+        {'n_static_blocks': 4}
+    """
+    return {} if n_static_blocks is None else {"n_static_blocks": n_static_blocks}
+
+
 # TODO: this wrapper needs to be upstreamed into NKL.
 @nki.jit
 def moe_block_tkg_wrapper(
@@ -72,6 +88,7 @@ def moe_block_tkg_wrapper(
     if expert_down_weights.dtype == nl.uint32:
         expert_down_weights = expert_down_weights.view(nl.float8_e4m3fn_x4)
 
+    extra_kwargs = _optional_moe_block_tkg_kwargs(n_static_blocks)
     return moe_block_tkg(
         inp=inp,
         gamma=gamma,
@@ -108,9 +125,9 @@ def moe_block_tkg_wrapper(
         is_all_expert=is_all_expert,
         is_all_expert_dynamic=is_all_expert_dynamic,
         block_size=block_size,
-        n_static_blocks=n_static_blocks,
         rank_id=rank_id,
         residual=residual,
         expert_gate_up_input_scale=expert_gate_up_input_scale,
         expert_down_input_scale=expert_down_input_scale,
+        **extra_kwargs,
     )
