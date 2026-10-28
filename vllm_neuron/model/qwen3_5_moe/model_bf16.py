@@ -1605,6 +1605,15 @@ class Qwen3_5MoeExperts(nn.Module):
         # Shared expert gate: sigmoid(linear(x)) scales shared expert output
         self.shared_expert_gate = nn.Linear(self.hidden_size, 1, bias=False, dtype=config.torch_dtype)
 
+        # Full (unsharded) shared expert for sequence-parallel prefill (VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP):
+        # each rank runs it on its own T / TP rows (_shared_expert_dp). Decode keeps the TP-sharded copy above.
+        self.shared_dp = bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP and self.tp_group.world_size > 1)
+        if self.shared_dp:
+            i_full = config.shared_expert_intermediate_size
+            self.shared_gate_up_full_weight = nn.Parameter(
+                torch.empty(self.hidden_size, i_full * 2, dtype=config.torch_dtype))
+            self.shared_down_full_weight = nn.Parameter(torch.empty(i_full, self.hidden_size, dtype=config.torch_dtype))
+
         self._setup_weight_loaders()
 
     def _setup_weight_loaders(self):
@@ -1655,6 +1664,12 @@ class Qwen3_5MoeExperts(nn.Module):
                 num_shards=self.tp_group.world_size,
             ),
         )
+        if self.shared_dp:
+            i_full = self.shared_down_full_weight.shape[0]
+            set_weight_loader(self.shared_gate_up_full_weight,
+                              shared_expert_gate_up_weight_loader(shard_size=i_full * 2, num_shards=1))
+            set_weight_loader(self.shared_down_full_weight,
+                              shared_expert_down_weight_loader(shard_size=i_full, num_shards=1))
 
     def _routed_decode_lnc1(self, hidden_states: torch.Tensor, rank_id: torch.Tensor) -> torch.Tensor:
         # Same steps as NF.moe_block_tkg with router_pre_norm: RMSNorm, router (softmax, top-k,
@@ -1735,6 +1750,19 @@ class Qwen3_5MoeExperts(nn.Module):
             self.shared_expert_gate.weight.reshape(H, 1))
         out = self.moe_group.all_reduce(out[:T_real]).to(hidden_states.dtype)
         return out.reshape(hidden_states.shape)
+
+    def _shared_expert_dp(self, x: torch.Tensor) -> torch.Tensor:
+        """The shared expert on this rank's own rows with the full (unsharded) weights, no collective
+        (VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP, sequence-parallel prefill): HF's bf16 Qwen3_5MoeMLP,
+        down_proj(act_fn(gate_proj(x)) * up_proj(x)), times sigmoid(shared_expert_gate(x)). The TP-sharded copy makes
+        every rank stream all T rows for its 1 / TP of the intermediate."""
+        bf = torch.bfloat16
+        x = x.to(bf)
+        i_size = self.shared_down_full_weight.shape[0]
+        gate_up = x @ self.shared_gate_up_full_weight.to(bf)
+        activated = torch.nn.functional.silu(gate_up[..., :i_size]) * gate_up[..., i_size:]
+        output = activated @ self.shared_down_full_weight.to(bf)
+        return torch.sigmoid(self.shared_expert_gate(x)) * output
 
     def _shared_expert_forward(self, hidden_states: torch.Tensor, reduce: bool = True) -> torch.Tensor:
         """Shared expert: always-on SiLU-gated MLP with TP all-reduce + output gate.
@@ -1915,13 +1943,16 @@ class Qwen3_5MoeExperts(nn.Module):
     ):
         # Pre-MLP RMSNorm (in a sequence-parallel prefill on this rank's T / TP rows, then the normed rows are gathered)
         hidden_states = prefill_rms_norm(self.post_attention_layernorm, hidden_states)
+        shared_dp = None
         if _PREFILL_SP:
             assert self._use_fused_moe_all_reduce(), "sequence-parallel prefill needs the fused MoE all-reduce"
+            if self.shared_dp:
+                shared_dp = self._shared_expert_dp(hidden_states)  # this rank's T / TP rows, added after the reduce-scatter
             hidden_states = self.tp_group.all_gather(hidden_states.reshape(-1, hidden_states.shape[-1]), dim=0)
 
         # Shared expert: this rank's gated partial when the routed and shared all-reduces are fused
         fused_ar = self._use_fused_moe_all_reduce() and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL)
-        shared_output = self._shared_expert_forward(hidden_states, reduce=not fused_ar)
+        shared_output = None if shared_dp is not None else self._shared_expert_forward(hidden_states, reduce=not fused_ar)
 
         # Routed experts
         _want_router_dbg = getattr(self, "_router_logits_debug", None) is not None
@@ -2094,6 +2125,12 @@ class Qwen3_5MoeExperts(nn.Module):
         # Slice back to the real token count if we padded for the kernel
         if routed_output.shape[0] > num_tokens:
             routed_output = routed_output[:num_tokens]
+
+        if shared_dp is not None:
+            # The reduce-scatter carries the routed partial alone; this rank's shared rows are added after it (HF's
+            # routed + shared in bf16)
+            summed = prefill_all_reduce(self.moe_group, prefill_ar_input(routed_output))
+            return summed.to(hidden_states.dtype) + shared_dp
 
         if fused_ar:
             # One all-reduce of the routed + gated shared partials (the gate is per token and the same on every rank)
@@ -3036,6 +3073,14 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             mappings[f"{layer_prefix}.mlp.experts.shared_down_proj_weight"] = [
                 f"{ckpt_prefix}.mlp.shared_expert.down_proj.weight",
             ]
+            if getattr(self.model.layers[layer_id].mlp.experts, "shared_dp", False):
+                mappings[f"{layer_prefix}.mlp.experts.shared_gate_up_full_weight"] = [
+                    f"{ckpt_prefix}.mlp.shared_expert.gate_proj.weight",
+                    f"{ckpt_prefix}.mlp.shared_expert.up_proj.weight",
+                ]
+                mappings[f"{layer_prefix}.mlp.experts.shared_down_full_weight"] = [
+                    f"{ckpt_prefix}.mlp.shared_expert.down_proj.weight",
+                ]
             mappings[f"{layer_prefix}.mlp.experts.shared_expert_gate.weight"] = (
                 f"{ckpt_prefix}.mlp.shared_expert_gate.weight"
             )
