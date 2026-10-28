@@ -2303,6 +2303,9 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             and G > 1
             and n == meta["block_table_tensor"].shape[0]
             and n % G == 0
+            # At one row per row group (decode bucket 4 at G = 4) the kernel's row-group transpose fails neuronx-cc ISA
+            # validation (is_valid_s3d3_mm, attn_layer_kernel._rows_transposed; trn2 and trn3): take the per-op path.
+            and n // G >= 2
             and n % 4 == 0
             and at.num_attention_heads_per_rank == 1
             and at.num_key_value_heads_per_rank == 1
