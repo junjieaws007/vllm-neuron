@@ -422,6 +422,19 @@ class Qwen3_5MoeRotaryEmbedding(nn.Module):
 # =============================================================================
 
 
+def _row_group_rows(x: torch.Tensor, g: torch.Tensor, G: int, dim: int = 0) -> torch.Tensor:
+    """Block g (a [1] int64 tensor: the row group, one graph for all ranks) of G equal blocks of x along dim."""
+    shape = list(x.shape)
+    blocks = x.reshape(shape[:dim] + [G, shape[dim] // G] + shape[dim + 1:])
+    return blocks.index_select(dim, g).reshape(shape[:dim] + [shape[dim] // G] + shape[dim + 1:])
+
+
+def _place_row_group(y: torch.Tensor, g: torch.Tensor, G: int) -> torch.Tensor:
+    """[G * R, ...] zeros with y [R, ...] as block g: this row group's rows of a sum over the groups."""
+    out = torch.zeros((G,) + tuple(y.shape), dtype=y.dtype, device=y.device).index_copy(0, g, y.unsqueeze(0))
+    return out.reshape((G * y.shape[0],) + tuple(y.shape[1:]))
+
+
 def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
 
@@ -1298,6 +1311,33 @@ class Qwen3_5MoeAttention(nn.Module):
             attn_flat = attn_output.permute(2, 0, 1).reshape(
                 -1, self.num_attention_heads_per_rank * self.head_dim
             )
+        elif self._prefill_attn_split(num_prefill_seqs, rank):
+            # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: this replica group's sequences only (the batched branch
+            # below for B_seq / G sequences), then its rows of the reduce input; the other groups fill the rest.
+            G = self.num_attn_row_groups
+            g = self._row_group(rank)
+            k = k.repeat_interleave(self.num_key_value_groups, dim=0)
+            v = v.repeat_interleave(self.num_key_value_groups, dim=0)
+            H_pr, D, B_seq = self.num_attention_heads_per_rank, self.head_dim, num_prefill_seqs
+            T_pad, S = tokens // B_seq, num_prefill_seqs // G
+            q_g, k_g, v_g = (_row_group_rows(x.reshape(H_pr, B_seq, T_pad, D), g, G, dim=1) for x in (q, k, v))
+            q_f = q_g.permute(1, 0, 3, 2).reshape(S * H_pr, D, T_pad)
+            k_f = k_g.permute(1, 0, 3, 2).reshape(S * H_pr, D, T_pad)
+            v_f = v_g.permute(1, 0, 2, 3).reshape(S * H_pr, T_pad, D)
+            chunk_outs = [
+                NF.flash_attention(q_f[i:i + 16], k_f[i:i + 16], v_f[i:i + 16], scale=self.scaling, tp_q=False,
+                                   tp_out=True)
+                for i in range(0, S * H_pr, 16)
+            ]
+            attn_g = torch.cat(chunk_outs, dim=0).reshape(S, H_pr, D, T_pad).permute(0, 3, 1, 2).reshape(
+                S * T_pad, H_pr * D)
+            x_g = _row_group_rows(hidden_states, g, G)
+            attn_g = attn_g * torch.sigmoid(x_g @ self.gate_weight)
+            o_g = NF.o_proj(attn_g.unsqueeze(0), self.o_proj_weight).squeeze(0)
+            attn_output = _place_row_group(o_g, g, G)
+            if self.attn_tp_size > 1:
+                attn_output = prefill_all_reduce(self.attn_group, attn_output)
+            return attn_output.contiguous()
         elif num_prefill_seqs > 1:
             # Batched prefill: fold B_seq into the flash batch dim so each sequence attends
             # only within its own T_pad tokens (right-pad + causal masks intra-row padding;
@@ -1362,6 +1402,10 @@ class Qwen3_5MoeAttention(nn.Module):
             attn_output = prefill_all_reduce(self.attn_group, attn_output)
 
         return attn_output.contiguous()
+
+    def _prefill_attn_split(self, num_prefill_seqs: int, rank: torch.Tensor | None) -> bool:
+        return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT and self.num_attn_row_groups > 1
+                    and rank is not None and num_prefill_seqs % self.num_attn_row_groups == 0)
 
     def _row_group(self, rank: torch.Tensor) -> torch.Tensor:
         # Replica group of this rank, [1] int64. A tensor, because all ranks share one graph.

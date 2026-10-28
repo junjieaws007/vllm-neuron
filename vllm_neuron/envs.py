@@ -102,6 +102,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -624,6 +625,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
     "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL")
+    ),
+    # Qwen3.5 batched prefill with attention row groups (TP > 32 at LNC1: G = TP / 32 replicas of each head): replica
+    # group g runs the flash attention, output gate and o_proj only for its 1 / G of the prefill sequences and puts them
+    # in its rows of the all-reduce / reduce-scatter input (zeros elsewhere), instead of every replica computing all
+    # sequences and G - 1 of them being masked out. The KV cache writes are unchanged. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT")) is True
     ),
     # Qwen3.5 sequence-parallel prefill (with VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL): between the layers each
     # TP rank holds T / TP rows of the residual stream; the mixer and MoE all-reduces become reduce-scatters and the normed
