@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
+    VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
     # composers are the only sequence-parallel decode path, so a refused shape
@@ -657,6 +658,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # apart still run. Off by default: a shape that no warm-up compiled would not fail, it would run a wrong graph.
     "VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP")) is True
+    ),
+    # Async scheduling: on a step whose requests are all new (prompts only, e.g. a batched prefill), skip the
+    # materialize + re-prep that a declined device-future swap triggers. The inputs come from the prompts, so nothing
+    # async-sampled can be stale. Off by default.
+    "VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP")) is True
     ),
     "VLLM_NEURON_QWEN3_INTREE_MLP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_QWEN3_INTREE_MLP")) is not False

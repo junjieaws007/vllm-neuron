@@ -7521,7 +7521,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             else:
                 input_ids = self._maybe_swap_async_input_ids(input_ids)
             swap_declined = (not reorder_usable) and input_ids is original_input_ids
-            if swap_declined and not (
+            # A step of only new requests (no cached / running ones) builds every
+            # input_id from the prompts, so no async-sampled token can be stale:
+            # with VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP it skips the
+            # materialize + re-prep below (a second _prepare_model_input, ~10-20 ms
+            # at a 128-request prefill).
+            only_new_reqs = envs.VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP and not getattr(
+                scheduler_output.scheduled_cached_reqs, "req_ids", None
+            )
+            if swap_declined and not only_new_reqs and not (
                 self.supports_mm_inputs and not self._is_decode()
             ):
                 # The swap rejected the buffered future (shape/dtype mismatch
