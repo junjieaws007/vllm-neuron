@@ -136,6 +136,21 @@ def run_batched(llm, args, sp, sp1, prompt_list):
             f"(decode {decode_tps:.1f} tok/s over {conc} seqs, {total_out} tok total)",
             flush=True,
         )
+        # Decode-only TPOT from RequestOutput.metrics, next to the wall-clock TPOT above (which also absorbs any
+        # prefill-time difference between the full pass and the max_tokens=1 pass): per request (last - first token)
+        # / (n - 1), mean and p50, and the last-prefilled request's, whose decode runs after every prefill.
+        per = []
+        for o in outs:
+            m = _metrics_ttft_tpot(o, len(o.outputs[0].token_ids))
+            if m is not None and m[1] is not None:
+                per.append((o.metrics.first_token_time, m[1]))
+        if per:
+            dts = sorted(t for _, t in per)
+            print(f"  iter{it} decode-only TPOT (RequestOutput.metrics, {len(per)} reqs): "
+                  f"mean={sum(dts) / len(dts) * 1000:.2f} p50={dts[len(dts) // 2] * 1000:.2f} "
+                  f"last-prefilled={max(per)[1] * 1000:.2f} ms/tok", flush=True)
+        else:
+            print(f"  iter{it} decode-only TPOT: n/a (no RequestOutput.metrics)", flush=True)
         ttfts.append(ttft); tpots.append(tpot); e2es.append(e2e); aggs.append(agg_tps)
 
     if args.dump_tokens:
