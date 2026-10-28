@@ -725,6 +725,36 @@ def test_moe_fused_all_reduce_matches_separate(world_size, layer_idx):
         assert rel < 2e-2, f"[{name}] fused vs separate all-reduce rel_max {rel:.4f} exceeds 2e-2"
 
 
+@pytest.mark.parametrize("world_size", [int(os.environ.get("MOE_AB_WORLD_SIZE", "64"))])
+@pytest.mark.parametrize("layer_idx", [0])
+@pytest.mark.usefixtures("dist_cleanup")
+def test_moe_prefill_fused_all_reduce_matches_separate(world_size, layer_idx):
+    """Parity: in prefill (bf16 prefill all-reduces), one all-reduce of (routed + gated shared-expert) partials
+    (VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL) must match the separate routed and shared-expert all-reduces, on
+    the real layer weights. Cases: one row of 256 tokens padded to 512, and 4 rows of 2048 with 2048/1500/1024/700 real
+    tokens (the 4 x 2048 prefill step of the long-prompt runs)."""
+    H = AutoConfig.from_pretrained(MODEL_PATH, trust_remote_code=True)
+    H = (H.text_config if hasattr(H, "text_config") else H).hidden_size
+    gen = torch.Generator().manual_seed(4321)
+    base = {"VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16": "1"}
+    fused = {**base, "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL": "1"}
+    separate = {**base, "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL": "0"}
+    specs = [("1x256_in_512", [256], 512), ("4x2048", [2048, 1500, 1024, 700], 2048)]
+    cases = [_prefill_case(lens, t_pad, H, gen) for _, lens, t_pad in specs]
+    ref = _prefill_moe_outputs(cases, layer_idx, world_size, hybrid=True, extra_env=separate)
+    new = _prefill_moe_outputs(cases, layer_idx, world_size, hybrid=True, extra_env=fused)
+
+    for (name, lens, t_pad), (_, positions), r, n in zip(specs, cases, ref, new):
+        real = (positions.reshape(-1) > 0) | (torch.arange(positions.numel()) % t_pad == 0)
+        r, n = r[real], n[real]
+        diff = (n - r).abs()
+        rel = (diff.max() / r.abs().max()).item()
+        rms = ((n - r).pow(2).mean().sqrt() / r.pow(2).mean().sqrt()).item()
+        print(f"\n  [{name}] fused vs separate prefill all-reduce: rel_max={rel:.6f} rel_rms={rms:.2e} "
+              f"diff_max={diff.max():.6f} identical={bool(torch.equal(n, r))}", flush=True)
+        assert rel < 2e-2, f"[{name}] fused vs separate prefill all-reduce rel_max {rel:.4f} exceeds 2e-2"
+
+
 @pytest.mark.parametrize("world_size", [64])
 @pytest.mark.parametrize("layer_idx", [0])
 @pytest.mark.usefixtures("dist_cleanup")

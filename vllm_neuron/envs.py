@@ -97,6 +97,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -499,7 +500,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Qwen3.5 MoE decode: add the routed and gated shared-expert partials and all-reduce them
     # once in fp32, instead of a bf16 routed all-reduce plus an fp32 shared-expert all-reduce.
-    # Prefill keeps the two all-reduces. On by default; set "0" to use the two all-reduces.
+    # Prefill keeps the two all-reduces unless VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL is set. On by default;
+    # set "0" to use the two all-reduces.
     "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR")) is not False
     ),
@@ -597,6 +599,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the affinities are all-gathered, instead of every rank routing all T rows. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP")) is True
+    ),
+    # Qwen3.5 prefill: also use the fused routed + gated shared MoE all-reduce (one all-reduce instead of two per layer;
+    # VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR covers decode-size batches only). Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL")) is True
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs

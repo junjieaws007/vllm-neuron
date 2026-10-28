@@ -1748,10 +1748,11 @@ class Qwen3_5MoeExperts(nn.Module):
             return self.forward_prefill(hidden_states, positions, rank, num_prefill_seqs=num_prefill_seqs)
 
     def _use_fused_moe_all_reduce(self) -> bool:
-        """Decode only: one fp32 all-reduce of (routed + gated shared) partials instead of a
-        bf16 routed all-reduce plus an fp32 shared-expert all-reduce. Needs the two groups to be
-        the same ranks. Prefill keeps the two all-reduces: on trn2 the fused fp32 all-reduce
-        made a 12L batch-128 prefill 4.7% slower."""
+        """One all-reduce of (routed + gated shared) partials instead of a routed all-reduce plus a
+        shared-expert all-reduce. Needs the two groups to be the same ranks. Decode always; prefill
+        only under VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL (with fp32 all-reduces the fused
+        one made a 12L batch-128 prefill 4.7% slower; with bf16 prefill all-reduces the two run
+        back to back, exposed, at the end of the layer)."""
         return (
             envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR
             and self.moe_group.world_size > 1
@@ -1869,8 +1870,9 @@ class Qwen3_5MoeExperts(nn.Module):
         # Pre-MLP RMSNorm
         hidden_states = prefill_rms_norm(self.post_attention_layernorm, hidden_states)
 
-        # Shared expert
-        shared_output = self._shared_expert_forward(hidden_states)
+        # Shared expert: this rank's gated partial when the routed and shared all-reduces are fused
+        fused_ar = self._use_fused_moe_all_reduce() and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL
+        shared_output = self._shared_expert_forward(hidden_states, reduce=not fused_ar)
 
         # Routed experts
         _want_router_dbg = getattr(self, "_router_logits_debug", None) is not None
@@ -2043,6 +2045,11 @@ class Qwen3_5MoeExperts(nn.Module):
         # Slice back to the real token count if we padded for the kernel
         if routed_output.shape[0] > num_tokens:
             routed_output = routed_output[:num_tokens]
+
+        if fused_ar:
+            # One all-reduce of the routed + gated shared partials (the gate is per token and the same on every rank)
+            fused = prefill_ar_input(routed_output.float() + shared_output)
+            return self.moe_group.all_reduce(fused).to(hidden_states.dtype)
 
         # All-reduce routed output (each rank computed its local experts, sum to get full result)
         if self.moe_group.world_size > 1:
