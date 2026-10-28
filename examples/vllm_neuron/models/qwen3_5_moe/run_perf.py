@@ -50,7 +50,7 @@ def build_llm(args):
                 **({"all_greedy": True} if args.all_greedy else {}),
             },
             "num_batched_tokens_buckets": [args.prefill_batch * args.prefill_tpad],
-            "num_seqs_buckets": [args.concurrency],
+            "num_seqs_buckets": [args.num_seqs_bucket],
             "ep_degree": args.tp,
             "max_prefills_per_batch": args.prefill_batch,
             # 0: the decode graph does not gather the full logits for logprobs (an all-gather of [batch, vocab]
@@ -72,7 +72,7 @@ def build_llm(args):
         model=args.model_checkpoint,
         max_model_len=args.max_model_len,
         max_num_batched_tokens=args.prefill_batch * args.prefill_tpad,
-        max_num_seqs=args.concurrency,
+        max_num_seqs=args.num_seqs_bucket,
         block_size=128,
         tensor_parallel_size=args.tp,
         enable_chunked_prefill=False,
@@ -194,6 +194,11 @@ def main():
     parser.add_argument("--prefill-tpad", type=int, default=256,
                         help="Per-row prefill length T_pad. Every prompt must fit in T_pad. The prefill "
                              "bucket is prefill_batch * T_pad. The default 256 equals max_model_len.")
+    parser.add_argument("--num-seqs-bucket", type=int, default=None,
+                        help="Decode batch bucket (num_seqs_buckets=[N], max_num_seqs=N), at least --concurrency; "
+                             "the decode batch is padded to it. Default: --concurrency. The LNC-1 decode layer "
+                             "kernels need at least 2 rows per attention row group (8 at 4 groups), so a padded "
+                             "bucket of 8 runs them for 1-4 requests.")
     parser.add_argument("--max-model-len", type=int, default=256,
                         help="max_model_len (prompt + output tokens). The default 256 fits the short prompt sets; "
                              "production-length prompts need a larger one (and --prefill-tpad up to it).")
@@ -204,6 +209,10 @@ def main():
                         help="neuron_config.max_logprobs. The default 0 compiles the graphs without the full-logits "
                              "gather (the requests here ask for no logprobs); N > 0 or -1 keeps it.")
     args = parser.parse_args()
+    if args.num_seqs_bucket is None:
+        args.num_seqs_bucket = args.concurrency
+    if args.num_seqs_bucket < args.concurrency:
+        raise ValueError(f"--num-seqs-bucket ({args.num_seqs_bucket}) must be >= --concurrency ({args.concurrency}).")
     if args.prefill_batch < 1 or args.concurrency % args.prefill_batch:
         raise ValueError(f"--prefill-batch ({args.prefill_batch}) must be >= 1 and divide "
                          f"--concurrency ({args.concurrency}).")
