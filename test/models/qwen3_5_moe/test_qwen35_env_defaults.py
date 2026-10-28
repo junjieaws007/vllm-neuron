@@ -3,7 +3,7 @@
 
 The fused DeltaNet decode kernel, the decode-only fused fp32 MoE all-reduce, the LNC-1
 decode attention row groups and the LNC-1 bf16 MoE block kernel are on by default. "0" turns
-each one off. The giga kernel's sequence-parallel residual is opt-in.
+each one off. The giga kernel's sequence-parallel residual is opt-in. The GDN prefill kernel is off unless set to 1.
 
 Run:
     pytest test/models/qwen3_5_moe/test_qwen35_env_defaults.py -v
@@ -54,6 +54,17 @@ def test_layer_kernel_switch_follows_the_checkpoint(monkeypatch, name):
 def test_gk_sp_is_opt_in(monkeypatch, value, expected):
     """VLLM_NEURON_BACKEND_QWEN35_GK_SP (the giga kernel's sequence-parallel residual) is off unless set."""
     name = "VLLM_NEURON_BACKEND_QWEN35_GK_SP"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert getattr(envs, name) is expected
+
+
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_gdn_prefill_kernel_is_opt_in(monkeypatch, value, expected):
+    """VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL (the DeltaNet prefill delta rule as one NKI kernel) is off unless set."""
+    name = "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL"
     if value is None:
         monkeypatch.delenv(name, raising=False)
     else:

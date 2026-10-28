@@ -724,6 +724,13 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 initial_state=self.recurrent_state, output_final_state=True,
                 return_chunk0_state=True,
             )
+        elif envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL and T > 128 and not _DEBUG_DECODE:
+            # The NKI kernel has no initial state: it relies on _init_states above having zeroed self.recurrent_state
+            # (it keeps the state only under DEBUG_DECODE, which takes the torch path). A prefill that continues a
+            # state (chunked prefill, prefix caching) would need the kernel's seeded variant.
+            from .gdn_prefill_kernel import chunk_gated_delta_rule_nki
+
+            out, final_state = chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128)
         else:
             out, final_state = _torch_chunk_gated_delta_rule(
                 query, key, value, g, beta, chunk_size=64,

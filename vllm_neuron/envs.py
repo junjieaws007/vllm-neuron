@@ -92,6 +92,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16: bool = False
     VLLM_NEURON_BACKEND_QWEN35_GK: bool = False
     VLLM_NEURON_BACKEND_QWEN35_GK_SP: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -565,6 +566,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the MoE input QDQ on the row). Outputs change at the rounding level. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_GK_SP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_SP")) is True
+    ),
+    # Qwen3.5 DeltaNet prefill rows of more than 128 tokens: the chunked gated delta rule as one NKI kernel
+    # (gdn_prefill_kernel.py, chunk 128) instead of the torch path (chunk 64, unrolled solve). Equal up to fp32
+    # association. Short-row batches keep the torch path (one kernel chunk body per row). Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL")) is True
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs
