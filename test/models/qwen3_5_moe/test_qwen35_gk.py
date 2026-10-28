@@ -239,3 +239,76 @@ def test_giga_kernel_sp_matches_the_giga_kernel(ar_bf16, sp):
                 bad.append((r, name, rel))
     assert not bad, f"sp differs from sp=False: {bad[:8]}"
     assert all(torch.equal(o[1], outs[0][1]) for o in outs), "the ranks' sp outputs differ"
+
+
+class _GkKvdp(_Gk):
+    """The giga kernel (sequence-parallel residual, as the model runs it) without and with the KV data parallel
+    attention (kv_mesh: the 16 consecutive ranks sharing a kv head) on two copies of the caches."""
+    COPIES = ("gk", "kv")
+    KV = 16
+
+    def forward(self, x, local_ids, dn_w_out, at_o, g, sp_row, rank):
+        import vllm_neuron.functional as NF
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        w, step, _, _, bt_g, _ = self._inputs(local_ids, dn_w_out, at_o, g)
+        K, B_a = self.KV, R // self.KV
+        kr = rank.reshape(-1)[:1].to(torch.int64) % K
+        sub = lambda t: t.reshape(K, B_a, *t.shape[1:]).index_select(0, kr).reshape(B_a, *t.shape[1:])  # noqa: E731
+        gi = g.reshape(-1)[:1].to(torch.int64)
+        pos_g = self.at_pos.reshape(G, R).index_select(0, gi).reshape(R, 1)
+        kv = dict(kvdp_rank=kr.to(torch.uint32).reshape(1), bt_kv=sub(bt_g),
+                  mask_kv=NF.gen_attention_decode_mask(pos_ids=sub(pos_g).reshape(1, B_a).to(torch.float32), bs=B_a,
+                                                       q_head=K, s_active=1, s_prior=tat.NBLK * tat.BLK,
+                                                       start_pos=None, block_len=tat.BLK),
+                  kv_mesh=tuple(tuple(range(s, s + K)) for s in range(0, WORLD, K)))
+        kw = dict(dv_full=tdn.DV, tp_mesh=self.mesh, softmax_scale=D ** -0.5, ar_bf16=True, sp_row=sp_row, sp=True)
+        y = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("gk"), **kw)[0]
+        y_kv = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("kv"), **kw, **kv)[0]
+        gk, kc = self._caches("gk"), self._caches("kv")
+        return (y, y_kv, *(t for k in gk for t in (gk[k], kc[k])))
+
+
+def _load_kvdp(st, dn, at):
+    from vllm_neuron.envs import get_compile_backend_name
+
+    return torch.compile(_GkKvdp(st, dn, at).to("neuron:0"), fullgraph=True, backend=get_compile_backend_name())
+
+
+def test_giga_kernel_kvdp_matches_the_giga_kernel():
+    """KV data parallel attention in the giga kernel (2 attention layers: the KVDP collectives' fixed buffer names
+    must not collide) vs the row-group attention: the same math per (row, q head), so y and the caches are expected
+    equal or within rounding of a changed summation order (printed)."""
+    if WORLD != N or WORLD // G != 2 * _GkKvdp.KV:
+        pytest.skip(f"needs one row per rank and row groups of 2 kv heads x 16 q heads (N {N}, world {WORLD})")
+    x, st, dn, at = _stacks()
+    _, w_out0 = tdn._dn_tensors()
+    _, w_o0 = tat._attn_tensors()
+    w_out0 = w_out0 / WORLD
+    dn_w_outs = [torch.stack([w_out0 * (1.0 + r / WORLD), w_out0 * (1.0 - r / (2 * WORLD))]) for r in range(WORLD)]
+    at_os = [torch.stack([(w_o0.float() * (1.0 + r / WORLD) / G).to(torch.bfloat16),
+                          (w_o0.float() * (1.0 - r / (2 * WORLD)) / G).to(torch.bfloat16)]) for r in range(WORLD)]
+    group = [torch.tensor([[r // (WORLD // G)]], dtype=torch.int32) for r in range(WORLD)]
+    local_ids = [(torch.arange(tar.E_L, dtype=torch.float32) + r * tar.E_L).reshape(1, tar.E_L) for r in range(WORLD)]
+    rows = [torch.tensor([[r]], dtype=torch.int32) for r in range(WORLD)]
+    ranks = [torch.tensor([r], dtype=torch.int32) for r in range(WORLD)]
+    outs = tdn._run(partial(_load_kvdp, st, dn, at),
+                    [(x, local_ids[r], dn_w_outs[r], at_os[r], group[r], rows[r], ranks[r]) for r in range(WORLD)])
+    names = ["y"] + [f"{k}{i}" for k in ("conv", "rec", "k", "v") for i in range(2)]
+    # before the first attention output is used (layer 0's DeltaNet states, layer 1's K/V write): bit-identical; y and
+    # the later states follow the attention output
+    exact = ("conv0", "rec0", "k0", "v0")
+    worst = {}
+    for r, o in enumerate(outs):
+        for i, name in enumerate(names):
+            ref, kv = o[2 * i].float(), o[2 * i + 1].float()
+            rel = ((kv - ref).pow(2).mean().sqrt() / ref.pow(2).mean().sqrt().clamp(min=1e-30)).item()
+            worst[name] = max(worst.get(name, 0.0), rel)
+            if r == 0:
+                same = (o[2 * i] == o[2 * i + 1]).float().mean().item()
+                print(f"rank 0 {name}: identical {same * 100:.2f}%, rel rms {rel:.2e}")
+            if name in exact:
+                assert torch.equal(o[2 * i], o[2 * i + 1]), f"rank {r}: the KVDP giga kernel's {name} differs"
+    print("KVDP vs row groups, worst rel rms over the ranks: " + ", ".join(f"{k} {v:.2e}" for k, v in worst.items()))
+    assert max(worst.values()) < 2e-2
+    assert all(torch.equal(o[1], outs[0][1]) for o in outs), "the ranks' KVDP outputs differ"

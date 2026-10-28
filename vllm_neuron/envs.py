@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
@@ -635,6 +636,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sequences and G - 1 of them being masked out. The KV cache writes are unchanged. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT")) is True
+    ),
+    # Qwen3.5 giga-kernel decode attention with KV data parallelism inside each row group: the ranks of a group that
+    # share a kv head exchange their q heads (all_to_all), each runs the attention of its slice of the group's rows with
+    # all those q heads, and the outputs go back (nkilib attention_block_tkg KVDP). The same math per (row, q head) with
+    # 1 / 16 of the prior K/V loads and K transposes per rank. Decode only; off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP")) is True
     ),
     # Qwen3.5 DeltaNet prefill with the GDN prefill kernel: the causal conv, SiLU, padding mask, q/k l2norm, gates and
     # the kernel's input layout as one NKI kernel on the in_proj output (gdn_prefill_prologue_kernel) instead of ~550 us

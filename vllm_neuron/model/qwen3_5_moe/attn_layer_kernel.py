@@ -30,6 +30,7 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 from nkilib.experimental.transformer.attention_block_tkg import attention_block_tkg
+from nkilib.experimental.transformer.attention_block_tkg_sharding import KVDPCollectiveMode
 from nkilib.core.utils.common_types import QuantizationType
 
 from .deltanet_decode import ACT, DGE
@@ -73,7 +74,9 @@ def _project(srcT, w_sb, c0, cw, n):
 def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g,
                              bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids, wg, sg, wd,
                              sd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None,
-                             ar_bf16=False):
+                             ar_bf16=False, kv_mesh=None, kvdp_rank=None, bt_kv=None, mask_kv=None, kv_a2a=False):
+    # kv_mesh (rank tuples of the KVDP groups), kvdp_rank / bt_kv / mask_kv, kv_a2a: KV data parallelism
+    # (attn_mixer_rows kvdp)
     if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the attention layers)
         in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g = (
             t[li] for t in (in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g))
@@ -81,16 +84,18 @@ def qwen35_attn_layer_kernel(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_
     moe_fn = mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k)
     return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
                        mask_g, k_cache, v_cache, slots, g, moe_fn, wg.shape[0], tp_mesh, softmax_scale,
-                       nl.bfloat16 if ar_bf16 else nl.float32)
+                       nl.bfloat16 if ar_bf16 else nl.float32,
+                       None if kv_mesh is None else (kv_mesh, kvdp_rank, bt_kv, mask_kv, kv_a2a))
 
 
 @nki.jit
 def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g,
                                   sin_k_g, bt_g, mask_g, k_cache, v_cache, slots, g, post_gamma3, router_w, local_ids,
                                   wgu, wd, sh_gu, sh_d, sh_g, tp_mesh, softmax_scale, top_k=10, li=None, lt=None,
-                                  ar_bf16=False):
+                                  ar_bf16=False, kv_mesh=None, kvdp_rank=None, bt_kv=None, mask_kv=None, kv_a2a=False):
     """qwen35_attn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
-    wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
+    wd [E_L, I, H] bf16 are the local experts' weights in the model layout. kv_mesh, kvdp_rank / bt_kv / mask_kv,
+    kv_a2a: KV data parallelism, as qwen35_attn_layer_kernel."""
     from .bf16_moe_block import bf16_moe_fn
 
     if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the attention layers)
@@ -102,13 +107,15 @@ def qwen35_attn_layer_kernel_bf16(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
                        mask_g, k_cache, v_cache, slots, g, moe_fn, wgu.shape[0], tp_mesh, softmax_scale,
-                       nl.bfloat16 if ar_bf16 else nl.float32)
+                       nl.bfloat16 if ar_bf16 else nl.float32,
+                       None if kv_mesh is None else (kv_mesh, kvdp_rank, bt_kv, mask_kv, kv_a2a))
 
 
 def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g, mask_g,
-                k_cache, v_cache, slots, g, moe_fn, n_local_experts, tp_mesh, softmax_scale, ar_dtype=nl.float32):
-    """The attention decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step and ar_dtype
-    the dtype of the two all-reduces (see decode_layer_tail)."""
+                k_cache, v_cache, slots, g, moe_fn, n_local_experts, tp_mesh, softmax_scale, ar_dtype=nl.float32,
+                kvdp=None):
+    """The attention decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step, ar_dtype
+    the dtype of the two all-reduces (see decode_layer_tail) and kvdp the KV data parallelism (attn_mixer_rows)."""
     N, H = x.shape
     R = bt_g.shape[0]
     G = N // R
@@ -132,25 +139,32 @@ def _attn_layer(x, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, si
     xb = nl.ndarray((N, H), dtype=bf16, buffer=nl.sbuf)
     nisa.dma_copy(dst=xb, src=x, dge_mode=DGE)
     yb = attn_layer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
-                         mask_g, kc3, vc3, slots, g, moe_fn, n_local_experts, rg_tp, softmax_scale, ar_dtype)
+                         mask_g, kc3, vc3, slots, g, moe_fn, n_local_experts, rg_tp, softmax_scale, ar_dtype, kvdp)
     nisa.dma_copy(dst=y, src=yb, dge_mode=DGE)
     return y, k_cache, v_cache
 
 
 def attn_layer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
-                    mask_g, kc3, vc3, slots, g, moe_fn, n_local_experts, rg_tp, softmax_scale, ar_dtype=nl.float32):
+                    mask_g, kc3, vc3, slots, g, moe_fn, n_local_experts, rg_tp, softmax_scale, ar_dtype=nl.float32,
+                    kvdp=None):
     """_attn_layer on rows in SBUF: xb [N, H] bf16 (the layer input) in SBUF, kc3 / vc3 the caches as [nb, blk, D]
     (kernel-side views of the caller's tensors), returns the layer output [N, H] bf16 in SBUF."""
     mix = attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g,
-                          bt_g, mask_g, kc3, vc3, slots, g, softmax_scale, ar_dtype)
+                          bt_g, mask_g, kc3, vc3, slots, g, softmax_scale, ar_dtype, kvdp=kvdp)
     return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
 
 
 def attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_hf, sin_hf, cos_k_g, sin_k_g, bt_g,
-                    mask_g, kc3, vc3, slots, g, softmax_scale, ar_dtype=nl.float32, hn_hbm=None):
+                    mask_g, kc3, vc3, slots, g, softmax_scale, ar_dtype=nl.float32, hn_hbm=None, kvdp=None):
     """The attention mixer of attn_layer_rows (input norm, attention on the row group, K/V cache write): returns this
     rank's mixer partial [N, H] ar_dtype in private_hbm. With hn_hbm [N, H] bf16 (HBM: the normed rows, e.g. the giga
-    kernel's all-gathered ones) xb and in_gamma3 are unused: no norm here."""
+    kernel's all-gathered ones) xb and in_gamma3 are unused: no norm here.
+    kvdp = (mesh, kvdp_rank, bt_kv, mask_kv, a2a): KV data parallelism inside the row group (attention_block_tkg
+    KVDP). The K ranks of a group that share a kv head (mesh: their rank tuples) exchange their q heads, each runs the
+    attention of R / K rows x K q heads (kvdp_rank [1] uint32: its position in its tuple, the rows
+    kvdp_rank * R / K .. of the group; bt_kv [R / K, nblk] int32 and mask_kv [S_ctx, R / K, K, 1]: those rows'), and
+    the outputs go back, so each rank still gets its q head for the group's R rows. The same math per (row, q head),
+    with 1 / K of the prior K / V loads and K transposes per rank. a2a: all_to_all (else all_gather + slice)."""
     N, H = (xb if hn_hbm is None else hn_hbm).shape
     R = bt_g.shape[0]
     G = N // R
@@ -187,6 +201,12 @@ def attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
         pattern=[[H, R], [1, H]], offset=0, scalar_offset=g_sb, indirect_dim=0), dge_mode=HWDGE)
 
     # ---- attention on the group's rows (prior K/V from the caches; the active token's K/V from its projection) ----
+    bt_a, mask_a, kv_args = bt_g, mask_g, {}
+    if kvdp is not None:  # the attention runs on this rank's R / K rows (its KVDP slice) with K q heads
+        kv_mesh, kv_rank, bt_a, mask_a, a2a = kvdp
+        kv_args = dict(KVDP=len(kv_mesh[0]), KVDP_replica_group=ncc.ReplicaGroup([list(c) for c in kv_mesh]),
+                       KVDP_rank=kv_rank, KVDP_collective_mode=KVDPCollectiveMode.ALL_TO_ALL if a2a else
+                       KVDPCollectiveMode.ALL_GATHER_SLICE)
     attn, _, _ = attention_block_tkg(
         X=x_g, X_hidden_dim_actual=None, rmsnorm_X_enabled=False, rmsnorm_X_eps=None, rmsnorm_X_gamma=None,
         W_qkv=w_qkv, bias_qkv=None, quantization_type_qkv=QuantizationType.NONE, weight_dequant_scale_qkv=None,
@@ -194,10 +214,10 @@ def attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
         rmsnorm_QK_pre_rope_W_Q=qn_w1, rmsnorm_QK_pre_rope_W_K=kn_w1, cos=cos_k_g, sin=sin_k_g,
         rope_contiguous_layout=True, rmsnorm_QK_post_rope_enabled=False, rmsnorm_QK_post_rope_eps=0.0,
         rmsnorm_QK_post_rope_W_Q=None, rmsnorm_QK_post_rope_W_K=None, K_cache_transposed=False,
-        active_blocks_table=bt_g, K_cache=kc3, V_cache=vc3, attention_mask=mask_g, sink=None,
+        active_blocks_table=bt_a, K_cache=kc3, V_cache=vc3, attention_mask=mask_a, sink=None,
         update_cache=False, kv_cache_update_idx=None, W_out=None, bias_out=None,
         quantization_type_out=QuantizationType.NONE, weight_dequant_scale_out=None, input_dequant_scale_out=None,
-        transposed_out=False, out_in_sb=False, softmax_scale=softmax_scale)
+        transposed_out=False, out_in_sb=False, softmax_scale=softmax_scale, **kv_args)
 
     # ---- K/V of all rows for the cache write (as forward_decode): bf16 projection, k_norm, partial RoPE ----
     hT = _rows_transposed(hn, N)

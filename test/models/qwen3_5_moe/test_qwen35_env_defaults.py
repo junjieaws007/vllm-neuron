@@ -92,3 +92,14 @@ def test_gdn_prefill_min_t_follows_the_checkpoint(monkeypatch, value, bf16, mxfp
     assert mb.gdn_prefill_min_t() == bf16
     monkeypatch.setattr(mb, "_BF16_CHECKPOINT", False)
     assert mb.gdn_prefill_min_t() == mxfp4
+
+
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_attn_kvdp_is_off_unless_set(monkeypatch, value, expected):
+    """VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP (the giga kernel's KV data parallel decode attention) is opt-in."""
+    name = "VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert getattr(envs, name) is expected

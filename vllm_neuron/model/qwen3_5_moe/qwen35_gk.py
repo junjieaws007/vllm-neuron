@@ -18,7 +18,9 @@ Inputs:
   at_qn1, at_kn1, at_kn over the attention layers);
   per step: local_ids [1, E_L] fp32, dn_slots [N, 1] int32 (the DeltaNet state slots, out of range for pad rows), and
   for the attention layers cos_hf / sin_hf [N, RD], cos_k / sin_k / bt_g / mask (the row group's), kv_slots [N, 1]
-  int32, g [1, 1] int32 (the row group), as qwen35_attn_layer_kernel takes them;
+  int32, g [1, 1] int32 (the row group), as qwen35_attn_layer_kernel takes them; with kv_mesh (KV data parallel
+  attention, attn_layer_kernel.attn_mixer_rows kvdp) also kvdp_rank [1] uint32, bt_kv / mask_kv (the rank's KVDP slice
+  of the group's rows);
   conv_<i> / rec_<i> (DeltaNet layer i), k_<j> / v_<j> (attention layer j): the caches;
   bf16 only: wgu_<l> [E_L, H, 2I] / wd_<l> [E_L, I, H] bf16, layer l's local routed experts.
 Outputs: y [N, H] bf16 (the last layer's output, before the final norm), then every cache in slot order.
@@ -51,6 +53,7 @@ BF16_ALL_KEYS = ("in_g3", "post_g3", "router_w", "sh_gu", "sh_d", "sh_g")  # the
 DN_KEYS = ("dn_w_in", "dn_conv_w", "dn_gate_params", "dn_norm_w", "dn_w_out")
 AT_KEYS = ("at_qkv", "at_gate", "at_o", "at_qn1", "at_kn1", "at_kn")
 STEP_KEYS = ("local_ids", "dn_slots", "cos_hf", "sin_hf", "cos_k", "sin_k", "bt_g", "mask", "kv_slots", "g")
+KVDP_KEYS = ("kvdp_rank", "bt_kv", "mask_kv")  # per-step inputs of the KV data parallel attention (keyword, optional)
 _KERNELS = {}
 
 
@@ -79,13 +82,20 @@ def _op_name_scope(prefix):
         ctx_cls.setup_loc = orig
 
 
+def _kvdp(step, kv_mesh, kv_a2a):
+    """The kvdp argument of attn_mixer_rows (None: row-group attention)."""
+    if kv_mesh is None:
+        return None
+    return (kv_mesh, step["kvdp_rank"], step["bt_kv"], step["mask_kv"], kv_a2a)
+
+
 def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh, softmax_scale, top_k,
-             ar_bf16, sp=False, sp_row=None):
+             ar_bf16, sp=False, sp_row=None, kv_mesh=None, kv_a2a=True):
     """experts: None (MXFP4: the routed experts are rows of the wg / sg / wd / sd stacks) or the bf16 routed experts,
     one (wgu, wd) per layer."""
     if sp:  # sp == "exact": the row norms bit-identical to sp=False (rms_norm_shard exact=True; for tests)
         return _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh,
-                           softmax_scale, top_k, ar_bf16, sp_row, exact=sp == "exact")
+                           softmax_scale, top_k, ar_bf16, sp_row, exact=sp == "exact", kvdp=_kvdp(step, kv_mesh, kv_a2a))
     N, H = x.shape
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
     ar_dtype = nl.bfloat16 if ar_bf16 else nl.float32
@@ -113,7 +123,8 @@ def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_me
                 xb = attn_layer_rows(xb, w["in_g3"][li], w["at_qkv"][t], w["at_gate"][t], w["at_o"][t],
                                      w["at_qn1"][t], w["at_kn1"][t], w["at_kn"][t], step["cos_hf"], step["sin_hf"],
                                      step["cos_k"], step["sin_k"], step["bt_g"], step["mask"], kcache, vcache,
-                                     step["kv_slots"], step["g"], moe_fn, n_local, rg_tp, softmax_scale, ar_dtype)
+                                     step["kv_slots"], step["g"], moe_fn, n_local, rg_tp, softmax_scale, ar_dtype,
+                                     kvdp=_kvdp(step, kv_mesh, kv_a2a))
                 i_at += 1
     y = nl.ndarray((N, H), dtype=nl.bfloat16, buffer=nl.shared_hbm)
     nisa.dma_copy(dst=y, src=xb, dge_mode=DGE)
@@ -206,7 +217,7 @@ def _sp_tail(x_sh, mix, moe_fn, post_gamma3, rg, n_local, exact, bf16_moe=False)
 
 
 def _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh, softmax_scale, top_k,
-                ar_bf16, sp_row, exact=False):
+                ar_bf16, sp_row, exact=False, kvdp=None):
     N, H = x.shape
     assert nl.num_programs(0) == 1 and len(tp_mesh) == 1 and N == len(tp_mesh[0]) and H % 128 == 0, \
         "sequence-parallel residual: LNC1, one TP group, one row per rank"
@@ -242,7 +253,7 @@ def _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp
                 mix = attn_mixer_rows(None, None, w["at_qkv"][t], w["at_gate"][t], w["at_o"][t], w["at_qn1"][t],
                                       w["at_kn1"][t], w["at_kn"][t], step["cos_hf"], step["sin_hf"], step["cos_k"],
                                       step["sin_k"], step["bt_g"], step["mask"], kcache, vcache, step["kv_slots"],
-                                      step["g"], softmax_scale, ar_dtype, hn_hbm=hn_hbm)
+                                      step["g"], softmax_scale, ar_dtype, hn_hbm=hn_hbm, kvdp=kvdp)
                 i_at += 1
             x_sh = _sp_tail(x_sh, mix, moe_fn, w["post_g3"][li], rg_tp, n_local, exact, experts is not None)
     row = nl.ndarray((1, H), dtype=nl.bfloat16, buffer=nl.private_hbm)
@@ -263,7 +274,8 @@ def make_qwen35_decode_gk(layer_types, bf16=False):
     """The @nki.jit giga kernel for a layer pattern (a tuple of "dn" / "attn", one per decoder layer), with one keyword
     slot per cache (cached per pattern). Call it as qwen35_decode_gk(x, **gk_stacks, **step, **caches, dv_full=...,
     tp_mesh=..., v_mesh=..., softmax_scale=..., top_k=..., ar_bf16=...). bf16: the bf16 MoE block, with the routed
-    experts of layer l in the slots wgu_<l> / wd_<l>. Add sp=True, sp_row=... for the sequence-parallel residual."""
+    experts of layer l in the slots wgu_<l> / wd_<l>. Add sp=True, sp_row=... for the sequence-parallel residual and
+    kv_mesh=... (the KVDP rank tuples), kv_a2a for the KV data parallel attention."""
     layer_types = tuple(layer_types)
     if (layer_types, bf16) in _KERNELS:
         return _KERNELS[(layer_types, bf16)]
@@ -276,15 +288,17 @@ def make_qwen35_decode_gk(layer_types, bf16=False):
     ek = [f"{k}_{li}" for li in range(len(layer_types)) for k in ("wgu", "wd")] if bf16 else []
     wkeys = gk_all_keys(bf16) + (DN_KEYS if n_dn else ()) + (AT_KEYS if n_at else ())
     params = ["x", *wkeys, *STEP_KEYS, *conv, *rec, *kk, *vv, *ek]
+    step_keys = STEP_KEYS + KVDP_KEYS
     experts = "[" + ", ".join(f"({ek[2 * li]}, {ek[2 * li + 1]})" for li in range(len(layer_types))) + "]" if bf16 \
         else "None"
     src = (
         f"def qwen35_decode_gk({', '.join(params)}, sp_row=None, dv_full=None, tp_mesh=None, v_mesh=None, "
-        f"softmax_scale=1.0, top_k=10, ar_bf16=False, sp=False):\n"
+        f"softmax_scale=1.0, top_k=10, ar_bf16=False, sp=False, kv_mesh=None, kv_a2a=True, "
+        f"{', '.join(f'{k}=None' for k in KVDP_KEYS)}):\n"
         f"    return _gk_body(LAYER_TYPES, x, dict({', '.join(f'{k}={k}' for k in wkeys)}), "
-        f"dict({', '.join(f'{k}={k}' for k in STEP_KEYS)}), [{', '.join(conv)}], [{', '.join(rec)}], "
+        f"dict({', '.join(f'{k}={k}' for k in step_keys)}), [{', '.join(conv)}], [{', '.join(rec)}], "
         f"[{', '.join(kk)}], [{', '.join(vv)}], {experts}, dv_full, tp_mesh, v_mesh, softmax_scale, top_k, ar_bf16, "
-        f"sp, sp_row)\n"
+        f"sp, sp_row, kv_mesh, kv_a2a)\n"
     )
     fname = f"<qwen35_decode_gk {len(layer_types)}L{' bf16' if bf16 else ''} {abs(hash(layer_types)):x}>"
     linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)  # source for tracebacks / inspect

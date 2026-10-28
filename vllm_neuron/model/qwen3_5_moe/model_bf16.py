@@ -2496,9 +2496,30 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         n_rows = at.k_cache.shape[0] * at.k_cache.shape[-2]
         slots = meta["slot_mapping"][:N].to(torch.long)
         slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_rows)).to(torch.int32).reshape(N, 1)
-        return dict(cos_hf=cos_hf, sin_hf=sin_hf, cos_k=cos_k, sin_k=sin_k, bt_g=group_rows(block_table), mask=mask,
-                    kv_slots=slots_k, g=g_i32, local_ids=self._local_expert_ids(rank, x.device),
-                    tp_mesh=tuple(tuple(c) for c in resolve_full_mesh(at.tp_group)))
+        tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(at.tp_group))
+        out = dict(cos_hf=cos_hf, sin_hf=sin_hf, cos_k=cos_k, sin_k=sin_k, bt_g=group_rows(block_table), mask=mask,
+                   kv_slots=slots_k, g=g_i32, local_ids=self._local_expert_ids(rank, x.device), tp_mesh=tp_mesh)
+        K = at.num_kv_replicas
+        if (envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP and K > 1 and R % K == 0 and len(tp_mesh) == 1
+                and at.num_attention_heads_per_rank == 1 and at.num_key_value_heads_per_rank == 1):
+            # KV data parallelism (attn_mixer_rows kvdp): rank r holds q head r % attn_tp_size and kv head
+            # (r % attn_tp_size) // K, so the K ranks sharing a kv head in a row group are consecutive. Rank r runs
+            # the attention of rows kr * R / K .. of its group (kr = r % K) with their K q heads.
+            B_a = R // K
+            kr = rank.reshape(-1)[:1].to(torch.int64) % K
+            sub_i32 = (at._row_group(rank) * K + kr).to(torch.int32).reshape(1, 1)
+
+            def kvdp_rows(t):  # rows [(g K + kr) B_a, ...) of t
+                rest = t.shape[1:]
+                return wrap_nki(row_block_kernel)[1](t.reshape(G * K, B_a, -1), sub_i32).reshape(B_a, *rest)
+
+            pos_kv = kvdp_rows(positions.reshape(N, 1)).reshape(1, B_a)
+            out.update(
+                kvdp_rank=kr.to(torch.uint32).reshape(1), bt_kv=kvdp_rows(block_table),
+                mask_kv=NF.gen_attention_decode_mask(pos_ids=pos_kv.to(torch.float32), bs=B_a, q_head=K, s_active=1,
+                                                     s_prior=S_ctx, start_pos=None, block_len=block_size),
+                kv_mesh=tuple(tp_mesh[0][i:i + K] for i in range(0, len(tp_mesh[0]), K)))
+        return out
 
     def _local_expert_ids(self, rank: torch.Tensor, device) -> torch.Tensor:
         """[1, E_L] fp32: this rank's expert ids (a tensor: all ranks share one graph)."""
@@ -2686,7 +2707,7 @@ class Qwen3_5MoeModel(nn.Module):
         tensor and one KV cache group for all layers); returns None otherwise and the per-layer path runs."""
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
-        from .qwen35_gk import AT_KEYS, DN_KEYS, STEP_KEYS, gk_all_keys
+        from .qwen35_gk import AT_KEYS, DN_KEYS, KVDP_KEYS, STEP_KEYS, gk_all_keys
 
         if self._gk_kernel is None:
             return None
@@ -2729,6 +2750,8 @@ class Qwen3_5MoeModel(nn.Module):
             st = at[0]._attn_step_inputs(x, positions, position_embeddings, attn_metadata, rank)
             step.update({k: st[k] for k in STEP_KEYS if k in st})
             kw.update(tp_mesh=st["tp_mesh"], softmax_scale=at[0].self_attn.scaling)
+            if "kv_mesh" in st:  # VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP
+                kw.update(kv_mesh=st["kv_mesh"], **{k: st[k] for k in KVDP_KEYS})
         dummy = torch.zeros(1, 1, dtype=torch.int32, device=x.device)
         step = {k: step.get(k, dummy) for k in STEP_KEYS}
         mesh = kw["tp_mesh"]
