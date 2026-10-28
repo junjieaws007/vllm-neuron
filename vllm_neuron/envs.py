@@ -101,7 +101,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -639,9 +639,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.5 sequence-parallel prefill (VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP): the shared expert runs on each TP rank's
     # own T / TP rows with a full (unsharded) copy of its weights, before the normed rows are all-gathered, and is added
     # after the MoE reduce-scatter (HF's routed + shared in bf16), instead of every rank running all T rows over its
-    # 1 / TP of the intermediate. Costs the full shared-expert weights on every rank (24 MiB per layer). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP")) is True
+    # 1 / TP of the intermediate. Costs the full shared-expert weights on every rank (24 MiB per layer).
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP")
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs

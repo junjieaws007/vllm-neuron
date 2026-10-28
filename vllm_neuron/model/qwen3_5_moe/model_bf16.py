@@ -251,7 +251,8 @@ def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
     return (not mxfp4) if value is None else value
 
 
-# The checkpoint of the Qwen3.5 model being built (set by Qwen3_5MoeModel.__init__): unset switches of the trn2 bf16 stack
+# The checkpoint of the Qwen3.5 model being built (set first thing in Qwen3_5MoeModel.__init__, from
+# config.neuron_config.quantization): unset switches of the trn2 bf16 stack
 # (bf16_switch) are on for the bf16 checkpoint and off for MXFP4 W4A4.
 _BF16_CHECKPOINT = False
 
@@ -267,7 +268,7 @@ def gdn_prefill_min_t() -> int:
 def bf16_switch(value: bool | None) -> bool:
     """A switch of the trn2 bf16 stack (decode: the giga kernel, its sequence-parallel residual, bf16 layer all-reduces;
     prefill: the GDN kernel, bf16 all-reduces and matmuls, the norm kernel, router sharding, the fused MoE all-reduce,
-    sequence-parallel prefill): an explicit value wins; unset (None) means on for the bf16 checkpoint (accuracy-neutral in
+    sequence-parallel prefill, the data-parallel shared expert): an explicit value wins; unset (None) means on for the bf16 checkpoint (accuracy-neutral in
     the GPU teacher-forced score) and off for MXFP4 W4A4 (trn3 has its own defaults)."""
     return _BF16_CHECKPOINT if value is None else value
 
@@ -1607,7 +1608,8 @@ class Qwen3_5MoeExperts(nn.Module):
 
         # Full (unsharded) shared expert for sequence-parallel prefill (VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP):
         # each rank runs it on its own T / TP rows (_shared_expert_dp). Decode keeps the TP-sharded copy above.
-        self.shared_dp = bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP and self.tp_group.world_size > 1)
+        self.shared_dp = bool(bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP)
+                              and self.tp_group.world_size > 1)
         if self.shared_dp:
             i_full = config.shared_expert_intermediate_size
             self.shared_gate_up_full_weight = nn.Parameter(
@@ -2510,6 +2512,9 @@ class Qwen3_5MoeModel(nn.Module):
     def __init__(self, config: Qwen3_5MoeConfig):
         super().__init__()
         self.config = config
+        # The checkpoint of this model, before the layers are built (bf16_switch reads it in their __init__ too)
+        global _BF16_CHECKPOINT
+        _BF16_CHECKPOINT = getattr(getattr(config, "neuron_config", None), "quantization", None) != "mxfp4_w4a4"
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -2527,8 +2532,6 @@ class Qwen3_5MoeModel(nn.Module):
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
-        global _BF16_CHECKPOINT
-        _BF16_CHECKPOINT = getattr(self.layers[0].mlp.experts, "quantization", "bf16") != "mxfp4_w4a4"
 
         self.norm = Qwen3_5MoeRMSNorm(
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
