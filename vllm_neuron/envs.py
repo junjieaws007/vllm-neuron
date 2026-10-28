@@ -96,6 +96,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -591,6 +592,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shared expert gate folded into gate_up) instead of fp32 matmuls. Outputs change at bf16 rounding. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM")) is True
+    ),
+    # Qwen3.5 MoE prefill (at least 4096 tokens, a multiple of the TP size): each TP rank routes its own T/TP rows and
+    # the affinities are all-gathered, instead of every rank routing all T rows. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP")) is True
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs

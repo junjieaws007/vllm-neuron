@@ -92,6 +92,7 @@ from vllm_neuron.parallel.neuron_parallel_state import (
     get_neuron_ep_degree,
     get_neuron_ep_rank,
     get_neuron_ep_tp_group,
+    shard_select,
 )
 
 from .config import Qwen3_5MoeConfig
@@ -253,6 +254,11 @@ def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
 def _prefill_rows(t: torch.Tensor) -> bool:
     """t holds more than 128 token rows (a prefill; decode batches have at most 128)."""
     return t.numel() // t.shape[-1] > 128
+
+
+# Prefill router sharding pays from here: trn3 TP128, 60L: b128 4 x 2048-token steps TTFT 47.1 -> 42.4 s, but a
+# 2176-token b1 prefill 474 -> 484 ms (17 rows per rank: the affinity all-gathers cost more than the routing saves).
+ROUTER_SP_MIN_ROWS = 4096
 
 
 def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
@@ -1830,6 +1836,29 @@ class Qwen3_5MoeExperts(nn.Module):
             return self.moe_group.all_reduce(routed_out_squeezed.float() + shared_output).to(routed_out_squeezed.dtype)
         return routed_out_squeezed + shared_output
 
+    def _prefill_router(self, normed: torch.Tensor) -> torch.Tensor:
+        """Routing affinities [T, E] of the prefill MoE. Under VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP, with at
+        least ROUTER_SP_MIN_ROWS tokens and T a multiple of the TP size, each TP rank routes its own T/TP rows (every
+        rank holds all T rows of normed) and the affinities are all-gathered in rank order. The router is per-row math,
+        so these are the affinities of routing all rows on every rank."""
+        w = self.tp_group.world_size
+        rows = normed
+        sp = (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP and w > 1 and normed.shape[0] >= ROUTER_SP_MIN_ROWS
+              and normed.shape[0] % w == 0)
+        if sp:
+            rows = shard_select(normed, 0, self.tp_group)  # the group's stamped rank tensor: one SPMD graph
+        affinities = NF.router(
+            hidden_states=rows,
+            router_weights=self.router_weight,
+            top_k=self.num_experts_per_token,
+            activation="softmax",
+            computation_dtype=torch.bfloat16,
+            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
+        )
+        if sp:
+            affinities = self.tp_group.all_gather(affinities, dim=0)
+        return affinities
+
     def forward_prefill(
         self,
         hidden_states: torch.Tensor,
@@ -1845,15 +1874,18 @@ class Qwen3_5MoeExperts(nn.Module):
 
         # Routed experts
         _want_router_dbg = getattr(self, "_router_logits_debug", None) is not None
-        _router_out = NF.router(
-            hidden_states=hidden_states,
-            router_weights=self.router_weight,
-            top_k=self.num_experts_per_token,
-            activation="softmax",
-            return_logits=_want_router_dbg,
-            computation_dtype=torch.bfloat16,
-            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
-        )
+        if _want_router_dbg:
+            _router_out = NF.router(
+                hidden_states=hidden_states,
+                router_weights=self.router_weight,
+                top_k=self.num_experts_per_token,
+                activation="softmax",
+                return_logits=True,
+                computation_dtype=torch.bfloat16,
+                router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
+            )
+        else:
+            _router_out = self._prefill_router(hidden_states)
         if _want_router_dbg:
             expert_affinities, _router_logits = _router_out
             self._router_logits_debug.copy_(_router_logits.to(self._router_logits_debug.dtype))
