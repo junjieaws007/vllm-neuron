@@ -95,6 +95,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
     # to disable sequence-parallel decode entirely (kill switch): the a2a
@@ -585,6 +586,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel (prefill_norm_kernel.py) instead of XLA ops (at most one bf16 ulp apart). Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL")) is True
+    ),
+    # Qwen3.5 prefill (more than 128 tokens): the DeltaNet out_proj and the shared expert as HF's bf16 matmuls (the
+    # shared expert gate folded into gate_up) instead of fp32 matmuls. Outputs change at bf16 rounding. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM")) is True
     ),
     # Skip dynamo guard evaluation on model forwards once the worker's warm-up has compiled every graph
     # (torch.compiler.set_stance(..., skip_guard_eval_unsafe=True)): only the guards that tell the compiled graphs

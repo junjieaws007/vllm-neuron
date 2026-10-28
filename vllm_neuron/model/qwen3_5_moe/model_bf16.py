@@ -263,6 +263,12 @@ def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
     return t
 
 
+def prefill_bf16_mm(t: torch.Tensor) -> bool:
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM for a prefill-size input t (more than 128 tokens): the DeltaNet
+    out_proj and the shared expert run as bf16 matmuls, as the HF modules do, instead of fp32 matmuls."""
+    return envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM and _prefill_rows(t)
+
+
 def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """norm(x) (a Qwen3_5MoeRMSNorm). Under VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL, a bf16 x of more than 128
     rows runs the same norm as the NKI kernel rms_norm_prefill_kernel (it sums the squares in another order: at most one
@@ -525,7 +531,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         return p[..., :c0], p[..., c0:c1], p[..., c1:c2], p[..., c2:]
 
     def _out_proj(self, o: torch.Tensor) -> torch.Tensor:
-        """out_proj(o) on fp32(o): this rank's fp32 partial of the output."""
+        """out_proj(o) on fp32(o): this rank's fp32 partial of the output. A prefill-size o under
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: HF's bf16 out_proj (w_out holds the bf16 checkpoint values), whose
+        bf16 partial is returned in fp32."""
+        if prefill_bf16_mm(o):
+            return torch.matmul(o.to(torch.bfloat16), self.w_out.to(torch.bfloat16)).float()
         return torch.matmul(o.float(), self.w_out)
 
     def load_fused_params(self, model_path: str, weight_map: dict, ckpt_prefix: str, rank: int) -> dict:
@@ -1683,21 +1693,39 @@ class Qwen3_5MoeExperts(nn.Module):
         before one all-reduce.
         """
         # gate_up: [T, H] @ [H, I*2/TP] -> [T, I*2/TP]
-        gate_up = hidden_states.float() @ self.shared_gate_up_proj_weight.float()
         i_size = self.shared_intermediate_size_per_rank
-        gate = gate_up[..., :i_size]
-        up = gate_up[..., i_size:]
-        activated = torch.nn.functional.silu(gate) * up
-        # down: [T, I/TP] @ [I/TP, H] -> [T, H]
-        output = activated @ self.shared_down_proj_weight.float()
+        expert_gate = None
+        if prefill_bf16_mm(hidden_states):
+            # HF's Qwen3_5MoeMLP in bf16: down_proj(act_fn(gate_proj(x)) * up_proj(x)); this rank's partial in fp32.
+            # shared_expert_gate's [H, 1] column rides on the gate_up matmul (one matmul over x instead of two; the
+            # separate [H -> 1] Linear transposed the whole activation). Same bf16 logit as HF's bf16 Linear.
+            bf = torch.bfloat16
+            w = torch.cat([self.shared_gate_up_proj_weight.to(bf), self.shared_expert_gate.weight.t().to(bf)], dim=1)
+            gate_up = hidden_states.to(bf) @ w
+            gate = gate_up[..., :i_size]
+            up = gate_up[..., i_size:2 * i_size]
+            expert_gate = torch.sigmoid(gate_up[..., 2 * i_size:])
+            activated = torch.nn.functional.silu(gate) * up
+            output = (activated @ self.shared_down_proj_weight.to(bf)).float()
+        else:
+            gate_up = hidden_states.float() @ self.shared_gate_up_proj_weight.float()
+            gate = gate_up[..., :i_size]
+            up = gate_up[..., i_size:]
+            activated = torch.nn.functional.silu(gate) * up
+            # down: [T, I/TP] @ [I/TP, H] -> [T, H]
+            output = activated @ self.shared_down_proj_weight.float()
         if not reduce:
-            return torch.sigmoid(self.shared_expert_gate(hidden_states)).float() * output
+            if expert_gate is None:
+                expert_gate = torch.sigmoid(self.shared_expert_gate(hidden_states))
+            return expert_gate.float() * output
         # All-reduce across full TP group
         if self.tp_group.world_size > 1:
             output = self.tp_group.all_reduce(prefill_ar_input(output))
         output = output.to(hidden_states.dtype)
-        # Apply shared expert gate: sigmoid(linear(x)) * output
-        output = torch.sigmoid(self.shared_expert_gate(hidden_states)) * output
+        # Apply shared expert gate: sigmoid(linear(x)) * output (computed after the all-reduce when not folded)
+        if expert_gate is None:
+            expert_gate = torch.sigmoid(self.shared_expert_gate(hidden_states))
+        output = expert_gate * output
         return output
 
     def forward(

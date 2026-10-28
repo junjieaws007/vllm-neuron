@@ -64,7 +64,8 @@ def test_gk_sp_is_opt_in(monkeypatch, value, expected):
 @pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
 @pytest.mark.parametrize("name", ["VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL",
                                   "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16",
-                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL"])
+                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL",
+                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM"])
 def test_prefill_switches_are_opt_in(monkeypatch, name, value, expected):
     """The prefill switches (GDN kernel, bf16 all-reduces, NKI norm, bf16 matmuls) are off unless set."""
     if value is None:
