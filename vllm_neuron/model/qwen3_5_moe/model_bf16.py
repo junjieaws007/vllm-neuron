@@ -251,6 +251,19 @@ def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
     return (not mxfp4) if value is None else value
 
 
+# The checkpoint of the Qwen3.5 model being built (set by Qwen3_5MoeModel.__init__): unset switches of the trn2 bf16 stack
+# (bf16_switch) are on for the bf16 checkpoint and off for MXFP4 W4A4.
+_BF16_CHECKPOINT = False
+
+
+def bf16_switch(value: bool | None) -> bool:
+    """A switch of the trn2 bf16 stack (decode: the giga kernel, its sequence-parallel residual, bf16 layer all-reduces;
+    prefill: the GDN kernel, bf16 all-reduces and matmuls, the norm kernel, router sharding, the fused MoE all-reduce,
+    sequence-parallel prefill): an explicit value wins; unset (None) means on for the bf16 checkpoint (accuracy-neutral in
+    the GPU teacher-forced score) and off for MXFP4 W4A4 (trn3 has its own defaults)."""
+    return _BF16_CHECKPOINT if value is None else value
+
+
 def _prefill_rows(t: torch.Tensor) -> bool:
     """t holds more than 128 token rows (a prefill; decode batches have at most 128)."""
     return t.numel() // t.shape[-1] > 128
@@ -264,7 +277,7 @@ ROUTER_SP_MIN_ROWS = 4096
 def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
     """The partial a Qwen3.5 prefill all-reduce sums: rounded to bf16 under VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16
     for prefill-size inputs (more than 128 tokens), else unchanged. Decode-size inputs keep their dtype."""
-    if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16 and _prefill_rows(t):
+    if bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16) and _prefill_rows(t):
         return t.to(torch.bfloat16)
     return t
 
@@ -280,8 +293,8 @@ def prefill_sp_rows(t: torch.Tensor, world_size: int) -> bool:
     (VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and ..._MOE_FUSED_AR_PREFILL: the unfused MoE's separate routed and shared
     all-reduces would stay full-T)."""
     rows = t.numel() // t.shape[-1]
-    return (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP and world_size > 1
-            and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL
+    return (bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP) and world_size > 1
+            and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL)
             and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS and rows % world_size == 0)
 
 
@@ -296,14 +309,14 @@ def prefill_all_reduce(group, t: torch.Tensor) -> torch.Tensor:
 def prefill_bf16_mm(t: torch.Tensor) -> bool:
     """VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM for a prefill-size input t (more than 128 tokens): the DeltaNet
     out_proj and the shared expert run as bf16 matmuls, as the HF modules do, instead of fp32 matmuls."""
-    return envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM and _prefill_rows(t)
+    return bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM) and _prefill_rows(t)
 
 
 def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """norm(x) (a Qwen3_5MoeRMSNorm). Under VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL, a bf16 x of more than 128
     rows runs the same norm as the NKI kernel rms_norm_prefill_kernel (it sums the squares in another order: at most one
     bf16 ulp apart), which keeps the reduction over H off XLA's full-activation transposes."""
-    if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL and x.dtype == torch.bfloat16 and (_prefill_rows(x) or _PREFILL_SP):
+    if bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL) and x.dtype == torch.bfloat16 and (_prefill_rows(x) or _PREFILL_SP):
         from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
         from .moe_block_common import split_gamma_bf16x3
@@ -792,7 +805,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 initial_state=self.recurrent_state, output_final_state=True,
                 return_chunk0_state=True,
             )
-        elif envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL and T > 128 and not _DEBUG_DECODE:
+        elif bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL) and T > 128 and not _DEBUG_DECODE:
             # The NKI kernel has no initial state: it relies on _init_states above having zeroed self.recurrent_state
             # (it keeps the state only under DEBUG_DECODE, which takes the torch path). A prefill that continues a
             # state (chunked prefill, prefix caching) would need the kernel's seeded variant.
@@ -1868,7 +1881,7 @@ class Qwen3_5MoeExperts(nn.Module):
         so these are the affinities of routing all rows on every rank."""
         w = self.tp_group.world_size
         rows = normed
-        sp = (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP and w > 1 and normed.shape[0] >= ROUTER_SP_MIN_ROWS
+        sp = (bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP) and w > 1 and normed.shape[0] >= ROUTER_SP_MIN_ROWS
               and normed.shape[0] % w == 0)
         if sp:
             rows = shard_select(normed, 0, self.tp_group)  # the group's stamped rank tensor: one SPMD graph
@@ -1898,7 +1911,7 @@ class Qwen3_5MoeExperts(nn.Module):
             hidden_states = self.tp_group.all_gather(hidden_states.reshape(-1, hidden_states.shape[-1]), dim=0)
 
         # Shared expert: this rank's gated partial when the routed and shared all-reduces are fused
-        fused_ar = self._use_fused_moe_all_reduce() and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL
+        fused_ar = self._use_fused_moe_all_reduce() and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL)
         shared_output = self._shared_expert_forward(hidden_states, reduce=not fused_ar)
 
         # Routed experts
@@ -2267,7 +2280,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 gk["dn_conv_w"], gk["dn_gate_params"], gk["dn_norm_w"], gk["dn_w_out"], gk["post_g3"],
                 gk["router_w"], local_ids, *experts, gk["sh_gu"], gk["sh_d"], gk["sh_g"], dv_full=la.head_v_dim_full,
                 tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx,
-                ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
             return y.reshape(shape).to(hidden_states.dtype)
         A = -la.A_log.float().exp()
         gate_params = torch.stack([A[0], la.dt_bias.float()[0]]).reshape(1, 2)
@@ -2280,11 +2293,11 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
             y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
                 *dn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared, **kw,
-                ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
         else:
             y, _, _ = wrap_nki(qwen35_dn_layer_kernel_bf16)[1](
                 *dn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw,
-                ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
         return y.reshape(shape).to(hidden_states.dtype)
 
 
@@ -2418,7 +2431,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 cos_hf, sin_hf, cos_k, sin_k, bt_g, mask, k_cache, v_cache, slots_k, g_i32, gk["post_g3"],
                 gk["router_w"], local_ids, *experts, gk["sh_gu"], gk["sh_d"], gk["sh_g"], tp_mesh=tp_mesh,
                 softmax_scale=at.scaling, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx,
-                ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
             return y.reshape(shape).to(hidden_states.dtype)
         qn1 = (1.0 + at.q_layernorm.weight).view(D, 1)
         kn1 = (1.0 + at.k_layernorm.weight).view(D, 1)
@@ -2432,11 +2445,11 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
             y, _, _ = wrap_nki(qwen35_attn_layer_kernel)[1](
                 *attn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared,
-                **kw, ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+                **kw, ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
         else:
             y, _, _ = wrap_nki(qwen35_attn_layer_kernel_bf16)[1](
                 *attn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw,
-                ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
         return y.reshape(shape).to(hidden_states.dtype)
 
 
@@ -2468,6 +2481,8 @@ class Qwen3_5MoeModel(nn.Module):
                 for layer_idx in range(config.num_hidden_layers)
             ]
         )
+        global _BF16_CHECKPOINT
+        _BF16_CHECKPOINT = getattr(self.layers[0].mlp.experts, "quantization", "bf16") != "mxfp4_w4a4"
 
         self.norm = Qwen3_5MoeRMSNorm(
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
@@ -2480,7 +2495,7 @@ class Qwen3_5MoeModel(nn.Module):
             counts[layer.layer_type] = layer.type_idx + 1
         # The decode giga kernel for this layer pattern, built here (exec) and not in the traced forward
         self._gk_kernel = None
-        if envs.VLLM_NEURON_BACKEND_QWEN35_GK:
+        if bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GK):
             from .qwen35_gk import make_qwen35_decode_gk
 
             self._gk_kernel = make_qwen35_decode_gk(
@@ -2543,7 +2558,7 @@ class Qwen3_5MoeModel(nn.Module):
         ex = self.layers[0].mlp.experts
         bf16 = getattr(ex, "quantization", "bf16") != "mxfp4_w4a4"
         step = {}
-        kw = dict(top_k=ex.num_experts_per_token, ar_bf16=envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16)
+        kw = dict(top_k=ex.num_experts_per_token, ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
         if dn:
             slots_k, local_ids, tp_mesh, v_mesh = dn[0]._dn_step_inputs(x, dn_slots, rank)
             step.update(dn_slots=slots_k, local_ids=local_ids)
@@ -2555,7 +2570,7 @@ class Qwen3_5MoeModel(nn.Module):
         dummy = torch.zeros(1, 1, dtype=torch.int32, device=x.device)
         step = {k: step.get(k, dummy) for k in STEP_KEYS}
         mesh = kw["tp_mesh"]
-        if envs.VLLM_NEURON_BACKEND_QWEN35_GK_SP and len(mesh) == 1 and x.shape[0] == len(mesh[0]) \
+        if bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GK_SP) and len(mesh) == 1 and x.shape[0] == len(mesh[0]) \
                 and mesh[0] == tuple(range(len(mesh[0]))):
             # sequence-parallel residual: this rank's row is its position in the TP group (= rank here)
             kw.update(sp=True, sp_row=rank.reshape(-1)[:1].to(torch.int32).reshape(1, 1))
@@ -2656,7 +2671,7 @@ class Qwen3_5MoeModel(nn.Module):
             ).to(torch.float32)  # [B_seq, T_pad]
 
         gk = self.gk_decode_inputs() if not is_prefill and getattr(self, "gk_stacks_loaded", False) else None
-        if gk is not None and envs.VLLM_NEURON_BACKEND_QWEN35_GK:
+        if gk is not None and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GK):
             y = self._gk_decode(hidden_states, positions, position_embeddings, attn_metadata, rank, gk)
             if y is not None:
                 return self.norm(y)

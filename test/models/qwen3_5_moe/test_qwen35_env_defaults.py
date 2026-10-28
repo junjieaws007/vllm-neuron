@@ -3,9 +3,9 @@
 
 The fused DeltaNet decode kernel, the decode-only fused fp32 MoE all-reduce, the LNC-1
 decode attention row groups and the LNC-1 bf16 MoE block kernel are on by default. "0" turns
-each one off. The giga kernel's sequence-parallel residual is opt-in. The prefill switches (GDN kernel, bf16
-all-reduces, NKI norm, bf16 matmuls, router sharding, fused MoE all-reduce, sequence-parallel prefill) are off unless
-set to 1.
+each one off. The trn2 bf16 stack's switches (decode: the giga kernel, its sequence-parallel residual, bf16 layer
+all-reduces; prefill: GDN kernel, bf16 all-reduces, NKI norm, bf16 matmuls, router sharding, fused MoE all-reduce,
+sequence-parallel prefill) are tristate: unset is on for the bf16 checkpoint and off for MXFP4 W4A4 (bf16_switch).
 
 Run:
     pytest test/models/qwen3_5_moe/test_qwen35_env_defaults.py -v
@@ -52,30 +52,25 @@ def test_layer_kernel_switch_follows_the_checkpoint(monkeypatch, name):
         assert layer_kernel_switch(getattr(envs, name), mxfp4=True) is expected
 
 
-@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
-def test_gk_sp_is_opt_in(monkeypatch, value, expected):
-    """VLLM_NEURON_BACKEND_QWEN35_GK_SP (the giga kernel's sequence-parallel residual) is off unless set."""
-    name = "VLLM_NEURON_BACKEND_QWEN35_GK_SP"
+BF16_STACK = ["VLLM_NEURON_BACKEND_QWEN35_GK", "VLLM_NEURON_BACKEND_QWEN35_GK_SP",
+              "VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16", "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL",
+              "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16", "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL",
+              "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM", "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP",
+              "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL", "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP"]
+
+
+@pytest.mark.parametrize("value,bf16,mxfp4", [(None, True, False), ("0", False, False), ("1", True, True)])
+@pytest.mark.parametrize("name", BF16_STACK)
+def test_bf16_stack_switch_follows_the_checkpoint(monkeypatch, name, value, bf16, mxfp4):
+    """Unset: on for the bf16 checkpoint, off for MXFP4 W4A4; 0 / 1 force the switch off / on for both."""
+    import vllm_neuron.model.qwen3_5_moe.model_bf16 as mb
+
     if value is None:
         monkeypatch.delenv(name, raising=False)
     else:
         monkeypatch.setenv(name, value)
-    assert getattr(envs, name) is expected
-
-
-@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
-@pytest.mark.parametrize("name", ["VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL",
-                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16",
-                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL",
-                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM",
-                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP",
-                                  "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL",
-                                  "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP"])
-def test_prefill_switches_are_opt_in(monkeypatch, name, value, expected):
-    """The prefill switches (GDN kernel, bf16 all-reduces, NKI norm, bf16 matmuls, router sharding, fused MoE
-    all-reduce, sequence-parallel prefill) are off unless set."""
-    if value is None:
-        monkeypatch.delenv(name, raising=False)
-    else:
-        monkeypatch.setenv(name, value)
-    assert getattr(envs, name) is expected
+    assert getattr(envs, name) is (None if value is None else value == "1")
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", True)
+    assert mb.bf16_switch(getattr(envs, name)) is bf16
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", False)
+    assert mb.bf16_switch(getattr(envs, name)) is mxfp4

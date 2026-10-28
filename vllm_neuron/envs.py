@@ -89,16 +89,16 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: bool | None = None
-    VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_GK: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_GK_SP: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_GK: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_GK_SP: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
@@ -560,59 +560,69 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_STACKS")
     ),
     # Qwen3.5 decode layer kernels (MXFP4 and bf16): run the mixer and MoE all-reduces in bf16 (the partials rounded to
-    # bf16, half the bytes) instead of fp32. The sums round in bf16, so outputs change; off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16")) is True
+    # bf16, half the bytes) instead of fp32. The sums round in bf16, so outputs change.
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16")
     ),
     # Qwen3.5 decode at LNC1 with the GK stacks (MXFP4 or bf16): run all decoder layers of a decode step as one kernel (the
-    # decode giga kernel, qwen3_5_moe/qwen35_gk.py) instead of one layer kernel per layer. Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_GK": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK")) is True
+    # decode giga kernel, qwen3_5_moe/qwen35_gk.py) instead of one layer kernel per layer.
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_GK": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK")
     ),
     # With VLLM_NEURON_BACKEND_QWEN35_GK, at a decode batch of one row per TP rank: keep the residual stream sequence
     # parallel in the giga kernel (one row per rank; reduce-scatter + all-gather instead of the all-reduces, the norms
-    # and the MoE input QDQ on the row). Outputs change at the rounding level. Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_GK_SP": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_SP")) is True
+    # and the MoE input QDQ on the row). Outputs change at the rounding level.
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_GK_SP": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_SP")
     ),
     # Qwen3.5 DeltaNet prefill rows of more than 128 tokens: the chunked gated delta rule as one NKI kernel
     # (gdn_prefill_kernel.py, chunk 128) instead of the torch path (chunk 64, unrolled solve). Equal up to fp32
-    # association. Short-row batches keep the torch path (one kernel chunk body per row). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL")) is True
+    # association. Short-row batches keep the torch path (one kernel chunk body per row).
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL")
     ),
     # Qwen3.5 prefill (more than 128 tokens): run the DeltaNet mixer and shared-expert all-reduces in bf16 (the fp32
     # partials rounded to bf16, half the bytes; the bf16 routed-expert all-reduce is bf16 already). The sums round in
-    # bf16, so outputs change. Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16")) is True
+    # bf16, so outputs change.
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16")
     ),
     # Qwen3.5 prefill (more than 128 tokens): the decoder layers' input norm and the MoE's post-attention norm as an NKI
-    # kernel (prefill_norm_kernel.py) instead of XLA ops (at most one bf16 ulp apart). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL")) is True
+    # kernel (prefill_norm_kernel.py) instead of XLA ops (at most one bf16 ulp apart).
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL")
     ),
     # Qwen3.5 prefill (more than 128 tokens): the DeltaNet out_proj and the shared expert as HF's bf16 matmuls (the
-    # shared expert gate folded into gate_up) instead of fp32 matmuls. Outputs change at bf16 rounding. Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM")) is True
+    # shared expert gate folded into gate_up) instead of fp32 matmuls. Outputs change at bf16 rounding.
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM")
     ),
     # Qwen3.5 MoE prefill (at least 4096 tokens, a multiple of the TP size): each TP rank routes its own T/TP rows and
-    # the affinities are all-gathered, instead of every rank routing all T rows. Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP")) is True
+    # the affinities are all-gathered, instead of every rank routing all T rows.
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP")
     ),
     # Qwen3.5 prefill: also use the fused routed + gated shared MoE all-reduce (one all-reduce instead of two per layer;
-    # VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR covers decode-size batches only). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL")) is True
+    # VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR covers decode-size batches only).
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL")
     ),
     # Qwen3.5 sequence-parallel prefill (with VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL): between the layers each
     # TP rank holds T / TP rows of the residual stream; the mixer and MoE all-reduces become reduce-scatters and the normed
     # rows are all-gathered, so the residual adds and norms run on T / TP rows. Prefills of at least
-    # VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS rows (default 2048; a multiple of the TP size). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP")) is True
+    # VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS rows (default 2048; a multiple of the TP size).
+    # Unset (None): on for the bf16 checkpoint, off for MXFP4 W4A4 (model_bf16.bf16_switch); 1 or 0 forces it.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP")
     ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS", "2048")
