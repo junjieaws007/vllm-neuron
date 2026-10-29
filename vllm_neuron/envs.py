@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool = False
@@ -637,6 +638,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sequences and G - 1 of them being masked out. The KV cache writes are unchanged. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT")) is True
+    ),
+    # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: only sequences of at least this many (padded) tokens take
+    # the kernel; shorter ones keep NF.flash_attention's torch path.
+    # trn3 60L b128 TTFT with the kernel: T_pad 64 612 -> 1096 ms, T_pad 512 2119 -> 2163 ms; it pays from 2048 (b128L).
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD", "2048")
     ),
     # Qwen3.5 prefill attention (head_dim 256) as the nkilib attention_cte kernel (head_dim <= 512) instead of
     # NF.flash_attention's torch fallback (its kernel path caps head_dim at 128). Off by default.

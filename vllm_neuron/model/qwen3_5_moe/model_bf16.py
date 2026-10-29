@@ -327,6 +327,15 @@ def prefill_bf16_mm(t: torch.Tensor) -> bool:
     return bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM) and _prefill_rows(t)
 
 
+def _d256_kernel_len(S: int) -> bool:
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL for a prefill attention over sequences of S (padded) tokens:
+    at least VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD (default 2048) of them. Shorter sequences
+    keep the torch path: there the kernel was slower (trn3 60L b128 TTFT 612 -> 1096 ms at T_pad 64, 2119 -> 2163 ms at
+    512) and was never accuracy-gated."""
+    return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL
+                and S >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD)
+
+
 def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     """norm(x) (a Qwen3_5MoeRMSNorm). Under VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL, a bf16 x of more than 128
     rows runs the same norm as the NKI kernel rms_norm_prefill_kernel (it sums the squares in another order: at most one
@@ -1473,8 +1482,9 @@ class Qwen3_5MoeAttention(nn.Module):
         """Causal attention of a prefill, q, k [B, D, S], v [B, S, D] -> [B, D, S]: NF.flash_attention, or under
         VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL the nkilib attention_cte kernel itself, as NF.flash_attention's
         kernel branch calls it. The kernel takes head_dim <= 512 (d tiled by 128), but NF.flash_attention caps D at 128,
-        so Qwen3.5's head_dim 256 otherwise runs its torch fallback in XLA (trn3 16384-row steps: ~18.6 ms per step)."""
-        if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL and can_run_kernel(v) and v.shape[2] <= 512:
+        so Qwen3.5's head_dim 256 otherwise runs its torch fallback in XLA (trn3 16384-row steps: ~18.6 ms per step).
+        Only for sequences of at least VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD tokens (_d256_kernel_len)."""
+        if _d256_kernel_len(q.shape[2]) and can_run_kernel(v) and v.shape[2] <= 512:
             from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
             from vllm_neuron.functional.attention.attention_cte import jitted_attention_cte

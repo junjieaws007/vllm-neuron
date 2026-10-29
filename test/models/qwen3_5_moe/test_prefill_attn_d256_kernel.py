@@ -17,6 +17,7 @@ import pytest
 import torch
 
 FLAG = "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL"
+MIN_TPAD = "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD"
 D = 256
 
 
@@ -91,3 +92,20 @@ def test_cpu_tensors_keep_the_flash_attention_path(monkeypatch, flag):
     q, k, v = _inputs(1, 128, seed=3)
     want = NF.flash_attention(q, k, v, scale=D ** -0.5, tp_q=False, tp_out=True)
     torch.testing.assert_close(_attn()._prefill_flash(q, k, v), want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("flag,min_tpad,S,expect", [
+    (None, None, 2048, False), ("1", None, 64, False), ("1", None, 2048, True), ("1", None, 2176, True),
+    ("1", "64", 64, True), ("1", "4096", 2176, False), ("0", "64", 2048, False)])
+def test_kernel_only_from_min_tpad(monkeypatch, flag, min_tpad, S, expect):
+    """_d256_kernel_len: the kernel only with the flag and sequences of at least ..._MIN_TPAD (padded) tokens. At T_pad 64
+    (b128 short prompts) the kernel made a trn3 60L prefill 612 -> 1096 ms; it was never accuracy-gated that short."""
+    from vllm_neuron.model.qwen3_5_moe.model_bf16 import _d256_kernel_len
+
+    for name, val in ((FLAG, flag), (MIN_TPAD, min_tpad)):
+        if val is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, val)
+    assert _d256_kernel_len(S) is expect
+
