@@ -342,6 +342,11 @@ def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
     return norm(x)
 
 
+# KV data parallel decode attention (VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP) only for decode buckets whose context holds
+# at least this many tokens: it trades 1 - 1/16 of each rank's prior K/V loads and K transposes for two 16-rank
+# all_to_alls (~26 us each, trn3). At 2 KV blocks of 128 the kernel saves ~44 us per attention layer and 60L b128 TPOT
+# got ~1.0 ms slower; at 17 blocks it saves ~190 us and TPOT 2.4 ms faster (trn3, 10-28/29).
+KVDP_MIN_CTX = 1024
 def decode_rope_tables(
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -2500,8 +2505,9 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         out = dict(cos_hf=cos_hf, sin_hf=sin_hf, cos_k=cos_k, sin_k=sin_k, bt_g=group_rows(block_table), mask=mask,
                    kv_slots=slots_k, g=g_i32, local_ids=self._local_expert_ids(rank, x.device), tp_mesh=tp_mesh)
         K = at.num_kv_replicas
-        if (envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP and K > 1 and R % K == 0 and len(tp_mesh) == 1
-                and at.num_attention_heads_per_rank == 1 and at.num_key_value_heads_per_rank == 1):
+        if (envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP and S_ctx >= KVDP_MIN_CTX and K > 1 and R % K == 0
+                and len(tp_mesh) == 1 and at.num_attention_heads_per_rank == 1
+                and at.num_key_value_heads_per_rank == 1):
             # KV data parallelism (attn_mixer_rows kvdp): rank r holds q head r % attn_tp_size and kv head
             # (r % attn_tp_size) // K, so the K ranks sharing a kv head in a row group are consecutive. Rank r runs
             # the attention of rows kr * R / K .. of its group (kr = r % K) with their K q heads.

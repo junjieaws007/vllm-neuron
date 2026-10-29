@@ -640,7 +640,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.5 giga-kernel decode attention with KV data parallelism inside each row group: the ranks of a group that
     # share a kv head exchange their q heads (all_to_all), each runs the attention of its slice of the group's rows with
     # all those q heads, and the outputs go back (nkilib attention_block_tkg KVDP). The same math per (row, q head) with
-    # 1 / 16 of the prior K/V loads and K transposes per rank. Decode only; off by default.
+    # 1 / 16 of the prior K/V loads and K transposes per rank. Decode only, and only for decode buckets with a context of
+    # at least model_bf16.KVDP_MIN_CTX tokens (at short context the two all_to_alls cost more than they save); off by
+    # default.
     "VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP")) is True
     ),
