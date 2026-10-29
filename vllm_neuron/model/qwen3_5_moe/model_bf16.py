@@ -235,6 +235,29 @@ def _get_v_split_group(tp_group, num_splits: int):
         )
     return _V_SPLIT_GROUPS[key]
 
+_PREFILL_ROW_GROUPS: dict = {}
+
+
+def _get_prefill_row_group(tp_group, group_size: int):
+    """The prefill row group of this rank (L1 prefill row groups, reports/research/l1-implementation-sketch.md): the
+    group_size consecutive TP ranks (rank // group_size), as the decode attention row groups. Consecutive ranks keep a
+    group on 4 chips: four concurrent 32-rank reduce-scatters of 32 MiB take 142 us on trn3 vs 502 us for the world one
+    of 128 MiB (nccom, 10-29); strided groups are ~3x slower (10-27)."""
+    key = (tp_group.world_size, group_size)
+    if key not in _PREFILL_ROW_GROUPS:
+        from vllm_neuron.parallel.neuron_parallel_state import init_model_parallel_group
+
+        ranks = tp_group.ranks
+        groups = [ranks[i:i + group_size] for i in range(0, len(ranks), group_size)]
+        _PREFILL_ROW_GROUPS[key] = init_model_parallel_group(
+            groups,
+            tp_group.local_rank,
+            "gloo",  # as the other Neuron sub-groups (neuron_parallel_state)
+            group_name="qwen35_prefill_row_group",
+        )
+    return _PREFILL_ROW_GROUPS[key]
+
+
 def router_weight_loader(hidden_size: int) -> SafetensorsWeightLoader:
     # Load the checkpoint router weight [E, H] as [H, E]: pad H to hidden_size, then transpose
     # once at load time.
@@ -1280,6 +1303,12 @@ class Qwen3_5MoeAttention(nn.Module):
             and envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS
             else 1
         )
+        # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS (L1 step 0): the split prefill attention reduce-scatters its
+        # row group's o_proj partial over that group (attn_tp_size consecutive ranks) instead of over the world.
+        self.prefill_row_group = (
+            _get_prefill_row_group(self.tp_group, self.attn_tp_size)
+            if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS and self.num_attn_row_groups > 1 else None
+        )
 
         self.num_attention_heads_per_rank = self.num_attention_heads // self.attn_tp_size
         if self.attn_tp_size >= self.num_key_value_heads:
@@ -1494,6 +1523,11 @@ class Qwen3_5MoeAttention(nn.Module):
             x_g = _row_group_rows(hidden_states, g, G)
             attn_g = attn_g * torch.sigmoid(x_g @ self.gate_weight)
             o_g = NF.o_proj(attn_g.unsqueeze(0), self.o_proj_weight).squeeze(0)
+            if _PREFILL_SP and getattr(self, "prefill_row_group", None) is not None:
+                # L1 step 0: the sum of this group's rows [T / G, H] over its attn_tp_size ranks, scattered by rows. Rank
+                # r = g * attn_tp_size + j gets rows j * T / TP of block g, i.e. global rows r * T / TP: the rows the world
+                # reduce-scatter of the zero-padded [T, H] below gives it, without moving the other groups' zeros.
+                return self.prefill_row_group.reduce_scatter(o_g.reshape(-1, o_g.shape[-1]), dim=0).contiguous()
             attn_output = _place_row_group(o_g, g, G)
             if self.attn_tp_size > 1:
                 attn_output = prefill_all_reduce(self.attn_group, attn_output)

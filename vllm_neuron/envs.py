@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
@@ -652,6 +653,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # trn2 60L b128 decode TPOT -0.60 ms, tokens identical), off for MXFP4 W4A4; "0" / "1" force it for both.
     "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK")
+    ),
+    # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT in a sequence-parallel prefill: each row group reduce-scatters its
+    # attention output over its own attn_tp_size consecutive ranks instead of the zero-padded world reduce-scatter
+    # (step 0 of the L1 prefill row groups). Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS")) is True
     ),
     # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: only sequences of at least this many (padded) tokens take
     # the kernel; shorter ones keep NF.flash_attention's torch path.
