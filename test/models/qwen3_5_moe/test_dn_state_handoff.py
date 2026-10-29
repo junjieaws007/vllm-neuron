@@ -47,8 +47,9 @@ class _SimA2A:
         return out
 
 
+@pytest.mark.parametrize("max_bytes", [None, 1000])  # one exchange; pieces of <= 1000 bytes (padded tail)
 @pytest.mark.parametrize("state_vk", [False, True])
-def test_dn_state_handoff_lands_where_decode_reads(state_vk, monkeypatch):
+def test_dn_state_handoff_lands_where_decode_reads(state_vk, max_bytes, monkeypatch):
     g_ = torch.Generator().manual_seed(3)
     L, B, dk, dv, kc = 3, 8, 8, 8, 3  # small head dims; the routing doesn't depend on them
     bg, dvh = B // 4, dv // 2
@@ -58,6 +59,8 @@ def test_dn_state_handoff_lands_where_decode_reads(state_vk, monkeypatch):
     slots = torch.randperm(n_slots, generator=g_)[:B]  # the step's slots, step order
     sim = _SimA2A()
     monkeypatch.setattr(hd, "_a2a_nki", sim)
+    if max_bytes is not None:
+        monkeypatch.setattr(hd, "MAX_A2A_BYTES", max_bytes)
     targets, errors = {}, []
 
     def rank_main(r):

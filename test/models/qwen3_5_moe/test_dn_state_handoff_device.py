@@ -7,6 +7,8 @@ and returns its caches. Check: bit-exact against the CPU reference of the decode
 both cache layouts (state_vk), slots outside the step untouched.
 Needs trn3: NEURON_PLATFORM_TARGET_OVERRIDE=trn3 NEURON_LOGICAL_NC_CONFIG=1 NEURON_RT_VIRTUAL_CORE_SIZE=1.
 HANDOFF_L / HANDOFF_BG set the layer count (default 45) and sequences per group (default 2, the pb8 step).
+test_dn_state_handoff_device_repeated_steps runs HANDOFF_REPEAT prefill steps (default 3) in one process, each with new
+states at new slots drawn from HANDOFF_SLOTS cache slots, as consecutive generate calls do (b128S: HANDOFF_BG=32).
 """
 import os
 import types
@@ -22,17 +24,20 @@ L = int(os.environ.get("HANDOFF_L", "45"))
 BG = int(os.environ.get("HANDOFF_BG", "2"))
 B = 4 * BG
 N_SLOTS = B + 5
+REPEAT = int(os.environ.get("HANDOFF_REPEAT", "3"))
+PIECE_MB = os.environ.get("HANDOFF_PIECE_MB")  # override dn_state_handoff.MAX_A2A_BYTES (MiB per rank and all_to_all)
+WIDE_SLOTS = int(os.environ.get("HANDOFF_SLOTS", str(4 * B + 7)))
 
 
 class _Handoff(torch.nn.Module):
-    def __init__(self, state_vk):
+    def __init__(self, state_vk, n_slots=N_SLOTS):
         super().__init__()
         self.targets = torch.nn.ModuleList()
         for _ in range(L):
             t = torch.nn.Module()
             t.state_vk = state_vk
-            t.register_buffer("recurrent_state_cache", torch.zeros(N_SLOTS, 1, DK, DV // 2), persistent=False)
-            t.register_buffer("conv_state_cache", torch.zeros(N_SLOTS, 2 * DK + DV // 2, KC, dtype=torch.bfloat16),
+            t.register_buffer("recurrent_state_cache", torch.zeros(n_slots, 1, DK, DV // 2), persistent=False)
+            t.register_buffer("conv_state_cache", torch.zeros(n_slots, 2 * DK + DV // 2, KC, dtype=torch.bfloat16),
                               persistent=False)
             self.targets.append(t)
 
@@ -50,11 +55,11 @@ def _model_load(state_vk):
     return torch.compile(_Handoff(state_vk).to("neuron:0"), fullgraph=True, backend=get_compile_backend_name())
 
 
-def _inputs():
-    g_ = torch.Generator().manual_seed(5)
+def _inputs(seed=5, n_slots=N_SLOTS):
+    g_ = torch.Generator().manual_seed(seed)
     S = torch.randn(L, B, NVH, DK, DV, generator=g_)
     conv_full = torch.randn(L, B, 2 * NKH * DK + NVH * DV, KC, generator=g_).to(torch.bfloat16)
-    slots = torch.randperm(N_SLOTS, generator=g_)[:B].to(torch.int32)
+    slots = torch.randperm(n_slots, generator=g_)[:B].to(torch.int32)
     per_rank = []
     for r in range(WORLD):
         g, j = r // GS, r % GS
@@ -100,3 +105,60 @@ def test_dn_state_handoff_device(state_vk):
     print(f"WORLD={WORLD} L={L} B_g={BG} state_vk={state_vk}: {WORLD - len(bad)} of {WORLD} ranks bit-exact; "
           f"bad {bad[:16]}")
     assert not bad
+
+
+class _HandoffRows(_Handoff):
+    """The handoff, then this step's slots read back (index_select, as decode reads them): [L, B, ...] per cache."""
+
+    def forward(self, final_states, conv_states, state_slots):
+        from vllm_neuron.model.qwen3_5_moe.dn_state_handoff import dn_state_handoff
+
+        dn_state_handoff(final_states, conv_states, state_slots, list(self.targets), group_size=GS)
+        sl = state_slots.to(torch.long)
+        return (torch.stack([t.recurrent_state_cache.index_select(0, sl) for t in self.targets]),
+                torch.stack([t.conv_state_cache.index_select(0, sl) for t in self.targets]))
+
+
+def _rows_load():
+    from vllm_neuron.envs import get_compile_backend_name
+    from vllm_neuron.model.qwen3_5_moe import dn_state_handoff as hd
+
+    if PIECE_MB:
+        hd.MAX_A2A_BYTES = int(float(PIECE_MB) * (1 << 20))
+
+    return torch.compile(_HandoffRows(True, WIDE_SLOTS).to("neuron:0"), fullgraph=True,
+                         backend=get_compile_backend_name())
+
+
+def test_dn_state_handoff_device_repeated_steps():
+    """REPEAT prefill steps in one process (state_vk), each with new states at new slots of a WIDE_SLOTS cache: every
+    step's slots hold that step's states (no stale or NaN rows from an earlier step's buffers)."""
+    from vllm_neuron.model.qwen3_5_moe.model_bf16 import Qwen3_5MoeGatedDeltaNet
+    from vllm_neuron.utils.executor import MPExecutor
+
+    dvh = DV // 2
+    view = types.SimpleNamespace(state_vk=True)
+    ex = MPExecutor(world_size=WORLD, model_load=_rows_load, device="neuron:0")
+    try:
+        for step in range(REPEAT):
+            S, conv_full, slots, per_rank = _inputs(seed=11 + step, n_slots=WIDE_SLOTS)
+            ex.dispatch_per_rank(per_rank)
+            outs = ex.collect(timeout=3600)
+            bad, nan = [], 0
+            for r, (rec, conv) in enumerate(outs):
+                h, d, kh = r // 2, r % 2, r // 8
+                rec, conv = rec.cpu(), conv.cpu()
+                nan += int(torch.isnan(rec).sum())
+                got = Qwen3_5MoeGatedDeltaNet._rec_from_cache(view, rec.reshape(L * B, 1, DK, dvh))
+                got = got.reshape(L, B, DK, dvh)
+                want_conv = torch.cat([conv_full[:, :, kh * DK:(kh + 1) * DK],
+                                       conv_full[:, :, NKH * DK + kh * DK:NKH * DK + (kh + 1) * DK],
+                                       conv_full[:, :, 2 * NKH * DK + r * dvh:2 * NKH * DK + (r + 1) * dvh]], dim=2)
+                if not (torch.equal(got, S[:, :, h, :, d * dvh:(d + 1) * dvh]) and torch.equal(conv, want_conv)):
+                    bad.append(r)
+            print(f"step {step}: piece {PIECE_MB or 'default'} MiB, WORLD={WORLD} L={L} B_g={BG} "
+                  f"slots {int(slots.min())}..{int(slots.max())} of "
+                  f"{WIDE_SLOTS}: {WORLD - len(bad)} of {WORLD} ranks bit-exact, NaN {nan}; bad {bad[:16]}", flush=True)
+            assert not bad
+    finally:
+        ex.shutdown()

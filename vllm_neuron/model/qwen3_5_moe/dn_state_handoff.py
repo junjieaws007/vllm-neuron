@@ -68,11 +68,12 @@ def unpack_dn_state_handoff(recv: torch.Tensor, state_slots: torch.Tensor, rec_c
 
 
 SUB = 32  # sub-blocks per chunk: one per member of a row group in the first all_to_all
+MAX_A2A_BYTES = 16 << 20  # per rank and all_to_all: larger exchanges run in pieces (see dn_state_exchange)
 ROW_GROUPS = tuple(tuple(range(32 * g, 32 * g + 32)) for g in range(N_GROUPS))  # replica-group cells, ranks in order
 WORLD_GROUP = (tuple(range(128)),)
 
 
-def dn_state_exchange(send: torch.Tensor, a2a=None) -> torch.Tensor:
+def dn_state_exchange(send: torch.Tensor, a2a=None, max_bytes=None) -> torch.Tensor:
     """[4 chunks, L, B_g, P] on prefill rank (g, j) -> [4 groups, L, B_g, P] on decode rank r (chunk r % 4 of rank
     (g, r // 4) for g = 0..3): an all_to_all within the row group, then one over the world. The layouts are the same on
     every rank (no rank-dependent index). In rank bits, r = (g | j) with data c becomes (j | c) with data g; every chunk
@@ -83,18 +84,26 @@ def dn_state_exchange(send: torch.Tensor, a2a=None) -> torch.Tensor:
     arbitrary pairs are rejected ("cross-JBOG connection not possible"), and so are all_to_alls over stride-4 sets (32
     or 8 ranks); the strided 4-sets {k + 32 g} work but leave j's move to a world step anyway.
     a2a(x [n, E], cells) -> [n, E]: block i of x to member i of this rank's cell, block i of the result from member i.
-    nccom-test, 11 MiB per rank: row-group all_to_all 417.7 us, world 539.9 us."""
+    nccom-test, 11 MiB per rank: row-group all_to_all 417.7 us, world 539.9 us.
+    An exchange above max_bytes (default MAX_A2A_BYTES) per rank runs as pieces, each a slice of every sub-block."""
     a2a = a2a or _a2a_nki
+    max_bytes = MAX_A2A_BYTES if max_bytes is None else max_bytes
     C, L, Bg, P = send.shape
     E = L * Bg * P
-    pad = (-E) % SUB
+    n_pieces = max(1, -(-C * E * send.element_size() // max_bytes))
+    pad = (-E) % (SUB * n_pieces)
     x = send.reshape(C, E)
     if pad:
         x = torch.cat([x, x.new_zeros(C, pad)], dim=1)
-    sub = (E + pad) // SUB
-    y = a2a(x.reshape(C, SUB, sub).transpose(0, 1).reshape(SUB, C * sub), ROW_GROUPS)  # [j, (c, sub)]
-    recv = a2a(y.reshape(SUB * C, sub), WORLD_GROUP)  # [(g, s), sub]
-    return recv.reshape(N_GROUPS, SUB * sub)[:, :E].reshape(N_GROUPS, L, Bg, P)
+    sub_p = (E + pad) // (SUB * n_pieces)
+    # piece p of sub-block s of chunk c: [p, s, c, sub_p], so every piece is one contiguous [s, c, sub_p] send buffer
+    x = x.reshape(C, SUB, n_pieces, sub_p).permute(2, 1, 0, 3).contiguous()
+    recv = []
+    for p in range(n_pieces):
+        y = a2a(x[p].reshape(SUB, C * sub_p), ROW_GROUPS)  # [j, (c, sub_p)]
+        recv.append(a2a(y.reshape(SUB * C, sub_p), WORLD_GROUP))  # [(g, s), sub_p]
+    recv = torch.stack(recv).permute(1, 0, 2) if n_pieces > 1 else recv[0]  # [(g, s), p, sub_p]
+    return recv.reshape(N_GROUPS, SUB * n_pieces * sub_p)[:, :E].reshape(N_GROUPS, L, Bg, P)
 
 
 def _a2a_nki(x: torch.Tensor, cells) -> torch.Tensor:
