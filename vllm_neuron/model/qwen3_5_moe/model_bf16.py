@@ -1399,8 +1399,7 @@ class Qwen3_5MoeAttention(nn.Module):
             k_f = k_g.permute(1, 0, 3, 2).reshape(S * H_pr, D, T_pad)
             v_f = v_g.permute(1, 0, 2, 3).reshape(S * H_pr, T_pad, D)
             chunk_outs = [
-                NF.flash_attention(q_f[i:i + 16], k_f[i:i + 16], v_f[i:i + 16], scale=self.scaling, tp_q=False,
-                                   tp_out=True)
+                self._prefill_flash(q_f[i:i + 16], k_f[i:i + 16], v_f[i:i + 16])
                 for i in range(0, S * H_pr, 16)
             ]
             attn_g = torch.cat(chunk_outs, dim=0).reshape(S, H_pr, D, T_pad).permute(0, 3, 1, 2).reshape(
@@ -1435,12 +1434,7 @@ class Qwen3_5MoeAttention(nn.Module):
             chunk_outs = []
             for _start in range(0, rows, MAX_FLASH_BATCH):
                 _end = min(_start + MAX_FLASH_BATCH, rows)
-                chunk_outs.append(
-                    NF.flash_attention(
-                        q_f[_start:_end], k_f[_start:_end], v_f[_start:_end],
-                        scale=self.scaling, tp_q=False, tp_out=True,
-                    )
-                )
+                chunk_outs.append(self._prefill_flash(q_f[_start:_end], k_f[_start:_end], v_f[_start:_end]))
             # each chunk: [chunk, D, T_pad]; concat -> [B_seq*H_pr, D, T_pad]
             attn_output = torch.cat(chunk_outs, dim=0)
             # unfold to flat [N, H_pr*D] with token order n = s*T_pad + t, feature = h*D + d
@@ -1455,9 +1449,7 @@ class Qwen3_5MoeAttention(nn.Module):
             q_flash = q.transpose(1, 2)
             k_flash = k.transpose(1, 2)
             v_flash = v
-            attn_output = NF.flash_attention(
-                q_flash, k_flash, v_flash, scale=self.scaling, tp_q=False, tp_out=True,
-            )
+            attn_output = self._prefill_flash(q_flash, k_flash, v_flash)
             # [H, D, T] -> [T, H*D]
             attn_flat = attn_output.permute(2, 0, 1).reshape(
                 -1, self.num_attention_heads_per_rank * self.head_dim
@@ -1476,6 +1468,20 @@ class Qwen3_5MoeAttention(nn.Module):
             attn_output = prefill_all_reduce(self.attn_group, attn_output)
 
         return attn_output.contiguous()
+
+    def _prefill_flash(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """Causal attention of a prefill, q, k [B, D, S], v [B, S, D] -> [B, D, S]: NF.flash_attention, or under
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL the nkilib attention_cte kernel itself, as NF.flash_attention's
+        kernel branch calls it. The kernel takes head_dim <= 512 (d tiled by 128), but NF.flash_attention caps D at 128,
+        so Qwen3.5's head_dim 256 otherwise runs its torch fallback in XLA (trn3 16384-row steps: ~18.6 ms per step)."""
+        if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL and can_run_kernel(v) and v.shape[2] <= 512:
+            from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+            from vllm_neuron.functional.attention.attention_cte import jitted_attention_cte
+            return wrap_nki(jitted_attention_cte)[get_logical_nc_config()](
+                q=q * self.scaling, k=k, v=v, scale=1.0, causal_mask=True, sliding_window=0, tp_q=False, tp_k=False,
+                tp_out=True, cache_softmax=False, softmax_dtype=torch.float32)
+        return NF.flash_attention(q, k, v, scale=self.scaling, tp_q=False, tp_out=True)
 
     def _prefill_attn_split(self, num_prefill_seqs: int, rank: torch.Tensor | None) -> bool:
         return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT and self.num_attn_row_groups > 1

@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
@@ -636,6 +637,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sequences and G - 1 of them being masked out. The KV cache writes are unchanged. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT")) is True
+    ),
+    # Qwen3.5 prefill attention (head_dim 256) as the nkilib attention_cte kernel (head_dim <= 512) instead of
+    # NF.flash_attention's torch fallback (its kernel path caps head_dim at 128). Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL")) is True
     ),
     # Qwen3.5 giga-kernel decode attention with KV data parallelism inside each row group: the ranks of a group that
     # share a kv head exchange their q heads (all_to_all), each runs the attention of its slice of the group's rows with
