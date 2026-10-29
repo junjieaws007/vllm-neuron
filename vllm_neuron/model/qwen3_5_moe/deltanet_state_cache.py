@@ -28,6 +28,9 @@ class DeltaNetStateLayerSpec:
         head_k_dim: Key head dimension (recurrent-state rows).
         head_v_dim: Value head dimension (recurrent-state cols).
         dtype: State tensor dtype (matches the model compute dtype).
+        state_vk: each slot's bytes hold the transposed state S^T [head_v_dim, head_k_dim] (k innermost;
+            VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK). The declared shape stays [.., head_k_dim, head_v_dim], so the
+            allocation and the prefill graph's cache scatter are those of the default layout.
     """
 
     name: str
@@ -38,13 +41,15 @@ class DeltaNetStateLayerSpec:
     head_v_dim: int
     dtype: torch.dtype
     recurrent_dtype: torch.dtype = torch.float32
+    state_vk: bool = False
 
     def conv_state_shape(self, num_slots: int) -> tuple[int, int, int]:
         """conv_state cache shape: [num_slots, conv_dim, conv_state_len]."""
         return (num_slots, self.conv_dim, self.conv_state_len)
 
     def recurrent_state_shape(self, num_slots: int) -> tuple[int, int, int, int]:
-        """recurrent_state cache shape: [num_slots, num_v_heads, head_k_dim, head_v_dim]."""
+        """recurrent_state cache shape: [num_slots, num_v_heads, head_k_dim, head_v_dim] (also with state_vk, whose
+        bytes per slot are S^T)."""
         return (num_slots, self.num_v_heads, self.head_k_dim, self.head_v_dim)
 
 
@@ -86,6 +91,10 @@ class DeltaNetStateCacheManager:
             self.conv_states[layer.name] = torch.zeros(
                 layer.conv_state_shape(num_slots), dtype=layer.dtype, device=device
             )
+            # S^T LAYOUT (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK): with the flag on, each slot's bytes are S^T
+            # [head_v_dim, head_k_dim] in this declared [head_k_dim, head_v_dim] shape. Read and write it only through
+            # Qwen3_5MoeGatedDeltaNet._rec_from_cache / _rec_to_cache or a kernel that takes state_vk;
+            # test_dn_state_vk_cache_access.py lists every access.
             self.recurrent_states[layer.name] = torch.zeros(
                 layer.recurrent_state_shape(num_slots), dtype=layer.recurrent_dtype, device=device
             )

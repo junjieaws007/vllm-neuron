@@ -5814,6 +5814,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 _slots = slot_list[:num_reqs]
                 for dn_layer in mgr.spec.layers:
                     _nm = dn_layer.name
+                    # layout-agnostic (S^T LAYOUT, VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK): whole-slot compares only
                     _rc = mgr.recurrent_states[_nm].to("cpu").float()[_slots]
                     _cc = mgr.conv_states[_nm].to("cpu").float()[_slots]
                     _rne = int((_rc != _rc[0:1]).flatten(1).any(dim=1).sum().item())

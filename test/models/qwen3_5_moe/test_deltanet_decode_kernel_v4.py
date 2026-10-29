@@ -73,3 +73,46 @@ def test_v4_matches_projections_v3_out_proj(N, n_pad, Dv):
     untouched = torch.ones(SLOTS, dtype=torch.bool)
     untouched[real] = False
     assert torch.equal(conv4[untouched], conv_cache[untouched]) and torch.equal(rec4[untouched], rec_cache[untouched])
+
+
+@pytest.mark.parametrize("Dv", [DV, DV // 2], ids=["dv128", "dv64"])
+def test_v4_state_vk_matches_v4(Dv):
+    """state_vk (each cache slot's bytes hold S^T [Dv, Dk], in the declared [Dk, Dv] shape;
+    VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK) vs the HF layout on
+    the same inputs: the same output and conv cache, and the transposed state. The kernel reduces over k in a
+    different memory order (contiguous instead of strided); on trn3 that is bit-identical (bench_dn_reduce.py), the
+    simulator's sums may differ in the last fp32 bit, so this checks a tight tolerance."""
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from vllm_neuron.model.qwen3_5_moe.deltanet_decode import deltanet_decode_kernel_v4
+
+    g = torch.Generator().manual_seed(5)
+    bf = torch.bfloat16
+    N, n_pad = 128, 2
+    CD = 2 * DK + Dv
+    hn = torch.randn(N, H, generator=g).to(bf)
+    w_in = (torch.randn(H, CD + Dv + 2, generator=g) * H ** -0.5).to(bf)
+    w_out = torch.randn(Dv, H, generator=g) * Dv ** -0.5
+    conv_w = (torch.randn(CD, KS, generator=g) * 0.5).to(bf)
+    gate_params = torch.tensor([[-2.0, 0.3]])
+    norm_w = (1 + 0.1 * torch.randn(1, Dv, generator=g)).to(bf)
+    conv_cache = (torch.randn(SLOTS, CD, KS - 1, generator=g) * 0.5).to(bf)
+    rec_cache = torch.randn(SLOTS, 1, DK, Dv, generator=g) * 0.05
+    real = torch.randperm(SLOTS, generator=g)[: N - 2 * n_pad]
+    pad = torch.full((n_pad,), SLOTS, dtype=torch.long)
+    slots = torch.cat([pad, real, pad]).to(torch.int32).reshape(N, 1)
+
+    out, conv, rec = wrap_nki(deltanet_decode_kernel_v4)[1](hn, w_in, conv_cache.clone(), rec_cache.clone(), slots,
+                                                           conv_w, gate_params, norm_w, w_out, dv_full=Dv)
+    rec_vk_in = rec_cache.transpose(-1, -2).contiguous().reshape(rec_cache.shape)  # S^T bytes, declared shape
+    out_vk, conv_vk, rec_vk = wrap_nki(deltanet_decode_kernel_v4)[1](hn, w_in, conv_cache.clone(), rec_vk_in, slots,
+                                                                    conv_w, gate_params, norm_w, w_out, dv_full=Dv,
+                                                                    state_vk=True)
+    rec_vk_hf = rec_vk.reshape(SLOTS, 1, Dv, DK).transpose(-1, -2)
+    print(f"Dv={Dv}: out equal {torch.equal(out_vk, out)} rel {_rel(out_vk.float(), out.float()):.3e}; "
+          f"rec equal {torch.equal(rec_vk_hf, rec)} rel {_rel(rec_vk_hf, rec):.3e}")
+    assert torch.equal(conv_vk, conv)
+    assert _rel(out_vk.float(), out.float()) < 1e-5 and _rel(rec_vk_hf, rec) < 1e-6
+    untouched = torch.ones(SLOTS, dtype=torch.bool)
+    untouched[real] = False
+    assert torch.equal(rec_vk[untouched], rec_vk_in[untouched])

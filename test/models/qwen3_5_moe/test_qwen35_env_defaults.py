@@ -103,3 +103,14 @@ def test_attn_kvdp_is_off_unless_set(monkeypatch, value, expected):
     else:
         monkeypatch.setenv(name, value)
     assert getattr(envs, name) is expected
+
+
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_dn_state_vk_is_off_unless_set(monkeypatch, value, expected):
+    """VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK (the transposed DeltaNet recurrent-state cache) is opt-in."""
+    name = "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert getattr(envs, name) is expected

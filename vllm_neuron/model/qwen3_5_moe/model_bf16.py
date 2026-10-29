@@ -597,7 +597,25 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             self.conv_state: torch.Tensor | None = None  # [B, conv_dim, kernel_size-1]
             self.recurrent_state: torch.Tensor | None = None  # [B, num_v_heads, head_k_dim, head_v_dim]
 
+        # S^T LAYOUT (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK): recurrent_state_cache holds the bytes of S^T
+        # [.., head_v_dim, head_k_dim] (k innermost) in HF's declared [.., head_k_dim, head_v_dim] shape: the decode
+        # kernel's sums over k are then contiguous (see envs.py). The layer's recurrent_state after a kernel prefill is
+        # in the cache layout too; decode reads the cache (asserted in _forward_decode).
+        self.state_vk = envs.VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK
         self._setup_weight_loaders()
+
+    def _rec_to_cache(self, state: torch.Tensor) -> torch.Tensor:
+        """A recurrent state [.., head_k_dim, head_v_dim] in the cache layout: with state_vk the bytes of S^T, viewed
+        in the cache's declared shape [.., head_k_dim, head_v_dim]."""
+        if not self.state_vk:
+            return state
+        return state.transpose(-1, -2).contiguous().reshape(state.shape)
+
+    def _rec_from_cache(self, state: torch.Tensor) -> torch.Tensor:
+        """A state read from recurrent_state_cache back in the HF layout [.., head_k_dim, head_v_dim]."""
+        if not self.state_vk:
+            return state
+        return state.reshape(*state.shape[:-2], state.shape[-1], state.shape[-2]).transpose(-1, -2)
 
     def _init_projections(self, dtype):
         """w_in [hidden, conv_dim + value_dim + 2 * num_v_heads] per rank: the column-sharded in_proj_qkv, in_proj_z,
@@ -843,8 +861,13 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             mask = (attention_mask.reshape(B, T).to(torch.float32) if attention_mask is not None
                     else torch.ones(B, T, dtype=torch.float32, device=p.device))
             gate_params = torch.stack([-self.A_log.float().exp(), self.dt_bias.float()], dim=-1)  # [1, 2]: A, dt_bias
+            # S^T LAYOUT: with state_vk the kernel stores the final state in the cache layout (no transpose here); the
+            # layer's own recurrent_state then holds that layout too (decode reads the cache, see _forward_decode)
             out, final_state = chunk_gated_delta_rule_nki_from_proj(
-                p, self.conv1d.weight.squeeze(1), mask, gate_params, self.head_k_dim, self.head_v_dim)
+                p, self.conv1d.weight.squeeze(1), mask, gate_params, self.head_k_dim, self.head_v_dim,
+                state_vk=self.state_vk)
+            if self.state_vk:  # S^T [B, 1, Dv, Dk] as the bytes of the cache's declared [B, 1, Dk, Dv] (a view)
+                final_state = final_state.reshape(B, 1, self.head_k_dim, self.head_v_dim)
             self.recurrent_state = final_state.detach()
             if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
                 self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), final_state.detach().to(self.recurrent_state_cache.dtype))
@@ -901,6 +924,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # Pass bf16 to delta rule (L2 norm applied inside in float32, matching HF)
         # Pass [B, T, H, D] — HF's function transposes internally
         _want_chunk0 = getattr(self, "recurrent_chunk0_cache", None) is not None
+        state_in_cache_layout = False  # the GDN kernel stores the final state in the cache layout itself
         if _want_chunk0:
             out, final_state, chunk0_state = _torch_chunk_gated_delta_rule(
                 query, key, value, g, beta, chunk_size=64,
@@ -914,7 +938,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             # state (chunked prefill, prefix caching) would need the kernel's seeded variant.
             from .gdn_prefill_kernel import chunk_gated_delta_rule_nki
 
-            out, final_state = chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128)
+            out, final_state = chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128,
+                                                          state_vk=self.state_vk)
+            state_in_cache_layout = self.state_vk
+            if self.state_vk:  # S^T [B, H, Dv, Dk] as the bytes of the cache's declared [B, H, Dk, Dv] (a view)
+                final_state = final_state.reshape(B, final_state.shape[1], self.head_k_dim, self.head_v_dim)
         else:
             out, final_state = _torch_chunk_gated_delta_rule(
                 query, key, value, g, beta, chunk_size=64,
@@ -923,7 +951,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self.recurrent_state = final_state.detach()
         # Persist the recurrent state into the bound cache at this batch's slots (float32).
         if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
-            self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), final_state.detach().to(self.recurrent_state_cache.dtype))
+            # S^T LAYOUT: the kernel's final state is already in the cache layout, the torch path's is HF
+            st = final_state.detach() if state_in_cache_layout else self._rec_to_cache(final_state.detach())
+            self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), st.to(self.recurrent_state_cache.dtype))
         # DEBUG: persist the state AFTER CHUNK 0 (real tokens only) to localize padding leak.
         if _want_chunk0 and state_slots is not None:
             self.recurrent_chunk0_cache.index_copy_(0, state_slots[:B].to(torch.long), chunk0_state.detach().to(self.recurrent_chunk0_cache.dtype))
@@ -973,6 +1003,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # keeps the gathered state in locals: a tensor assigned to a module attribute in the
         # compiled graph becomes one more graph output, which each rank allocates on every step.
         has_cache = state_slots is not None and getattr(self, "conv_state_cache", None) is not None
+        # state_vk: a kernel prefill leaves self.recurrent_state in the cache layout; decode must read the cache
+        assert has_cache or not self.state_vk, "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK needs the bound state caches"
         if has_cache and self._use_deltanet_decode_v3(hidden_states, N):
             # v3 gathers and scatters the states at the slots itself
             slots = state_slots[:N].to(torch.long)
@@ -980,7 +1012,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         elif has_cache:
             slots = state_slots[:N].to(torch.long)
             conv_state = self.conv_state_cache.index_select(0, slots).to(hidden_states.dtype)
-            rec_state = self.recurrent_state_cache.index_select(0, slots)
+            # S^T LAYOUT: back to HF [.., head_k_dim, head_v_dim] for the torch recurrence / per-op kernel
+            rec_state = self._rec_from_cache(self.recurrent_state_cache.index_select(0, slots))
         else:
             slots = None
             self._init_states(N, hidden_states.device, hidden_states.dtype)
@@ -1045,9 +1078,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         kv_mem = (self.recurrent_state * k_f.unsqueeze(-1)).sum(dim=-2)
         delta = (v_f - kv_mem) * b_f.unsqueeze(-1)
         self.recurrent_state = self.recurrent_state + k_f.unsqueeze(-1) * delta.unsqueeze(-2)
-        # Write the updated recurrent state back into the bound cache (float32).
+        # Write the updated recurrent state back into the bound cache (float32; S^T LAYOUT: HF -> cache layout).
         if self._decode_slots is not None:
-            self.recurrent_state_cache.index_copy_(0, self._decode_slots, self.recurrent_state.to(self.recurrent_state_cache.dtype))
+            self.recurrent_state_cache.index_copy_(0, self._decode_slots, self._rec_to_cache(self.recurrent_state).to(self.recurrent_state_cache.dtype))
         out = (self.recurrent_state * q_f.unsqueeze(-1)).sum(dim=-2)
         out = out.to(hidden_states.dtype)
 
@@ -1082,6 +1115,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # deltanet_decode_kernel_v3: one program (LNC-1), and the shapes of the v1/v2 kernels.
         return (
             envs.VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3
+            and not self.state_vk  # S^T LAYOUT: the v3 kernel reads and writes the cache in the HF layout
             and get_logical_nc_config() == 1
             and self._can_use_nki_deltanet_decode(x, num_rows)
         )
@@ -1145,8 +1179,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             o, conv_new, rec_new = kernel_out
         if slots is not None:
             self.conv_state_cache.index_copy_(0, slots, conv_new.to(self.conv_state_cache.dtype))
-            self.recurrent_state_cache.index_copy_(0, slots,
-                                                   rec_new.reshape(N, 1, Dk, Dv).to(self.recurrent_state_cache.dtype))
+            self.recurrent_state_cache.index_copy_(  # S^T LAYOUT: rec_new is HF [N, Dk, Dv]
+                0, slots, self._rec_to_cache(rec_new.reshape(N, 1, Dk, Dv)).to(self.recurrent_state_cache.dtype))
         else:
             self._decode_slots = None
             self.conv_state = conv_new
@@ -2447,6 +2481,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
 
         la, ex = self.linear_attn, self.mlp.experts
         assert self.input_layernorm.variance_epsilon == ex.rms_norm_eps == NORM_EPS and ex.norm_topk_prob
+        # S^T LAYOUT: the layer kernel gathers and scatters recurrent_state_cache in place; state_vk picks the layout
         assert la.conv_state_cache.dtype == torch.bfloat16 and la.recurrent_state_cache.dtype == torch.float32
         shape = hidden_states.shape
         H = shape[-1]
@@ -2462,7 +2497,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 gk["dn_conv_w"], gk["dn_gate_params"], gk["dn_norm_w"], gk["dn_w_out"], gk["post_g3"],
                 gk["router_w"], local_ids, *experts, gk["sh_gu"], gk["sh_d"], gk["sh_g"], dv_full=la.head_v_dim_full,
                 tp_mesh=tp_mesh, v_mesh=v_mesh, top_k=ex.num_experts_per_token, li=self.layer_idx, lt=self.type_idx,
-                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16), state_vk=la.state_vk)
             return y.reshape(shape).to(hidden_states.dtype)
         A = -la.A_log.float().exp()
         gate_params = torch.stack([A[0], la.dt_bias.float()[0]]).reshape(1, 2)
@@ -2475,11 +2510,11 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         if getattr(ex, "quantization", "bf16") == "mxfp4_w4a4":
             y, _, _ = wrap_nki(qwen35_dn_layer_kernel)[1](
                 *dn_args, ex.gate_up_mx_weight, ex.gate_up_mx_scale, ex.down_mx_weight, ex.down_mx_scale, *shared, **kw,
-                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16), state_vk=la.state_vk)
         else:
             y, _, _ = wrap_nki(qwen35_dn_layer_kernel_bf16)[1](
                 *dn_args, ex.gate_up_proj_weight, ex.down_proj_weight, *shared, **kw,
-                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16))
+                ar_bf16=bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_AR_BF16), state_vk=la.state_vk)
         return y.reshape(shape).to(hidden_states.dtype)
 
 
@@ -2768,6 +2803,8 @@ class Qwen3_5MoeModel(nn.Module):
             slots_k, local_ids, tp_mesh, v_mesh = dn[0]._dn_step_inputs(x, dn_slots, rank)
             step.update(dn_slots=slots_k, local_ids=local_ids)
             kw.update(dv_full=dn[0].linear_attn.head_v_dim_full, tp_mesh=tp_mesh, v_mesh=v_mesh)
+            if dn[0].linear_attn.state_vk:  # S^T LAYOUT (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK): the GK's caches
+                kw.update(state_vk=True)
         if at:
             st = at[0]._attn_step_inputs(x, positions, position_embeddings, attn_metadata, rank)
             step.update({k: st[k] for k in STEP_KEYS if k in st})
@@ -3130,6 +3167,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                     head_k_dim=la.head_k_dim,
                     head_v_dim=la.head_v_dim,
                     dtype=self.config.torch_dtype,
+                    state_vk=la.state_vk,
                 )
             )
         return DeltaNetStateSpec(layers=layers)

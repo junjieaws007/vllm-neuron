@@ -33,22 +33,23 @@ from .moe_block_common import rms_norm_rows
 @nki.jit
 def qwen35_dn_layer_kernel(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
                            post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
-                           v_mesh=None, top_k=10, li=None, lt=None, ar_bf16=False):
+                           v_mesh=None, top_k=10, li=None, lt=None, ar_bf16=False, state_vk=False):
+    # state_vk: rec_cache holds S^T (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK, deltanet_decode_v4_body)
     if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the DeltaNet layers)
         in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g = (
             t[li] for t in (in_gamma3, post_gamma3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g))
         w_in, conv_w, gate_params, norm_w, w_out = (t[lt] for t in (w_in, conv_w, gate_params, norm_w, w_out))
     moe_fn = mxfp4_moe_fn(post_gamma3, router_w, local_ids, wg, sg, wd, sd, sh_gu, sh_d, sh_g, top_k)
     return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
-                     wg.shape[0], dv_full, tp_mesh, v_mesh, nl.bfloat16 if ar_bf16 else nl.float32)
+                     wg.shape[0], dv_full, tp_mesh, v_mesh, nl.bfloat16 if ar_bf16 else nl.float32, state_vk)
 
 
 @nki.jit
 def qwen35_dn_layer_kernel_bf16(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
                                 post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, dv_full, tp_mesh,
-                                v_mesh=None, top_k=10, li=None, lt=None, ar_bf16=False):
+                                v_mesh=None, top_k=10, li=None, lt=None, ar_bf16=False, state_vk=False):
     """qwen35_dn_layer_kernel with the bf16 MoE block (bf16_moe_block.py, trn2): wgu [E_L, H, 2I] bf16 and
-    wd [E_L, I, H] bf16 are the local experts' weights in the model layout."""
+    wd [E_L, I, H] bf16 are the local experts' weights in the model layout. state_vk: as qwen35_dn_layer_kernel."""
     from .bf16_moe_block import bf16_moe_fn
 
     if li is not None:  # GK stacks [L, ...]: this layer's rows (li among all layers, lt among the DeltaNet layers)
@@ -59,13 +60,13 @@ def qwen35_dn_layer_kernel_bf16(x, in_gamma3, w_in, conv_cache, rec_cache, slots
         w_in, conv_w, gate_params, norm_w, w_out = (t[lt] for t in (w_in, conv_w, gate_params, norm_w, w_out))
     moe_fn = bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k)
     return _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
-                     wgu.shape[0], dv_full, tp_mesh, v_mesh, nl.bfloat16 if ar_bf16 else nl.float32)
+                     wgu.shape[0], dv_full, tp_mesh, v_mesh, nl.bfloat16 if ar_bf16 else nl.float32, state_vk)
 
 
 def _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out, moe_fn,
-              n_local_experts, dv_full, tp_mesh, v_mesh, ar_dtype=nl.float32):
-    """The DeltaNet decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step and ar_dtype
-    the dtype of the two all-reduces (see decode_layer_tail)."""
+              n_local_experts, dv_full, tp_mesh, v_mesh, ar_dtype=nl.float32, state_vk=False):
+    """The DeltaNet decode layer body shared by the MXFP4 and the bf16 kernels; moe_fn is the MoE step, ar_dtype
+    the dtype of the two all-reduces (see decode_layer_tail) and state_vk the recurrent-state layout."""
     N, H = x.shape
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
     rg_tp = ncc.ReplicaGroup([list(cell) for cell in tp_mesh])
@@ -76,13 +77,13 @@ def _dn_layer(x, in_gamma3, w_in, conv_cache, rec_cache, slots, conv_w, gate_par
     slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=slot_sb, src=slots, dge_mode=DGE)
     yb = dn_layer_rows(xb, in_gamma3, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, moe_fn,
-                       n_local_experts, dv_full, rg_tp, rg_v, ar_dtype)
+                       n_local_experts, dv_full, rg_tp, rg_v, ar_dtype, state_vk)
     nisa.dma_copy(dst=y, src=yb, dge_mode=DGE)
     return y, conv_cache, rec_cache
 
 
 def dn_layer_rows(xb, in_gamma3, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, moe_fn,
-                  n_local_experts, dv_full, rg_tp, rg_v, ar_dtype=nl.float32):
+                  n_local_experts, dv_full, rg_tp, rg_v, ar_dtype=nl.float32, state_vk=False):
     """_dn_layer on rows in SBUF: xb [N, H] bf16 (the layer input) and slot_sb [N, 1] int32 in SBUF, returns the layer
     output [N, H] bf16 in SBUF (a multi-layer kernel keeps the residual stream there). rg_tp / rg_v: ReplicaGroups."""
     N, H = xb.shape
@@ -92,17 +93,17 @@ def dn_layer_rows(xb, in_gamma3, w_in, conv_cache, rec_cache, slot_sb, conv_w, g
 
     # ---- DeltaNet mixer (v4 body) + mixer all-reduce ----
     mix = dn_mixer_rows(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, dv_full, rg_v,
-                        ar_dtype)
+                        ar_dtype, state_vk)
     return decode_layer_tail(xb, mix, moe_fn, rg_tp, n_local_experts)
 
 
 def dn_mixer_rows(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, dv_full, rg_v,
-                  ar_dtype=nl.float32):
+                  ar_dtype=nl.float32, state_vk=False):
     """The DeltaNet mixer (v4 body) on the normed rows hn [N, H] bf16 (SBUF): returns this rank's mixer partial
     [N, H] ar_dtype in private_hbm (the source of the mixer collective)."""
     mix = nl.ndarray(hn.shape, dtype=ar_dtype, buffer=nl.private_hbm)
     deltanet_decode_v4_body(hn, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, mix,
-                            dv_full, rg_v)
+                            dv_full, rg_v, state_vk=state_vk)
     return mix
 
 

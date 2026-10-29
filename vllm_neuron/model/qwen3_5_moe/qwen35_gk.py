@@ -90,12 +90,13 @@ def _kvdp(step, kv_mesh, kv_a2a):
 
 
 def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh, softmax_scale, top_k,
-             ar_bf16, sp=False, sp_row=None, kv_mesh=None, kv_a2a=True):
+             ar_bf16, sp=False, sp_row=None, kv_mesh=None, kv_a2a=True, state_vk=False):
     """experts: None (MXFP4: the routed experts are rows of the wg / sg / wd / sd stacks) or the bf16 routed experts,
     one (wgu, wd) per layer."""
     if sp:  # sp == "exact": the row norms bit-identical to sp=False (rms_norm_shard exact=True; for tests)
         return _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh,
-                           softmax_scale, top_k, ar_bf16, sp_row, exact=sp == "exact", kvdp=_kvdp(step, kv_mesh, kv_a2a))
+                           softmax_scale, top_k, ar_bf16, sp_row, exact=sp == "exact", kvdp=_kvdp(step, kv_mesh, kv_a2a),
+                           state_vk=state_vk)
     N, H = x.shape
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
     ar_dtype = nl.bfloat16 if ar_bf16 else nl.float32
@@ -115,7 +116,7 @@ def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_me
                 t = i_dn
                 xb = dn_layer_rows(xb, w["in_g3"][li], w["dn_w_in"][t], conv[t], rec[t], slot_sb,
                                    w["dn_conv_w"][t], w["dn_gate_params"][t], w["dn_norm_w"][t], w["dn_w_out"][t],
-                                   moe_fn, n_local, dv_full, rg_tp, rg_v, ar_dtype)
+                                   moe_fn, n_local, dv_full, rg_tp, rg_v, ar_dtype, state_vk)
                 i_dn += 1
             else:
                 t = i_at
@@ -217,7 +218,7 @@ def _sp_tail(x_sh, mix, moe_fn, post_gamma3, rg, n_local, exact, bf16_moe=False)
 
 
 def _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh, softmax_scale, top_k,
-                ar_bf16, sp_row, exact=False, kvdp=None):
+                ar_bf16, sp_row, exact=False, kvdp=None, state_vk=False):
     N, H = x.shape
     assert nl.num_programs(0) == 1 and len(tp_mesh) == 1 and N == len(tp_mesh[0]) and H % 128 == 0, \
         "sequence-parallel residual: LNC1, one TP group, one row per rank"
@@ -245,7 +246,7 @@ def _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp
                 nisa.dma_copy(dst=hn, src=hn_hbm, dge_mode=DGE)
                 mix = dn_mixer_rows(hn, w["dn_w_in"][t], conv[t], rec[t], slot_sb, w["dn_conv_w"][t],
                                     w["dn_gate_params"][t], w["dn_norm_w"][t], w["dn_w_out"][t], dv_full, rg_v,
-                                    ar_dtype)
+                                    ar_dtype, state_vk)
                 i_dn += 1
             else:
                 t = i_at
@@ -275,7 +276,8 @@ def make_qwen35_decode_gk(layer_types, bf16=False):
     slot per cache (cached per pattern). Call it as qwen35_decode_gk(x, **gk_stacks, **step, **caches, dv_full=...,
     tp_mesh=..., v_mesh=..., softmax_scale=..., top_k=..., ar_bf16=...). bf16: the bf16 MoE block, with the routed
     experts of layer l in the slots wgu_<l> / wd_<l>. Add sp=True, sp_row=... for the sequence-parallel residual and
-    kv_mesh=... (the KVDP rank tuples), kv_a2a for the KV data parallel attention."""
+    kv_mesh=... (the KVDP rank tuples), kv_a2a for the KV data parallel attention and state_vk for the transposed
+    DeltaNet recurrent-state caches."""
     layer_types = tuple(layer_types)
     if (layer_types, bf16) in _KERNELS:
         return _KERNELS[(layer_types, bf16)]
@@ -293,12 +295,12 @@ def make_qwen35_decode_gk(layer_types, bf16=False):
         else "None"
     src = (
         f"def qwen35_decode_gk({', '.join(params)}, sp_row=None, dv_full=None, tp_mesh=None, v_mesh=None, "
-        f"softmax_scale=1.0, top_k=10, ar_bf16=False, sp=False, kv_mesh=None, kv_a2a=True, "
+        f"softmax_scale=1.0, top_k=10, ar_bf16=False, sp=False, kv_mesh=None, kv_a2a=True, state_vk=False, "
         f"{', '.join(f'{k}=None' for k in KVDP_KEYS)}):\n"
         f"    return _gk_body(LAYER_TYPES, x, dict({', '.join(f'{k}={k}' for k in wkeys)}), "
         f"dict({', '.join(f'{k}={k}' for k in step_keys)}), [{', '.join(conv)}], [{', '.join(rec)}], "
         f"[{', '.join(kk)}], [{', '.join(vv)}], {experts}, dv_full, tp_mesh, v_mesh, softmax_scale, top_k, ar_bf16, "
-        f"sp, sp_row, kv_mesh, kv_a2a)\n"
+        f"sp, sp_row, kv_mesh, kv_a2a, state_vk)\n"
     )
     fname = f"<qwen35_decode_gk {len(layer_types)}L{' bf16' if bf16 else ''} {abs(hash(layer_types)):x}>"
     linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)  # source for tracebacks / inspect

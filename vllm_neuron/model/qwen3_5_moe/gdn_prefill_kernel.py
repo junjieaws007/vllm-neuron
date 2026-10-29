@@ -131,12 +131,13 @@ def _interleave(bodies, width):
 @nki.jit
 def gdn_prefill_kernel(
     q_h, k_h, kb_h, vb_h, g_h, eye, tril_incl, strict_lower, eye_d, inv_bd8, inv_bd32, inv_r8T, inv_r32T,
-    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1, interleave=1,
+    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1, interleave=1, state_vk=False,
 ):
     """Per-chunk GDN math + cross-chunk scan for H heads x N chunks. Compile-time ints: H, N, C (128), D, Dv (<= 128),
     inv_ndb = 3 (doubling steps of the stable inverse's 8 x 8 blocks). inv_bd8, inv_bd32 [C, C], inv_r8T, inv_r32T
     [3, C, C]: the inverse's masks (_stable_inverse). gbatch: the source branch's g-chain batching. interleave: chunk
-    bodies in flight at once (_interleave; 1 = one after another)."""
+    bodies in flight at once (_interleave; 1 = one after another). state_vk: the final state stored transposed,
+    [H, Dv, D] (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK's cache layout; one PE transpose per head)."""
     Tp = N * C
     kernel_assert(C == _PARTITION_MAX, "C (chunk) must be 128 (the source branch's free-axis C<128 inverse does not compile on trn3)")
     kernel_assert(D <= _PARTITION_MAX and Dv <= _PARTITION_MAX, "head dims must be <= 128")
@@ -145,7 +146,7 @@ def gdn_prefill_kernel(
     # size C (incl. C<D, e.g. C=32/64 with head_dim 128) is supported.
 
     out_hbm = nl.ndarray((H, Tp, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
-    state_hbm = nl.ndarray((H, D, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
+    state_hbm = nl.ndarray((H, Dv, D) if state_vk else (H, D, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
 
     # ---- constant tiles (once) ----
     eye_sb = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
@@ -364,7 +365,10 @@ def gdn_prefill_kernel(
         # ===== Stage 12: write out_i (static offset) =====
         nisa.dma_copy(dst=out_hbm[h, c0:c0 + C, 0:Dv], src=out_cd)
         if i == N - 1:
-            nisa.dma_copy(dst=state_hbm[h, 0:D, 0:Dv], src=S_sb)
+            if state_vk:
+                nisa.dma_copy(dst=state_hbm[h, 0:Dv, 0:D], src=_transpose(S_sb, D, Dv))
+            else:
+                nisa.dma_copy(dst=state_hbm[h, 0:D, 0:Dv], src=S_sb)
 
     _interleave((_body(h, i) for h in range(H) for i in range(N)), interleave)
 
@@ -535,29 +539,30 @@ def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, Dk=128, Dv=64):
     return q_h, k_h, kb_h, vb_h, g_h
 
 
-def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, chunk_size=128):
+def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, chunk_size=128, state_vk=False):
     """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: from the in_proj output p [B, T, NC] (gdn_prefill_prologue_kernel)
-    through gdn_prefill_kernel. Returns (out [B, T, 1, Dv] bf16, final state [B, 1, Dk, Dv] fp32), as
-    chunk_gated_delta_rule_nki on the torch path's conv and gates."""
+    through gdn_prefill_kernel. Returns (out [B, T, 1, Dv] bf16, final state [B, 1, Dk, Dv] fp32, or [B, 1, Dv, Dk] with
+    state_vk), as chunk_gated_delta_rule_nki on the torch path's conv and gates."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     B, T, _ = p.shape
     C = chunk_size
     q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, Dk=Dk, Dv=Dv)
     out, state = wrap_nki(gdn_prefill_kernel)[1](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), H=B,
-                                                 N=T // C, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8)
-    return out.reshape(B, T, 1, Dv).to(p.dtype), state.reshape(B, 1, Dk, Dv)
+                                                 N=T // C, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8,
+                                                 state_vk=state_vk)
+    return out.reshape(B, T, 1, Dv).to(p.dtype), state.reshape((B, 1, Dv, Dk) if state_vk else (B, 1, Dk, Dv))
 
 
-def chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128):
+def chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128, state_vk=False):
     """torch_chunk_gated_delta_rule_masked(query, key, value, g, beta, chunk_size, initial_state=None,
     output_final_state=True, use_qk_l2norm_in_kernel=True) with the chunk math and recurrence in gdn_prefill_kernel.
-    Returns (out [B, T, H, Dv] in query's dtype, final state [B, H, D, Dv] fp32)."""
+    Returns (out [B, T, H, Dv] in query's dtype, final state [B, H, D, Dv] fp32, or [B, H, Dv, D] with state_vk)."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     B, T, H, _ = query.shape
     tensors, c = gdn_prefill_inputs(query, key, value, g, beta, chunk_size)
-    out, state = wrap_nki(gdn_prefill_kernel)[1](*tensors, **c)
+    out, state = wrap_nki(gdn_prefill_kernel)[1](*tensors, **c, state_vk=state_vk)
     Tp, Dv = c["N"] * c["C"], c["Dv"]
     out = out.reshape(B, H, Tp, Dv)[:, :, :T].transpose(1, 2).contiguous().to(query.dtype)
-    return out, state.reshape(B, H, c["D"], Dv)
+    return out, state.reshape((B, H, Dv, c["D"]) if state_vk else (B, H, c["D"], Dv))

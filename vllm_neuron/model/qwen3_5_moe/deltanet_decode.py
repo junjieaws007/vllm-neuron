@@ -559,10 +559,11 @@ def deltanet_decode_kernel_v3(qkv, z, ab, conv_cache, rec_cache, slots, conv_w, 
 #   gated norm over the full value head: the local sum of squares is all-reduced over `mesh` (the v_split_group
 #                                     cells) when the head is split (dv_full > Dv), then Qwen3_5MoeRMSNormGated's ops
 #   out = fp32(o) @ w_out             w_out [Dv, H] fp32 (out_proj weight, transposed): this rank's fp32 partial
-# Outputs: out [N, H] fp32, then conv_cache and rec_cache (in place, as v3).
+# Outputs: out [N, H] fp32, then conv_cache and rec_cache (in place, as v3). state_vk: rec_cache's bytes per slot are
+# S^T (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK, see deltanet_decode_v4_body).
 @nki.jit
 def deltanet_decode_kernel_v4(hn, w_in, conv_cache, rec_cache, slots, conv_w, gate_params, norm_w, w_out,
-                              dv_full, mesh=None):
+                              dv_full, mesh=None, state_vk=False):
     N, H = hn.shape
     assert nl.num_programs(0) == 1 and N <= 128, "v4: one program, rows on the partitions"
     out = nl.ndarray((N, H), dtype=nl.float32, buffer=nl.shared_hbm)
@@ -572,19 +573,23 @@ def deltanet_decode_kernel_v4(hn, w_in, conv_cache, rec_cache, slots, conv_w, ga
     nisa.dma_copy(dst=slot_sb, src=slots, dge_mode=DGE)
     rg = ncc.ReplicaGroup([list(cell) for cell in mesh]) if mesh is not None else None
     deltanet_decode_v4_body(hn_sb, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, out,
-                            dv_full, rg)
+                            dv_full, rg, state_vk=state_vk)
     return out, conv_cache, rec_cache
 
 
 def deltanet_decode_v4_body(hn_sb, w_in, conv_cache, rec_cache, slot_sb, conv_w, gate_params, norm_w, w_out, out,
-                            dv_full, replica_group=None):
+                            dv_full, replica_group=None, state_vk=False):
     """The v4 decode mixer of one DeltaNet layer as a plain function (not @nki.jit), for deltanet_decode_kernel_v4 and
     for a multi-layer decode kernel, in the style of the GPT-OSS giga kernel's _decode_layer_body.
     hn_sb [N, H] bf16 and slot_sb [N, 1] int32 are in SBUF (the caller loads or computes them). The weights, the
     caches (updated in place at the slots) and out [N, H] fp32 (or bf16: the fp32 out_proj rounded to bf16) are HBM
-    tensors; out may be private_hbm, as the source of the caller's collective. replica_group: the cells of the split value heads (needed when dv_full > Dv)."""
+    tensors; out may be private_hbm, as the source of the caller's collective. replica_group: the cells of the split value heads (needed when dv_full > Dv).
+    state_vk: rec_cache's bytes per slot hold S^T [Dv, Dk] (k innermost; VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK; the
+    declared shape stays [.., Dk, Dv]) instead of S [Dk, Dv]: every pass of the recurrence is then contiguous (the
+    sums over k reduce the innermost axis, 2x the rate of a strided reduce), and exp(g) is folded into the first
+    product and the state update. Same values."""
     N, H = hn_sb.shape
-    Dk, Dv = rec_cache.shape[2], rec_cache.shape[3]
+    Dk, Dv = rec_cache.shape[2], rec_cache.shape[3]  # the declared shape (with state_vk the bytes per slot are S^T)
     CD = 2 * Dk + Dv
     CIN = w_in.shape[1]
     HT = H // 128
@@ -712,30 +717,50 @@ def deltanet_decode_v4_body(hn_sb, w_in, conv_cache, rec_cache, slot_sb, conv_w,
     S = nl.ndarray((Np, F), dtype=f32, buffer=nl.sbuf)
     nisa.memset(dst=S, value=0.0, engine=nisa.engine.gpsimd)
     slot_dma(S, at_slots(rs_flat, F))
-    nisa.tensor_scalar(dst=S, data=S, op0=nl.multiply, operand0=eg)  # S *= exp(g)
-
-    def kv_view(t):  # [n, k, v]: the state order
-        return t.ap(pattern=[[F, Np], [Dv, Dk], [1, Dv]])
-
-    def vk_view(t):  # [n, v, k]: k innermost, for the sums over k
-        return t.ap(pattern=[[F, Np], [1, Dv], [Dv, Dk]])
-
-    def bcast_v(t):  # [n, k] -> [n, k, v]
-        return t.ap(pattern=[[Dk, Np], [1, Dk], [0, Dv]])
-
     T = nl.ndarray((Np, F), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=kv_view(T), data1=kv_view(S), data2=bcast_v(kf), op=nl.multiply)
     kv = nl.ndarray((Np, Dv), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_reduce(dst=kv, op=nl.add, data=vk_view(T), axis=2)  # kv = S^T k
     delta = nl.ndarray((Np, Dv), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_tensor(dst=delta, data1=vf, data2=kv, op=nl.subtract)
-    nisa.tensor_scalar(dst=delta, data=delta, op0=nl.multiply, operand0=beta)
-    nisa.tensor_tensor(dst=kv_view(T), data1=bcast_v(kf), data2=delta.ap(pattern=[[Dv, Np], [0, Dk], [1, Dv]]),
-                       op=nl.multiply)  # k (x) delta
-    nisa.tensor_tensor(dst=S, data1=S, data2=T, op=nl.add)
-    nisa.tensor_tensor(dst=kv_view(T), data1=kv_view(S), data2=bcast_v(qs), op=nl.multiply)
     o = nl.ndarray((Np, Dv), dtype=f32, buffer=nl.sbuf)
-    nisa.tensor_reduce(dst=o, op=nl.add, data=vk_view(T), axis=2)  # o = S^T q
+    if state_vk:  # S^T [v, k] per row, k innermost: every pass contiguous
+        def vk_view(t):  # [n, v, k]: the state order
+            return t.ap(pattern=[[F, Np], [Dk, Dv], [1, Dk]])
+
+        def bcast_vk(t):  # [n, k] -> [n, v, k]
+            return t.ap(pattern=[[Dk, Np], [0, Dv], [1, Dk]])
+
+        # T = (S * exp(g)) * k: the decay folded in (the fp32 roundings of S *= exp(g), then S * k)
+        nisa.scalar_tensor_tensor(dst=vk_view(T), data=vk_view(S), op0=nl.multiply, operand0=eg, op1=nl.multiply,
+                                  operand1=bcast_vk(kf))
+        nisa.tensor_reduce(dst=kv, op=nl.add, data=vk_view(T), axis=2)  # kv = S^T k
+        nisa.tensor_tensor(dst=delta, data1=vf, data2=kv, op=nl.subtract)
+        nisa.tensor_scalar(dst=delta, data=delta, op0=nl.multiply, operand0=beta)
+        nisa.tensor_tensor(dst=vk_view(T), data1=bcast_vk(kf), data2=delta.ap(pattern=[[Dv, Np], [1, Dv], [0, Dk]]),
+                           op=nl.multiply)  # k (x) delta, as [n, v, k]
+        # S = S * exp(g) + k (x) delta
+        nisa.scalar_tensor_tensor(dst=S, data=S, op0=nl.multiply, operand0=eg, op1=nl.add, operand1=T)
+        nisa.tensor_tensor(dst=vk_view(T), data1=vk_view(S), data2=bcast_vk(qs), op=nl.multiply)
+        nisa.tensor_reduce(dst=o, op=nl.add, data=vk_view(T), axis=2)  # o = S^T q
+    else:
+        nisa.tensor_scalar(dst=S, data=S, op0=nl.multiply, operand0=eg)  # S *= exp(g)
+
+        def kv_view(t):  # [n, k, v]: the state order
+            return t.ap(pattern=[[F, Np], [Dv, Dk], [1, Dv]])
+
+        def vk_view(t):  # [n, v, k]: k innermost, for the sums over k
+            return t.ap(pattern=[[F, Np], [1, Dv], [Dv, Dk]])
+
+        def bcast_v(t):  # [n, k] -> [n, k, v]
+            return t.ap(pattern=[[Dk, Np], [1, Dk], [0, Dv]])
+
+        nisa.tensor_tensor(dst=kv_view(T), data1=kv_view(S), data2=bcast_v(kf), op=nl.multiply)
+        nisa.tensor_reduce(dst=kv, op=nl.add, data=vk_view(T), axis=2)  # kv = S^T k
+        nisa.tensor_tensor(dst=delta, data1=vf, data2=kv, op=nl.subtract)
+        nisa.tensor_scalar(dst=delta, data=delta, op0=nl.multiply, operand0=beta)
+        nisa.tensor_tensor(dst=kv_view(T), data1=bcast_v(kf), data2=delta.ap(pattern=[[Dv, Np], [0, Dk], [1, Dv]]),
+                           op=nl.multiply)  # k (x) delta
+        nisa.tensor_tensor(dst=S, data1=S, data2=T, op=nl.add)
+        nisa.tensor_tensor(dst=kv_view(T), data1=kv_view(S), data2=bcast_v(qs), op=nl.multiply)
+        nisa.tensor_reduce(dst=o, op=nl.add, data=vk_view(T), axis=2)  # o = S^T q
     slot_dma(at_slots(rs_flat, F), S)
 
     # ---- Stage C: gated RMSNorm (rows on partitions) ----

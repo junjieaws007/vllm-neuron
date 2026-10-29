@@ -103,6 +103,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool = False
@@ -638,6 +639,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sequences and G - 1 of them being masked out. The KV cache writes are unchanged. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT")) is True
+    ),
+    # Qwen3.5 DeltaNet recurrent-state cache transposed: each slot holds S^T [num_v_heads, head_v_dim, head_k_dim]
+    # (k innermost) instead of HF's [num_v_heads, head_k_dim, head_v_dim]. A deliberate deviation from the HF layout
+    # for a measured Neuron reason: the decode kernel (rows on partitions, S_n in the free dimension) sums over k for
+    # S^T k and S^T q, and a Vector-engine reduce over a strided k runs at half rate (13.8 vs 7.0 us per pass on trn3),
+    # while with k innermost every pass of the recurrence is contiguous; the decode kernel also folds the exp(g) decay
+    # into its first product and the state update (same fp32 roundings). Prefill writes the final state transposed and
+    # every decode path reads it so: the values are unchanged. Off by default (trn2 keeps the HF layout until ported).
+    "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK")) is True
     ),
     # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: only sequences of at least this many (padded) tokens take
     # the kernel; shorter ones keep NF.flash_attention's torch path.

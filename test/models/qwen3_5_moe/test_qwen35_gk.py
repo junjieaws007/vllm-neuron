@@ -312,3 +312,73 @@ def test_giga_kernel_kvdp_matches_the_giga_kernel():
     print("KVDP vs row groups, worst rel rms over the ranks: " + ", ".join(f"{k} {v:.2e}" for k, v in worst.items()))
     assert max(worst.values()) < 2e-2
     assert all(torch.equal(o[1], outs[0][1]) for o in outs), "the ranks' KVDP outputs differ"
+
+
+class _GkVariant(_Gk):
+    """The giga kernel (sequence-parallel residual, as the model runs it) with the default options and with VARIANT
+    (extra keyword options) on two copies of the caches; with VK the variant copy's recurrent-state caches hold the
+    bytes of S^T in the declared [.., Dk, Dv] shape (state_vk)."""
+    COPIES = ("gk", "var")
+    VARIANT = {}
+    VK = False
+
+    def __init__(self, st, dn, at):
+        super().__init__(st, dn, at)
+        if self.VK:
+            for i in range(2):
+                r = getattr(self, f"rec_var{i}")
+                setattr(self, f"rec_var{i}", r.transpose(-1, -2).contiguous().reshape(r.shape))
+
+    def forward(self, x, local_ids, dn_w_out, at_o, g, sp_row):
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        w, step, _, _, _, _ = self._inputs(local_ids, dn_w_out, at_o, g)
+        kw = dict(dv_full=tdn.DV, tp_mesh=self.mesh, softmax_scale=D ** -0.5, ar_bf16=True, sp_row=sp_row, sp=True)
+        y = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("gk"), **kw)[0]
+        y_var = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("var"), **kw, **self.VARIANT)[0]
+        gk, var = self._caches("gk"), self._caches("var")
+        return (y, y_var, *(t for k in gk for t in (gk[k], var[k])))
+
+
+def _run_variant(cls):
+    """Both runs of cls on every rank; returns the per-rank outputs and their names (y, then each cache)."""
+    from vllm_neuron.envs import get_compile_backend_name
+
+    if WORLD != N:
+        pytest.skip(f"needs one row per rank (N {N}, world {WORLD})")
+    x, st, dn, at = _stacks()
+    _, w_out0 = tdn._dn_tensors()
+    _, w_o0 = tat._attn_tensors()
+    w_out0 = w_out0 / WORLD
+    dn_w_outs = [torch.stack([w_out0 * (1.0 + r / WORLD), w_out0 * (1.0 - r / (2 * WORLD))]) for r in range(WORLD)]
+    at_os = [torch.stack([(w_o0.float() * (1.0 + r / WORLD) / G).to(torch.bfloat16),
+                          (w_o0.float() * (1.0 - r / (2 * WORLD)) / G).to(torch.bfloat16)]) for r in range(WORLD)]
+    group = [torch.tensor([[r // (WORLD // G)]], dtype=torch.int32) for r in range(WORLD)]
+    local_ids = [(torch.arange(tar.E_L, dtype=torch.float32) + r * tar.E_L).reshape(1, tar.E_L) for r in range(WORLD)]
+    rows = [torch.tensor([[r]], dtype=torch.int32) for r in range(WORLD)]
+    load = lambda: torch.compile(cls(st, dn, at).to("neuron:0"), fullgraph=True,  # noqa: E731
+                                 backend=get_compile_backend_name())
+    outs = tdn._run(load, [(x, local_ids[r], dn_w_outs[r], at_os[r], group[r], rows[r]) for r in range(WORLD)])
+    return outs, ["y"] + [f"{k}{i}" for k in ("conv", "rec", "k", "v") for i in range(2)]
+
+
+class _GkStateVk(_GkVariant):
+    VARIANT = dict(state_vk=True)
+    VK = True
+
+
+def test_giga_kernel_state_vk_matches_the_giga_kernel():
+    """state_vk (the DeltaNet recurrent-state caches hold S^T; VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK) vs the HF state
+    layout: the same math with the sums over k read contiguously (the same reduction order on trn3), so y and every
+    cache are expected bit-identical (the S^T caches transposed back)."""
+    outs, names = _run_variant(_GkStateVk)
+    for r, o in enumerate(outs):
+        for i, name in enumerate(names):
+            ref, var = o[2 * i], o[2 * i + 1]
+            if name.startswith("rec"):  # S^T bytes in the declared shape -> S
+                var = var.reshape(*var.shape[:-2], var.shape[-1], var.shape[-2]).transpose(-1, -2)
+            same = torch.equal(ref, var)
+            if r == 0 or not same:
+                d = (ref.float() - var.float()).abs().max().item()
+                print(f"rank {r} {name}: identical {same} (max |diff| {d:.3e})")
+            assert same, f"rank {r}: the state_vk giga kernel's {name} differs"

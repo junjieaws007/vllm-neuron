@@ -53,3 +53,20 @@ def test_gdn_prefill_kernel_matches_the_torch_path(B, T, C, run):
     tol = 1e-4
     assert torch.isfinite(out).all() and torch.isfinite(state).all()
     assert eo < tol and es < tol
+
+
+@pytest.mark.parametrize("B,T", [(1, 2176), (4, 2048)])
+def test_gdn_prefill_kernel_state_vk_is_the_transposed_state(B, T):
+    """state_vk (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: the final state stored as S^T [Dv, D] per head, the decode
+    cache layout) vs the default store: the same output and the transposed state, bit for bit (a PE transpose)."""
+    from vllm_neuron.model.qwen3_5_moe.gdn_prefill_kernel import gdn_prefill_inputs, gdn_prefill_kernel
+
+    q, k, v, gl, beta = _inputs(B, T, seed=T + B + 1)
+    tensors, c = gdn_prefill_inputs(q, k, v, gl, beta, chunk_size=128)
+    args = [t.numpy() for t in tensors]
+    out, state = (np.asarray(x, dtype=np.float32) for x in gdn_prefill_kernel[1](*args, **c))
+    out_vk, state_vk = (np.asarray(x, dtype=np.float32) for x in gdn_prefill_kernel[1](*args, **c, state_vk=True))
+    state_vk = state_vk.reshape(-1, DV, D).transpose(0, 2, 1)
+    print(f"B={B} T={T}: out equal {np.array_equal(out_vk, out)}, state^T equal "
+          f"{np.array_equal(state_vk, state.reshape(-1, D, DV))}")
+    assert np.array_equal(out_vk, out) and np.array_equal(state_vk, state.reshape(-1, D, DV))
