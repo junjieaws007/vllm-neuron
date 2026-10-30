@@ -831,7 +831,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS: in a compiled graph with bound caches the states stay locals.
         # A module attribute written in the graph is a fresh NEFF output allocated on every prefill call (2 per DeltaNet
         # layer); decode reads the caches. Eager runs, debug runs and runs without caches keep the attribute writes.
-        keep_attrs = (not envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS or bool(_DEBUG_DECODE)
+        keep_attrs = (not bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS) or bool(_DEBUG_DECODE)
                       or not torch.compiler.is_compiling() or state_slots is None
                       or getattr(self, "recurrent_state_cache", None) is None
                       or getattr(self, "conv_state_cache", None) is None)

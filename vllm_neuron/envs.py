@@ -108,7 +108,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
@@ -682,9 +682,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Qwen3.5 DeltaNet prefill in a compiled graph with bound state caches: keep the conv / recurrent states as locals
     # instead of writing the module attributes (each attribute written in the graph is a fresh NEFF output allocated on
-    # every prefill call, 2 per DeltaNet layer; decode reads the caches). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS")) is True
+    # every prefill call, 2 per DeltaNet layer; decode reads the caches). Unset: on for the bf16 checkpoint
+    # (model_bf16.bf16_switch; trn2 60L b128 short TTFT -23 ms, tokens identical at b1 / b32 / b128), off for MXFP4
+    # W4A4; "0" / "1" force it for both.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS")
     ),
     # Qwen3.5 DeltaNet prefill with the GDN prefill kernel: the causal conv, SiLU, padding mask, q/k l2norm, gates and
     # the kernel's input layout as one NKI kernel on the in_proj output (gdn_prefill_prologue_kernel) instead of ~550 us
