@@ -6023,11 +6023,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     [[cached_seq_len]], dtype=torch.int32, device=device
                 ),
                 "kv_segment_size": kv_segment_size,
+                # Match runtime: warmup must trace the same graph, so prefill_num_seqs here must
+                # equal the runtime batched-prefill fan-out (num_reqs for prefill, else 1), and the
+                # keys come in the runtime's order (_build_attention_metadata): code that iterates
+                # this dict (model_bf16.to_decode_rows) makes Dynamo guard on the key order.
+                "prefill_num_seqs": num_reqs if is_prefill else 1,
                 "full_block_table_tensor": full_block_table_tensor,
             }
-            # Match runtime: warmup must trace the same graph, so prefill_num_seqs here must
-            # equal the runtime batched-prefill fan-out (num_reqs for prefill, else 1).
-            attn_metadata_i["prefill_num_seqs"] = num_reqs if is_prefill else 1
             if swa_kv_pos_offset is not None:
                 attn_metadata_i["swa_kv_pos_offset"] = swa_kv_pos_offset
 

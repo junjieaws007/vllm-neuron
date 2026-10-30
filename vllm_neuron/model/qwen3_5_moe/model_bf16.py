@@ -408,7 +408,14 @@ KVDP_MIN_CTX = 1024
 
 
 DECODE_ROW_META_KEYS = ("slot_mapping", "block_table_tensor", "full_block_table_tensor", "raw_block_table_tensor",
-                        "state_slots", "seq_row_groups")
+                        "swa_kv_pos_offset", "state_slots", "seq_row_groups")
+# Every key the runner puts in an attn_metadata dict (attention and DeltaNet layers). to_decode_rows rebuilds the dicts
+# from this fixed tuple instead of iterating them: Dynamo guards on the order of a dict's keys once compiled code
+# iterates it, and the warmup's and the runtime's dicts need not be built in the same order.
+ATTN_META_KEYS = ("block_table_tensor", "slot_mapping", "max_query_len", "block_size", "max_blocks_per_seq",
+                  "decode_token_threshold", "cached_seq_len", "kv_segment_size", "prefill_num_seqs",
+                  "full_block_table_tensor", "raw_block_table_tensor", "swa_kv_pos_offset", "seq_row_groups",
+                  "state_slots")
 
 
 def to_decode_rows(perm, input_ids, positions, attn_metadata, sampling_params=None, logit_mask=None):
@@ -424,8 +431,14 @@ def to_decode_rows(perm, input_ids, positions, attn_metadata, sampling_params=No
     def rows(t, dim=0):
         return None if t is None else torch.index_select(t, dim, perm)
 
-    meta = {name: {k: rows(v) if k in DECODE_ROW_META_KEYS and isinstance(v, torch.Tensor) else v for k, v in m.items()}
-            for name, m in attn_metadata.items()}
+    def layer_rows(m):  # by ATTN_META_KEYS, not by iterating m (no guard on m's key order)
+        out = {k: rows(m[k]) if k in DECODE_ROW_META_KEYS and isinstance(m[k], torch.Tensor) else m[k]
+               for k in ATTN_META_KEYS if k in m}
+        assert len(out) == len(m), "to_decode_rows: an attn_metadata key outside ATTN_META_KEYS"
+        return out
+
+    # The layer names come in the same order at warmup and at runtime (attention groups, then DeltaNet layers).
+    meta = {name: layer_rows(m) for name, m in attn_metadata.items()}
     return (rows(input_ids), rows(positions, positions.dim() - 1), meta, rows(sampling_params), rows(logit_mask))
 
 

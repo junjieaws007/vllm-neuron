@@ -10,7 +10,8 @@ Run:
 import pytest
 import torch
 
-from vllm_neuron.model.qwen3_5_moe.model_bf16 import DECODE_ROW_META_KEYS, from_decode_rows, to_decode_rows
+from vllm_neuron.model.qwen3_5_moe.model_bf16 import (ATTN_META_KEYS, DECODE_ROW_META_KEYS, from_decode_rows,
+                                                      to_decode_rows)
 from vllm_neuron.vllm.worker.row_group_rows import RowGroupRows, decode_row_index
 
 B = 8
@@ -78,3 +79,19 @@ def test_one_token_per_row_only():
     ids, pos, meta, sp, mask = _inputs()
     with pytest.raises(AssertionError, match="one token per decode row"):
         to_decode_rows(perm, torch.cat([ids, ids]), torch.cat([pos, pos]), meta)
+
+
+def test_output_does_not_depend_on_the_key_order():
+    """The dicts are rebuilt by ATTN_META_KEYS, not by iterating them (Dynamo guards on an iterated dict's key order,
+    and the warmup and the runtime need not build them in the same order); an unknown key is refused."""
+    _, _, perm, _ = _step()
+    ids, pos, meta, sp, mask = _inputs()
+    rev = {name: dict(reversed(list(m.items()))) for name, m in meta.items()}
+    a, b = to_decode_rows(perm, ids, pos, meta)[2], to_decode_rows(perm, ids, pos, rev)[2]
+    for name in meta:
+        assert list(a[name]) == list(b[name]) == [k for k in ATTN_META_KEYS if k in meta[name]]
+        assert all(torch.equal(a[name][k], b[name][k]) if torch.is_tensor(a[name][k]) else a[name][k] == b[name][k]
+                   for k in a[name])
+    bad = {name: dict(m, unknown_key=1) for name, m in meta.items()}
+    with pytest.raises(AssertionError, match="outside ATTN_META_KEYS"):
+        to_decode_rows(perm, ids, pos, bad)
