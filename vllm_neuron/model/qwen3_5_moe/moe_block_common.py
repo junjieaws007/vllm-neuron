@@ -3,13 +3,36 @@
 the bf16x3 split of its fp32 scale, the router with this rank's local affinities and an SBUF identity. The MXFP4
 block (mxfp4_moe_block.py, trn3) and the bf16 block (trn2) share them."""
 
+import functools
+import inspect
+
 import nki.isa as nisa
 import nki.language as nl
+import nkilib.core.router_topk.router_topk as _router_topk_module
 from nkilib.core.router_topk.router_topk import XSBLayout_tp201__2
 from nkilib.core.router_topk.router_topk import router_topk as _router_topk
 from nkilib.core.utils.common_types import RouterActFnType
 
 NORM_EPS = 1e-6
+
+# The SBUF-weight branch of nkilib router_topk: the kernel detects w's buffer itself, so the signature doesn't show it.
+_ROUTER_SBUF_W_CHECK = "w.buffer == nl.sbuf"
+
+
+def router_topk_source_takes_sbuf_w(source: str) -> bool:
+    """Whether router_topk source text has the branch that takes w already in SBUF ([128, H/128, E])."""
+    return _ROUTER_SBUF_W_CHECK in source
+
+
+@functools.lru_cache(maxsize=None)
+def router_topk_takes_sbuf_w() -> bool:
+    """Whether the installed nkilib router_topk accepts the router weight already in SBUF, which load_router_w
+    (VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX) needs. Older nkilib reads w as [H, E] only."""
+    try:
+        return router_topk_source_takes_sbuf_w(inspect.getsource(_router_topk_module))
+    except (OSError, TypeError):
+        return False
+
 NCOL = 512  # moving free size per matmul = one 2 KiB PSUM bank of fp32
 DGE = nisa.dge_mode.none  # static DMA descriptors
 

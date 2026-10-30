@@ -95,13 +95,56 @@ def test_gdn_prefill_min_t_follows_the_checkpoint(monkeypatch, value, bf16, mxfp
     assert mb.gdn_prefill_min_t() == mxfp4
 
 
-@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
-def test_gk_router_after_mix_is_off_unless_set(monkeypatch, value, expected):
-    """VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX (the giga kernel loads the router weight after the mixer partial)
-    is opt-in."""
+@pytest.mark.parametrize("sbuf_w", [True, False])
+@pytest.mark.parametrize("bf16", [True, False])
+@pytest.mark.parametrize("value", [None, "0", "1"])
+def test_gk_router_after_mix_follows_the_checkpoint_and_nkilib(monkeypatch, caplog, value, bf16, sbuf_w):
+    """VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX (the giga kernel loads the router weight after the mixer partial):
+    unset, on for the bf16 checkpoint only when the installed nkilib router_topk takes the weight in SBUF; 0 / 1 force
+    it. The decision and its reason are logged."""
+    import logging
+
+    import vllm_neuron.model.qwen3_5_moe.model_bf16 as mb
+    import vllm_neuron.model.qwen3_5_moe.moe_block_common as mbc
+
     name = "VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX"
     if value is None:
         monkeypatch.delenv(name, raising=False)
     else:
         monkeypatch.setenv(name, value)
-    assert getattr(envs, name) is expected
+    assert getattr(envs, name) is (None if value is None else value == "1")
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", bf16)
+    monkeypatch.setattr(mbc, "router_topk_takes_sbuf_w", lambda: sbuf_w)
+    monkeypatch.setattr(mb, "_ROUTER_AFTER_MIX_LOGGED", set())
+    with caplog.at_level(logging.INFO, logger=mb.logger.name):
+        on = mb.gk_router_after_mix()
+    assert on is ((value == "1") if value is not None else (bf16 and sbuf_w))
+    assert f"router-after-mix {'on' if on else 'off'}" in caplog.text
+    if value is None and bf16 and not sbuf_w:
+        assert "nkilib router_topk lacks SBUF weight" in caplog.text
+
+
+def test_router_topk_sbuf_w_probe_reads_the_installed_kernel():
+    """The probe looks for router_topk's SBUF-weight branch in the installed kernel's source, not a version string."""
+    import inspect
+
+    import vllm_neuron.model.qwen3_5_moe.moe_block_common as mbc
+
+    src = inspect.getsource(mbc._router_topk_module)
+    assert mbc.router_topk_takes_sbuf_w() is mbc.router_topk_source_takes_sbuf_w(src)
+    without = src.replace(mbc._ROUTER_SBUF_W_CHECK, "w_input_in_sbuf_unsupported")
+    assert not mbc.router_topk_source_takes_sbuf_w(without)
+    assert mbc.router_topk_source_takes_sbuf_w(without + "\n    w_input_in_sbuf = " + mbc._ROUTER_SBUF_W_CHECK + "\n")
+
+
+def test_router_after_mix_is_resolved_at_model_init_not_in_the_decode_graph():
+    """The giga kernel's decode step (_gk_decode, traced by Dynamo) reads Qwen3_5MoeModel.router_after_mix, set in
+    __init__: calling gk_router_after_mix in the graph made Dynamo trace the nkilib source probe and failed the trace
+    (trn2 60L b128 short: "Parallel trace fork failed")."""
+    import inspect
+
+    import vllm_neuron.model.qwen3_5_moe.model_bf16 as mb
+
+    assert "gk_router_after_mix(" not in inspect.getsource(mb.Qwen3_5MoeModel._gk_decode)
+    assert "self.router_after_mix" in inspect.getsource(mb.Qwen3_5MoeModel._gk_decode)
+    assert "self.router_after_mix = gk_router_after_mix()" in inspect.getsource(mb.Qwen3_5MoeModel.__init__)

@@ -279,6 +279,31 @@ def bf16_switch(value: bool | None) -> bool:
     return _BF16_CHECKPOINT if value is None else value
 
 
+_ROUTER_AFTER_MIX_LOGGED: set = set()
+
+
+def gk_router_after_mix() -> bool:
+    """VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX for the bf16 giga kernel: an explicit value wins; unset, on for
+    the bf16 checkpoint when the installed nkilib router_topk takes the router weight in SBUF, else off. Logs the
+    decision and its reason once, so a slower run on an older nkilib is explainable. Call it outside compiled code
+    (Qwen3_5MoeModel.__init__): Dynamo can't trace the probe."""
+    from vllm_neuron.model.qwen3_5_moe.moe_block_common import router_topk_takes_sbuf_w
+
+    value = envs.VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX
+    if value is not None:
+        on, why = bool(value), f"VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX={int(bool(value))}"
+    elif not _BF16_CHECKPOINT:
+        on, why = False, "not the bf16 checkpoint"
+    elif router_topk_takes_sbuf_w():
+        on, why = True, "bf16 default; nkilib router_topk takes an SBUF weight"
+    else:
+        on, why = False, "nkilib router_topk lacks SBUF weight"
+    if (on, why) not in _ROUTER_AFTER_MIX_LOGGED:
+        _ROUTER_AFTER_MIX_LOGGED.add((on, why))
+        logger.info("bf16 giga kernel router-after-mix %s (%s)", "on" if on else "off", why)
+    return on
+
+
 def _prefill_rows(t: torch.Tensor) -> bool:
     """t holds more than 128 token rows (a prefill; decode batches have at most 128)."""
     return t.numel() // t.shape[-1] > 128
@@ -2724,6 +2749,9 @@ class Qwen3_5MoeModel(nn.Module):
         # The checkpoint of this model, before the layers are built (bf16_switch reads it in their __init__ too)
         global _BF16_CHECKPOINT
         _BF16_CHECKPOINT = getattr(getattr(config, "neuron_config", None), "quantization", None) != "mxfp4_w4a4"
+        # Resolved here, outside any compiled graph: the probe reads the installed nkilib source and logs, which Dynamo
+        # can't trace (the giga kernel's decode step reads this attribute).
+        self.router_after_mix = gk_router_after_mix()
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
@@ -2836,9 +2864,8 @@ class Qwen3_5MoeModel(nn.Module):
                 and mesh[0] == tuple(range(len(mesh[0]))):
             # sequence-parallel residual: this rank's row is its position in the TP group (= rank here)
             kw.update(sp=True, sp_row=rank.reshape(-1)[:1].to(torch.int32).reshape(1, 1))
-            if bf16:  # the router weight after the mixer partial (sequence-parallel bf16 path, opt-in)
-                if envs.VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX:
-                    kw.update(router_after_mix=True)
+            if bf16 and self.router_after_mix:  # the router weight after the mixer partial (sequence-parallel path)
+                kw.update(router_after_mix=True)
         caches = {}
         for i, layer in enumerate(dn):
             caches[f"conv_{i}"] = layer.linear_attn.conv_state_cache
