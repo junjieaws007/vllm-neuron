@@ -566,7 +566,7 @@ class Qwen3_5MoeRMSNormGated(nn.Module):
 class Qwen3_5MoeGatedDeltaNet(nn.Module):
     """Gated DeltaNet linear attention — pure PyTorch implementation with decode caching."""
 
-    def __init__(self, config: Qwen3_5MoeConfig, layer_idx: int):
+    def __init__(self, config: Qwen3_5MoeConfig, layer_idx: int, tp_group=None):
         super().__init__()
         self.layer_idx = layer_idx
         self.hidden_size = config.hidden_size
@@ -576,8 +576,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         self.head_v_dim = config.linear_value_head_dim
         self.conv_kernel_size = config.linear_conv_kernel_dim
 
-        # TP sharding
-        self.tp_group = get_tp_group()
+        # TP sharding. tp_group: a prefill row group (VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN, the row-group
+        # prefill), whose ranks shard the heads as a TP world of its size; None: the TP world.
+        self.row_group_instance = tp_group is not None
+        self.tp_group = tp_group if tp_group is not None else get_tp_group()
         self.world_size = self.tp_group.world_size
 
         self.key_dim = self.num_k_heads * self.head_k_dim
@@ -652,6 +654,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # in the cache layout too; decode reads the cache (asserted in _forward_decode).
         self.state_vk = bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK)  # unset: on for the bf16 checkpoint
         self._setup_weight_loaders()
+        if self.row_group_instance:
+            # load_weights passes the TP world rank: the row group's rank j = rank % group size loads shard j
+            for param in (self.w_in, self.w_out, self.conv1d.weight, self.dt_bias, self.A_log):
+                set_weight_loader(param, modulo_shard_loader(get_weight_loader(param), self.world_size))
 
     def _rec_to_cache(self, state: torch.Tensor) -> torch.Tensor:
         """A recurrent state [.., head_k_dim, head_v_dim] in the cache layout: with state_vk the bytes of S^T, viewed
@@ -2449,6 +2455,16 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         if self.layer_type == "linear_attention":
             self.linear_attn = Qwen3_5MoeGatedDeltaNet(config, layer_idx=layer_idx)
             self.self_attn = None
+            # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN (row-group prefill): a second DeltaNet sharded over each
+            # prefill row group (the attn_tp_size consecutive ranks of the decode attention row groups), used by large
+            # batched prefills (_dn_row_groups). Decode and other prefills keep linear_attn.
+            self.linear_attn_rg = None
+            tp = get_tp_group()
+            G_size = min(tp.world_size, config.num_attention_heads)
+            if (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN and tp.world_size > G_size
+                    and get_logical_nc_config() == 1 and config.linear_num_value_heads % G_size == 0):
+                self.linear_attn_rg = Qwen3_5MoeGatedDeltaNet(
+                    config, layer_idx=layer_idx, tp_group=_get_prefill_row_group(tp, G_size))
         else:
             self.self_attn = Qwen3_5MoeAttention(config, layer_idx=layer_idx)
             self.linear_attn = None
@@ -2473,7 +2489,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         # residual stream holds this rank's T / TP rows, and the normed rows are gathered for the mixer)
         residual = hidden_states
         hidden_states = prefill_rms_norm(self.input_layernorm, hidden_states)
-        if _PREFILL_SP and not is_decode:
+        rg_dn = self._dn_row_groups(hidden_states, is_decode, attn_metadata, rank)
+        if _PREFILL_SP and not is_decode and not rg_dn:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
 
         # Batched-prefill fan-out count (B_seq). Read once from this layer's own metadata so
@@ -2496,11 +2513,14 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                     state_slots = la_meta.get("state_slots")
             if self._use_dn_layer_kernel(residual, is_decode, state_slots):
                 return self._dn_layer_kernel_decode(residual, state_slots, rank, gk)
-            hidden_states = self.linear_attn(
-                hidden_states, is_decode=is_decode,
-                attention_mask=attention_mask, state_slots=state_slots,
-                num_prefill_seqs=num_prefill_seqs,
-            )
+            if rg_dn:
+                hidden_states = self._dn_row_group_prefill(hidden_states, attn_metadata, rank, attention_mask)
+            else:
+                hidden_states = self.linear_attn(
+                    hidden_states, is_decode=is_decode,
+                    attention_mask=attention_mask, state_slots=state_slots,
+                    num_prefill_seqs=num_prefill_seqs,
+                )
         else:
             if self._use_attn_layer_kernel(residual, attn_metadata):
                 return self._attn_layer_kernel_decode(residual, positions, position_embeddings, attn_metadata, rank,
@@ -2524,6 +2544,67 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
 
         return hidden_states
 
+
+    def _num_prefill_seqs(self, attn_metadata) -> int:
+        _meta = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn") if attn_metadata is not None else None
+        return _meta.get("prefill_num_seqs", 1) if _meta is not None else 1
+
+    def _dn_row_groups(self, normed: torch.Tensor, is_decode: bool, attn_metadata, rank) -> bool:
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN for this DeltaNet layer: a sequence-parallel batched prefill
+        whose sequences split evenly over the row groups, of at least VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS
+        rows. b1 and small prefills keep the TP-world DeltaNet."""
+        if getattr(self, "linear_attn_rg", None) is None or is_decode or not _PREFILL_SP or rank is None:
+            return False
+        G = self.tp_group.world_size // self.linear_attn_rg.world_size
+        rows = normed.shape[0] * self.tp_group.world_size
+        n = self._num_prefill_seqs(attn_metadata)
+        return n % G == 0 and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS
+
+    def _dn_row_group_prefill(self, normed: torch.Tensor, attn_metadata, rank, attention_mask):
+        """The DeltaNet mixer of a row-group prefill. normed: this rank's T / TP rows (the sequence-parallel layout,
+        group-major: they lie in block rank // group of the step). The row group all-gathers its T / G rows (its B / G
+        sequences), runs linear_attn_rg over them, and its out_proj partial is reduce-scattered over the group
+        (prefill_all_reduce on the group): this rank's T / TP rows of the mixer output, as the TP-world path gives them.
+        linear_attn_rg writes no cache; its final states go to linear_attn's TP128 decode caches through
+        _dn_row_group_handoff, right here in the layer."""
+        rg = self.linear_attn_rg
+        G = self.tp_group.world_size // rg.world_size
+        x = rg.tp_group.all_gather(normed, dim=0)
+        n = self._num_prefill_seqs(attn_metadata) // G
+        mask = attention_mask
+        if mask is not None and mask.dim() >= 2 and mask.shape[0] == n * G:
+            g = rank.reshape(-1)[:1].to(torch.int64) // rg.world_size
+            mask = _row_group_rows(mask, g, G)
+        out = rg(x, is_decode=False, attention_mask=mask, state_slots=None, num_prefill_seqs=n)
+        self._dn_row_group_handoff(attn_metadata)
+        return out
+
+    def _dn_row_group_handoff(self, attn_metadata) -> None:
+        """This layer's row-group final states (on linear_attn_rg: HF layout, this rank's v heads {2j, 2j + 1}, the
+        group's B / G sequences in step order) into the TP128 decode caches of linear_attn at the step's state slots,
+        through dn_state_handoff (trn3 decode). Once per layer, right after its mixer, as the TP-world prefill writes its
+        caches: with one handoff for all 45 layers after the layer loop, trn3 read back non-finite caches in ~20 of the
+        45 layers after a 128 x 64 prefill (a different set each run; 2026-10-30), the in-layer writes are clean.
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_NO_HANDOFF=1 skips it for prefill-only checks (decode then
+        reads stale states)."""
+        if os.environ.get("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_NO_HANDOFF", "0") == "1":
+            return
+        from .dn_state_handoff import dn_state_handoff
+
+        rg = self.linear_attn_rg
+        meta = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn") if attn_metadata is not None else None
+        slots = None
+        if meta is not None and meta.get("state_slots") is not None:
+            # the step's sequences only, as the TP-world prefill writes state_slots[:B] (the tensor covers the persistent
+            # batch's requests plus padding to padded_num_reqs)
+            slots = meta["state_slots"][:meta.get("prefill_num_seqs", 1)]
+        dn_state_handoff(
+            final_states=rg.recurrent_state.unsqueeze(0),  # [1, B_g, 2, Dk, Dv]
+            conv_states=rg.conv_state.unsqueeze(0),  # [1, B_g, conv_rg, KS - 1]
+            state_slots=slots,
+            targets=[self.linear_attn],
+            group_size=rg.world_size,
+        )
 
     def _use_dn_layer_kernel(self, hidden_states: torch.Tensor, is_decode: bool, state_slots) -> bool:
         # VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: the whole DeltaNet decode layer as one kernel (dn_layer_kernel.py,
@@ -3286,6 +3367,13 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 # DeltaNet layer weights
                 for name, keys in Qwen3_5MoeGatedDeltaNet.CHECKPOINT_KEYS.items():
                     mappings[f"{layer_prefix}.linear_attn.{name}"] = [f"{ckpt_prefix}.linear_attn.{k}" for k in keys]
+                if getattr(self.model.layers[layer_id], "linear_attn_rg", None) is not None:
+                    # the row-group DeltaNet: the same checkpoint tensors, sharded over its row group
+                    for name, keys in Qwen3_5MoeGatedDeltaNet.CHECKPOINT_KEYS.items():
+                        mappings[f"{layer_prefix}.linear_attn_rg.{name}"] = [
+                            f"{ckpt_prefix}.linear_attn.{k}" for k in keys]
+                    for name in ("conv1d.weight", "dt_bias", "A_log", "norm.weight"):
+                        mappings[f"{layer_prefix}.linear_attn_rg.{name}"] = f"{ckpt_prefix}.linear_attn.{name}"
                 mappings[f"{layer_prefix}.linear_attn.conv1d.weight"] = (
                     f"{ckpt_prefix}.linear_attn.conv1d.weight"
                 )
