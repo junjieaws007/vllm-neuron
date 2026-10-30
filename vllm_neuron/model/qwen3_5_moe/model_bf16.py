@@ -504,6 +504,19 @@ def _place_row_group(y: torch.Tensor, g: torch.Tensor, G: int) -> torch.Tensor:
     return out.reshape((G * y.shape[0],) + tuple(y.shape[1:]))
 
 
+def _prefill_slots_for_row_group(slot_mapping: torch.Tensor, seq_row_groups: torch.Tensor, num_seqs: int,
+                                 rank: torch.Tensor, group_size: int) -> torch.Tensor:
+    """Row-group-local KV (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV; the runner passes seq_row_groups, each request's
+    pinned decode row group, only then): this rank keeps the K/V of its own row group's requests only, so with per-group
+    block pools (group-local block ids) no other group's tokens land in its blocks. slot_mapping [num_seqs * T_pad]
+    (sequence-major) with -1, which paged_slot_indices sends to the null block, where the token's request is pinned to
+    another group than rank // group_size."""
+    T_pad = slot_mapping.shape[0] // num_seqs
+    tok_group = seq_row_groups[:num_seqs].to(torch.int64).repeat_interleave(T_pad)
+    mine = rank.reshape(-1)[:1].to(torch.int64) // group_size
+    return torch.where(tok_group == mine, slot_mapping, torch.full_like(slot_mapping, -1))
+
+
 def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
     return x * torch.rsqrt((x * x).sum(dim=dim, keepdim=True) + eps)
 
@@ -1511,6 +1524,11 @@ class Qwen3_5MoeAttention(nn.Module):
         cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
+        seq_row_groups = attn_metadata[layer_name].get("seq_row_groups")
+        if seq_row_groups is not None and rank is not None:  # row-group-local KV: this group's requests only
+            slot_mapping = _prefill_slots_for_row_group(
+                slot_mapping, seq_row_groups, attn_metadata[layer_name].get("prefill_num_seqs", 1), rank,
+                self.attn_tp_size)
         k_flat = k.reshape(-1, self.head_dim)
         v_flat = v.reshape(-1, self.head_dim)
         self._write_kv_cache(
