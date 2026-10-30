@@ -31,7 +31,6 @@ def _inputs():
     attn = {"slot_mapping": torch.arange(B) * 10, "block_table_tensor": torch.randint(0, 99, (B, 5), generator=g),
             "full_block_table_tensor": torch.randint(0, 99, (B, 5), generator=g), "max_query_len": 1,
             "block_size": 16, "max_blocks_per_seq": 5, "decode_token_threshold": 1}
-    attn["seq_row_groups"] = torch.tensor([3, 0, 2, 0, 1, -1, -1, -1], dtype=torch.int32)
     dn = {"state_slots": torch.arange(B, dtype=torch.int32) + 100, "prefill_num_seqs": 1}
     meta = {"layers.3.self_attn": attn, "layers.7.self_attn": attn, "layers.0.linear_attn": dn}
     return (torch.arange(B) + 1000, torch.arange(B) + 50, meta, torch.randn(B, 3, generator=g),

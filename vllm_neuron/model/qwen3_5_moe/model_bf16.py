@@ -408,13 +408,13 @@ KVDP_MIN_CTX = 1024
 
 
 DECODE_ROW_META_KEYS = ("slot_mapping", "block_table_tensor", "full_block_table_tensor", "raw_block_table_tensor",
-                        "swa_kv_pos_offset", "state_slots", "seq_row_groups")
+                        "swa_kv_pos_offset", "state_slots")
 # Every key the runner puts in an attn_metadata dict (attention and DeltaNet layers). to_decode_rows rebuilds the dicts
 # from this fixed tuple instead of iterating them: Dynamo guards on the order of a dict's keys once compiled code
 # iterates it, and the warmup's and the runtime's dicts need not be built in the same order.
 ATTN_META_KEYS = ("block_table_tensor", "slot_mapping", "max_query_len", "block_size", "max_blocks_per_seq",
                   "decode_token_threshold", "cached_seq_len", "kv_segment_size", "prefill_num_seqs",
-                  "full_block_table_tensor", "raw_block_table_tensor", "swa_kv_pos_offset", "seq_row_groups",
+                  "full_block_table_tensor", "raw_block_table_tensor", "swa_kv_pos_offset", "tok_row_groups",
                   "state_slots")
 
 
@@ -582,17 +582,17 @@ def _place_row_group(y: torch.Tensor, g: torch.Tensor, G: int) -> torch.Tensor:
     return out.reshape((G * y.shape[0],) + tuple(y.shape[1:]))
 
 
-def _prefill_slots_for_row_group(slot_mapping: torch.Tensor, seq_row_groups: torch.Tensor, num_seqs: int,
-                                 rank: torch.Tensor, group_size: int) -> torch.Tensor:
-    """Row-group-local KV (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV; the runner passes seq_row_groups, each request's
-    pinned decode row group, only then): this rank keeps the K/V of its own row group's requests only, so with per-group
-    block pools (group-local block ids) no other group's tokens land in its blocks. slot_mapping [num_seqs * T_pad]
-    (sequence-major) with -1, which paged_slot_indices sends to the null block, where the token's request is pinned to
-    another group than rank // group_size."""
-    T_pad = slot_mapping.shape[0] // num_seqs
-    tok_group = seq_row_groups[:num_seqs].to(torch.int64).repeat_interleave(T_pad)
+def _prefill_slots_for_row_group(slot_mapping: torch.Tensor, tok_row_groups: torch.Tensor, rank: torch.Tensor,
+                                 group_size: int) -> torch.Tensor:
+    """Row-group-local KV (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV; the runner passes tok_row_groups on prefill
+    steps only then): this rank keeps the K/V of its own row group's requests only, so with per-group block pools
+    (group-local block ids) no other group's tokens land in its blocks. slot_mapping [T] -> -1 (paged_slot_indices sends
+    it to the null block) where the token's request is pinned to another group than rank // group_size. tok_row_groups
+    [T] int32 is each token's request's group (-1 for a padding sequence), built once per step by the runner: repeating
+    per-sequence groups in the graph (repeat_interleave) cost ~185 ms per 128-sequence prefill step on trn3."""
+    assert tok_row_groups.shape == slot_mapping.shape, (tuple(tok_row_groups.shape), tuple(slot_mapping.shape))
     mine = rank.reshape(-1)[:1].to(torch.int64) // group_size
-    return torch.where(tok_group == mine, slot_mapping, torch.full_like(slot_mapping, -1))
+    return torch.where(tok_row_groups.to(torch.int64) == mine, slot_mapping, torch.full_like(slot_mapping, -1))
 
 
 def _l2norm(x: torch.Tensor, dim: int = -1, eps: float = 1e-6) -> torch.Tensor:
@@ -1603,11 +1603,9 @@ class Qwen3_5MoeAttention(nn.Module):
         cached_seq_len = attn_metadata[layer_name].get("cached_seq_len")
         kv_segment_size = attn_metadata[layer_name].get("kv_segment_size")
 
-        seq_row_groups = attn_metadata[layer_name].get("seq_row_groups")
-        if seq_row_groups is not None and rank is not None:  # row-group-local KV: this group's requests only
-            slot_mapping = _prefill_slots_for_row_group(
-                slot_mapping, seq_row_groups, attn_metadata[layer_name].get("prefill_num_seqs", 1), rank,
-                self.attn_tp_size)
+        tok_row_groups = attn_metadata[layer_name].get("tok_row_groups")
+        if tok_row_groups is not None and rank is not None:  # row-group-local KV: this group's requests only
+            slot_mapping = _prefill_slots_for_row_group(slot_mapping, tok_row_groups, rank, self.attn_tp_size)
         k_flat = k.reshape(-1, self.head_dim)
         v_flat = v.reshape(-1, self.head_dim)
         self._write_kv_cache(

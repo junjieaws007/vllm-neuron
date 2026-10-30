@@ -5776,13 +5776,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
 
-        # Row-group pinning (row-group-local KV): the row group of each row's request ([padded rows], -1 for a padding
-        # row), for the KV writes of a step whose sequences are not in row-group order (prefill). The decode step's rows
-        # are in pinned order already (decode_row_perm); the model gathers this with the other per-row entries.
-        if self._row_group_rows() is not None:
-            seq_row_groups = self._seq_row_groups(padded_num_reqs)
+        # Row-group pinning (row-group-local KV), prefill steps: each token's request's row group ([T], -1 for a padding
+        # sequence) for the prefill K/V write, whose sequences are not in row-group order (model_bf16
+        # _prefill_slots_for_row_group). Built here once per step, so no layer repeats per-sequence groups. A decode
+        # step's rows are in pinned order already (decode_row_perm) and need none.
+        if self._row_group_rows() is not None and not is_decode:
+            first = next(iter(attn_metadata.values()))  # a KV cache group's dict (DeltaNet's are added below)
+            tok_row_groups = self._tok_row_groups(first["slot_mapping"].shape[0], prefill_num_seqs)
             for _m in {id(m): m for m in attn_metadata.values()}.values():
-                _m["seq_row_groups"] = seq_row_groups
+                _m["tok_row_groups"] = tok_row_groups
 
         # DeltaNet (linear-attention) state-cache slots. Each request's recurrent + conv
         # state lives at a fixed slot keyed by its persistent batch index (mirrors how vLLM
@@ -6041,10 +6043,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
 
-        if self._row_group_rows() is not None:  # row-group pinning: the runtime's seq_row_groups (values irrelevant)
-            seq_row_groups = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+        if self._row_group_rows() is not None and is_prefill:  # row-group pinning: the runtime's tok_row_groups
+            tok_row_groups = torch.zeros(num_tokens, dtype=torch.int32, device=device)  # (values irrelevant)
             for _m in {id(m): m for m in attn_metadata.values()}.values():
-                _m["seq_row_groups"] = seq_row_groups
+                _m["tok_row_groups"] = tok_row_groups
 
         # DeltaNet state-cache slots (warmup). Values are irrelevant; only the shape must
         # match runtime (``[num_reqs]``) so the compiled graph input signature is identical
@@ -8265,13 +8267,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             for req_id, ids in zip(req_data.req_ids, req_data.new_block_ids)
         ]
 
-    def _seq_row_groups(self, padded_num_reqs: int) -> torch.Tensor:
-        """[padded_num_reqs] int32: the pinned row group of each InputBatch row's request, -1 for a padding row (the
-        attn_metadata entry "seq_row_groups"; a prefill step's KV write keeps its own group's requests by it)."""
+    def _tok_row_groups(self, num_tokens: int, num_seqs: int) -> torch.Tensor:
+        """[num_tokens] int32 (the attn_metadata entry "tok_row_groups" of a prefill step): the pinned row group of the
+        request of each token, -1 for a padding sequence; the step packs num_seqs sequences of num_tokens // num_seqs
+        tokens each (InputBatch order). A prefill step's K/V write keeps its own group's requests by it."""
+        assert num_tokens % num_seqs == 0, (num_tokens, num_seqs)
         rows = self._row_group_rows()
         n = self.input_batch.num_reqs
-        groups = [rows.group_of(r) for r in self.input_batch.req_ids[:n]]
-        return torch.tensor(groups + [-1] * (padded_num_reqs - n), dtype=torch.int32, device=self.device)
+        groups = [rows.group_of(r) for r in self.input_batch.req_ids[:min(n, num_seqs)]]
+        groups += [-1] * (num_seqs - len(groups))
+        tok = np.repeat(np.asarray(groups, dtype=np.int32), num_tokens // num_seqs)
+        return torch.from_numpy(tok).to(self.device)
 
     def _decode_row_kwargs(self, num_rows: int) -> dict:
         """The decode step's decode_row_perm / decode_row_inv (model_bf16.to_decode_rows / from_decode_rows): the

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Row-group pinning in the v1 runner (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV), CPU: the runner's
-_row_group_rows / _decode_row_kwargs over a stand-in InputBatch that keeps vLLM's compact rows (a removal leaves a hole
+_row_group_rows / _decode_row_kwargs / _tok_row_groups over a stand-in InputBatch that keeps vLLM's compact rows (a removal leaves a hole
 that condense() fills with the last row). Through random admit / finish sequences every request keeps its decode row
 and its row group while its InputBatch row moves, and the decode step's perm / inv map each decode row to the request's
 current compact row and back. With per-group KV block pools the runner pins a new request in the row group its
@@ -45,7 +45,7 @@ def _runner():
     r = types.SimpleNamespace(input_batch=_CompactBatch(), max_num_reqs=B, device=torch.device("cpu"))
     r._row_group_rows = types.MethodType(NeuronModelRunner._row_group_rows, r)
     r._decode_row_kwargs = types.MethodType(NeuronModelRunner._decode_row_kwargs, r)
-    r._seq_row_groups = types.MethodType(NeuronModelRunner._seq_row_groups, r)
+    r._tok_row_groups = types.MethodType(NeuronModelRunner._tok_row_groups, r)
     r._kv_blocks_per_group = types.MethodType(NeuronModelRunner._kv_blocks_per_group, r)
     r._to_group_local_block_ids = types.MethodType(NeuronModelRunner._to_group_local_block_ids, r)
     return r
@@ -89,10 +89,11 @@ def test_rows_stay_pinned_while_input_batch_rows_move(seed, monkeypatch):
             assert r // (B // 4) == rows.group_of(rid)  # the row group the model's attention gives row r
         holes = [r for r in range(B) if rows.req_at[r] is None]
         assert all(perm[r] == len(ids) for r in holes) or len(ids) == B
-        groups = run._seq_row_groups(B).tolist()  # the prefill KV write's per-sequence groups, in InputBatch order
-        assert groups == [pinned[rid] // (B // 4) for rid in ids] + [-1] * (B - len(ids))
-        live_rows = [r for r in range(B) if rows.req_at[r]]
-        assert [groups[perm[r]] for r in live_rows] == [r // (B // 4) for r in live_rows]  # decode order: by position
+        T_pad = 3  # a prefill step of these requests: each token's request's group (the prefill KV write's mask)
+        tok = run._tok_row_groups(len(ids) * T_pad, len(ids)).tolist()
+        assert tok == [pinned[rid] // (B // 4) for rid in ids for _ in range(T_pad)]
+        tok_pad = run._tok_row_groups((len(ids) + 1) * T_pad, len(ids) + 1).tolist()  # a padding sequence: -1
+        assert tok_pad[-T_pad:] == [-1] * T_pad and tok_pad[:-T_pad] == tok
     assert moved > 0, "the test must move InputBatch rows"
 
 
