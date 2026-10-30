@@ -149,3 +149,22 @@ def test_group_local_block_ids_pin_the_schedulers_group(monkeypatch):
         req_ids=["old"], new_block_ids=[([25],)]))  # a block of another group's pool
     with pytest.raises(AssertionError, match="outside row group 1"):
         run._to_group_local_block_ids(bad)
+
+
+def test_row_group_count_must_match_the_model(monkeypatch):
+    """The runner and the scheduler pin and pool by NUM_ROW_GROUPS; a model whose decode attention runs in another
+    number of row groups (e.g. TP64 at LNC-1: 2) is refused at startup."""
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+
+    class Attn(torch.nn.Module):
+        def __init__(self, g):
+            super().__init__()
+            self.num_attn_row_groups = g
+
+    run = _runner()
+    run.model = torch.nn.Sequential(Attn(4), Attn(4))
+    assert run._row_group_rows().num_groups == 4
+    run = _runner()
+    run.model = torch.nn.Sequential(Attn(2), Attn(2))
+    with pytest.raises(AssertionError, match="decode attention runs in \\[2\\]"):
+        run._row_group_rows()

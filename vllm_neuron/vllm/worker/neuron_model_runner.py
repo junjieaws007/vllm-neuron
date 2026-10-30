@@ -8214,6 +8214,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         if rows is None:
             from .row_group_rows import NUM_ROW_GROUPS, RowGroupRows
 
+            # The scheduler's pools and these rows use NUM_ROW_GROUPS; the model's attention runs in its own count of
+            # row groups (TP / the 32-rank attention groups at LNC-1). A mismatch would pin requests to groups the
+            # model doesn't use and read KV another group wrote: wrong tokens, no error.
+            modules = getattr(getattr(self, "model", None), "modules", None)
+            if modules is not None:
+                groups = {m.num_attn_row_groups for m in modules() if hasattr(m, "num_attn_row_groups")}
+                assert groups == {NUM_ROW_GROUPS}, (
+                    f"row-group pinning pins and pools by {NUM_ROW_GROUPS} row groups, but the model's decode attention "
+                    f"runs in {sorted(groups)} row group(s)")
             rows = self._rg_rows = RowGroupRows(self.max_num_reqs, NUM_ROW_GROUPS)
         return rows
 
