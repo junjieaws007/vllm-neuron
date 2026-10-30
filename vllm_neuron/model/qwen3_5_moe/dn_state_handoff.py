@@ -28,11 +28,16 @@ def handoff_payload_len(dk: int, dv_half: int, kc: int) -> int:
     return dk * dv_half + (2 * dk + dv_half) * kc
 
 
-def pack_dn_state_handoff(final_states: torch.Tensor, conv_states: torch.Tensor, state_vk: bool) -> torch.Tensor:
+def pack_dn_state_handoff(final_states: torch.Tensor, conv_states: torch.Tensor, state_vk: bool,
+                          final_states_vk: bool = False) -> torch.Tensor:
     """[4, L, B_g, P] fp32 send chunks of prefill rank (g, j); chunk t goes to decode rank 4 j + t (local v head t // 2,
-    Dv half t % 2). With state_vk the state rows are S^T (Dv / 2 rows of Dk), the bytes the decode cache holds."""
+    Dv half t % 2). With state_vk the state rows are S^T (Dv / 2 rows of Dk), the bytes the decode cache holds.
+    final_states_vk: final_states hold the bytes of S^T in their declared [Dk, Dv] shape (the producer's DN_STATE_VK
+    layout, e.g. the GDN kernel's cache layout) instead of HF S."""
     L, Bg, nh, dk, dv = final_states.shape
     assert nh == 2 and dv % 2 == 0 and final_states.dtype == torch.float32
+    if final_states_vk:  # S^T bytes -> HF S
+        final_states = final_states.reshape(L, Bg, nh, dv, dk).transpose(-1, -2)
     dvh = dv // 2
     _, _, cd, kc = conv_states.shape
     assert cd == 2 * dk + nh * dv and conv_states.dtype == torch.bfloat16
@@ -129,13 +134,15 @@ def dn_state_a2a_kernel(x, cells=()):
     return out
 
 
-def dn_state_handoff(final_states, conv_states, state_slots, targets, group_size=32):
+def dn_state_handoff(final_states, conv_states, state_slots, targets, group_size=32, final_states_vk=False):
     """The row-group prefill's end-of-step entry point (Qwen3_5MoeModel.forward, once after the layer loop): pack this
     TP32 rank's final states, exchange them, write the TP128 decode caches of `targets` (the layers' TP128 GatedDeltaNet
-    modules) at state_slots (all B sequences of the step, step order; rank 32 g + j's are [g B_g, (g + 1) B_g))."""
+    modules) at state_slots (all B sequences of the step, step order; rank 32 g + j's are [g B_g, (g + 1) B_g)).
+    final_states_vk: the layout of final_states (the producing module's state_vk); the targets' state_vk sets the
+    caches' layout, so producer and consumer layouts are both explicit."""
     assert group_size == 32
     state_vk = bool(targets[0].state_vk)
     assert all(bool(t.state_vk) == state_vk for t in targets)
-    recv = dn_state_exchange(pack_dn_state_handoff(final_states, conv_states, state_vk))
+    recv = dn_state_exchange(pack_dn_state_handoff(final_states, conv_states, state_vk, final_states_vk))
     unpack_dn_state_handoff(recv, state_slots, [t.recurrent_state_cache for t in targets],
                             [t.conv_state_cache for t in targets])

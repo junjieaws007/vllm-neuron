@@ -47,9 +47,10 @@ class _SimA2A:
         return out
 
 
+@pytest.mark.parametrize("src_vk", [False, True])  # the producer's layout: HF S, or S^T bytes (its DN_STATE_VK)
 @pytest.mark.parametrize("max_bytes", [None, 1000])  # one exchange; pieces of <= 1000 bytes (padded tail)
 @pytest.mark.parametrize("state_vk", [False, True])
-def test_dn_state_handoff_lands_where_decode_reads(state_vk, max_bytes, monkeypatch):
+def test_dn_state_handoff_lands_where_decode_reads(state_vk, max_bytes, src_vk, monkeypatch):
     g_ = torch.Generator().manual_seed(3)
     L, B, dk, dv, kc = 3, 8, 8, 8, 3  # small head dims; the routing doesn't depend on them
     bg, dvh = B // 4, dv // 2
@@ -75,8 +76,11 @@ def test_dn_state_handoff_lands_where_decode_reads(state_vk, max_bytes, monkeypa
             targets[r] = [types.SimpleNamespace(
                 state_vk=state_vk, recurrent_state_cache=torch.zeros(n_slots, 1, dk, dvh),
                 conv_state_cache=torch.zeros(n_slots, 2 * dk + dvh, kc, dtype=torch.bfloat16)) for _ in range(L)]
-            hd.dn_state_handoff(S[:, seq, 2 * j:2 * j + 2], torch.cat([q, k, v], dim=2), slots, targets[r],
-                                group_size=GS)
+            fs = S[:, seq, 2 * j:2 * j + 2]
+            if src_vk:  # the producer hands over S^T bytes in the declared [Dk, Dv] shape
+                fs = fs.transpose(-1, -2).contiguous().reshape(fs.shape)
+            hd.dn_state_handoff(fs, torch.cat([q, k, v], dim=2), slots, targets[r], group_size=GS,
+                                final_states_vk=src_vk)
         except BaseException as e:  # noqa: BLE001
             errors.append((r, e))
             sim.barrier.abort()
