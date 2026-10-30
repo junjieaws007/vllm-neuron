@@ -2785,6 +2785,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         for req_id in unscheduled_req_ids:
             self.input_batch.remove_request(req_id)
 
+        # Per-group KV block pools: pin each new request's decode row in the row group its blocks come from, and keep
+        # the block ids group-local (this rank's KV cache holds its group's blocks only).
+        if getattr(self, "_kv_pools_blocks_per_group", None) is not None:
+            self._to_group_local_block_ids(scheduler_output)
+
         reqs_to_add: list[CachedRequestState] = []
         # Add new requests to the cached states.
         for new_req_data in scheduler_output.scheduled_new_reqs:
@@ -8207,10 +8212,49 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             return None
         rows = getattr(self, "_rg_rows", None)
         if rows is None:
-            from .row_group_rows import RowGroupRows
+            from .row_group_rows import NUM_ROW_GROUPS, RowGroupRows
 
-            rows = self._rg_rows = RowGroupRows(self.max_num_reqs, 4)
+            rows = self._rg_rows = RowGroupRows(self.max_num_reqs, NUM_ROW_GROUPS)
         return rows
+
+    def _kv_blocks_per_group(self, kv_cache_config: KVCacheConfig) -> int | None:
+        """Per-group KV block pools (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS, vllm/core/row_group_kv_pools.py):
+        the blocks of one row group's pool, which is what this rank allocates (scheduler block g * M + j is local
+        block j of group g), or None with the pools off."""
+        self._kv_pools_blocks_per_group = None
+        if not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS:
+            return None
+        from .row_group_rows import NUM_ROW_GROUPS
+
+        assert self._row_group_rows() is not None, (
+            "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS needs VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV")
+        assert len(kv_cache_config.kv_cache_groups) == 1, "per-group KV block pools: one KV cache group"
+        M = kv_cache_config.num_blocks // NUM_ROW_GROUPS
+        spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
+        need = spec.max_num_blocks_per_req(self.vllm_config, self.max_model_len)
+        if need > M - 1:
+            raise ValueError(
+                f"per-group KV block pools: a request of max_model_len {self.max_model_len} needs {need} blocks, but a "
+                f"row group's pool has {M - 1} ({kv_cache_config.num_blocks} blocks over {NUM_ROW_GROUPS} groups)")
+        self._kv_pools_blocks_per_group = M
+        return M
+
+    def _to_group_local_block_ids(self, scheduler_output: "SchedulerOutput") -> None:
+        """Per-group KV block pools: the scheduler's block ids of this step -> group-local ids, in place of the
+        scheduler output's lists (new lists; the scheduler's own lists are not changed). A new request's decode row is
+        pinned in the row group its blocks come from; the row of a running or resumed request stays."""
+        from .row_group_rows import group_of_block_ids, to_group_local
+
+        M, rows = self._kv_pools_blocks_per_group, self._row_group_rows()
+        for new_req_data in scheduler_output.scheduled_new_reqs:
+            g = group_of_block_ids(new_req_data.block_ids, M)
+            rows.assign(new_req_data.req_id, group=g)
+            new_req_data.block_ids = to_group_local(new_req_data.block_ids, g, M)
+        req_data = scheduler_output.scheduled_cached_reqs
+        req_data.new_block_ids = [
+            to_group_local(ids, rows.group_of(req_id), M)
+            for req_id, ids in zip(req_data.req_ids, req_data.new_block_ids)
+        ]
 
     def _seq_row_groups(self, padded_num_reqs: int) -> torch.Tensor:
         """[padded_num_reqs] int32: the pinned row group of each InputBatch row's request, -1 for a padding row (the
@@ -11296,6 +11340,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Gate on the model capability flag so every non-GK model keeps the stock
         # per-tensor allocation below.
         if getattr(self.model, "use_stacked_kv_cache", False):
+            assert not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS, "per-group KV block pools: not on the GK path"
             return self._initialize_stacked_kv_cache(kv_cache_config)
 
         # Initialize the KV Cache tensors
@@ -11306,6 +11351,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # skip allocation and fall through so bind_kv_cache runs with empty caches.
         if tensors:
             num_blocks = kv_cache_config.num_blocks
+            blocks_per_group = self._kv_blocks_per_group(kv_cache_config)
 
             for tensor_index, tensor in enumerate(tensors):
                 # With ``layer_stride`` one KVCacheTensor spans several layers back to back, so
@@ -11322,6 +11368,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 else:
                     span = tensor.size
                     _layer_names = _kv_tensor_layer_names(tensor)
+                if blocks_per_group is not None:
+                    # per-group KV block pools: this rank holds its row group's blocks only (group-local ids)
+                    assert span % num_blocks == 0, (span, num_blocks)
+                    span = span // num_blocks * blocks_per_group
                 for layer_index, layer_name in enumerate(_layer_names):
                     # Key on the BUFFER IDENTITY, never on a raw byte offset. Without
                     # ``layer_stride`` every tensor reports ``offset == 0``, which aliases layers.
@@ -11337,6 +11387,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                         )
                         _layer_slices[key] = raw_tensor
                     kv_cache_raw_tensors[layer_name] = raw_tensor
+
+        if tensors and blocks_per_group is not None:
+            per_core = sum(t.numel() for t in _layer_slices.values())
+            logger.info(
+                "Per-group KV block pools: %d of the scheduler's %d blocks per rank, KV %.2f GiB per core "
+                "(%.2f GiB for the same blocks without the pools)", blocks_per_group, num_blocks, per_core / 2**30,
+                per_core / blocks_per_group * num_blocks / 2**30)
 
         # Cache raw.view(dtype) per (raw_tensor, dtype) so layers pooled onto one
         # buffer reuse ONE reinterpret -> their K/V share a single ._base.

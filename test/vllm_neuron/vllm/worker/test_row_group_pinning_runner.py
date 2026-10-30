@@ -3,7 +3,9 @@
 _row_group_rows / _decode_row_kwargs over a stand-in InputBatch that keeps vLLM's compact rows (a removal leaves a hole
 that condense() fills with the last row). Through random admit / finish sequences every request keeps its decode row
 and its row group while its InputBatch row moves, and the decode step's perm / inv map each decode row to the request's
-current compact row and back.
+current compact row and back. With per-group KV block pools the runner pins a new request in the row group its
+scheduler block ids come from and hands on group-local ids (_to_group_local_block_ids), and a rank keeps one group's
+pool (_kv_blocks_per_group).
 
 Run:
     pytest test/vllm_neuron/vllm/worker/test_row_group_pinning_runner.py -v
@@ -44,6 +46,8 @@ def _runner():
     r._row_group_rows = types.MethodType(NeuronModelRunner._row_group_rows, r)
     r._decode_row_kwargs = types.MethodType(NeuronModelRunner._decode_row_kwargs, r)
     r._seq_row_groups = types.MethodType(NeuronModelRunner._seq_row_groups, r)
+    r._kv_blocks_per_group = types.MethodType(NeuronModelRunner._kv_blocks_per_group, r)
+    r._to_group_local_block_ids = types.MethodType(NeuronModelRunner._to_group_local_block_ids, r)
     return r
 
 
@@ -99,3 +103,49 @@ def test_decode_bucket_must_be_the_pinned_rows(monkeypatch):
     run._row_group_rows().assign("a")
     with pytest.raises(AssertionError, match="decode bucket"):
         run._decode_row_kwargs(8)
+
+
+def _kv_config(num_blocks):
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheConfig, KVCacheGroupSpec
+
+    spec = FullAttentionSpec(block_size=16, num_kv_heads=1, head_size=8, dtype=torch.bfloat16)
+    return KVCacheConfig(num_blocks=num_blocks, kv_cache_tensors=[],
+                         kv_cache_groups=[KVCacheGroupSpec(layer_names=["layers.3.self_attn"], kv_cache_spec=spec)])
+
+
+def test_kv_blocks_per_group(monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+    run = _runner()
+    run.vllm_config = types.SimpleNamespace(parallel_config=types.SimpleNamespace(decode_context_parallel_size=1))
+    run.max_model_len = 16 * 9
+    assert run._kv_blocks_per_group(_kv_config(43)) is None and run._kv_pools_blocks_per_group is None
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS", "1")
+    assert run._kv_blocks_per_group(_kv_config(43)) == 10 and run._kv_pools_blocks_per_group == 10
+    with pytest.raises(ValueError, match="needs 9 blocks, but a row group's pool has 8"):
+        run._kv_blocks_per_group(_kv_config(36))
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV")
+    run = _runner()
+    run.max_model_len = 16
+    with pytest.raises(AssertionError, match="needs VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV"):
+        run._kv_blocks_per_group(_kv_config(43))
+
+
+def test_group_local_block_ids_pin_the_schedulers_group(monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+    run = _runner()
+    run._kv_pools_blocks_per_group = 10
+    rows = run._row_group_rows()
+    rows.assign("old", group=1)
+    sched_new = types.SimpleNamespace(req_id="new", block_ids=([31, 32],))
+    scheduler_ids = sched_new.block_ids
+    cached = types.SimpleNamespace(req_ids=["old", "idle"], new_block_ids=[([15],), None])
+    rows.assign("idle", group=0)
+    out = types.SimpleNamespace(scheduled_new_reqs=[sched_new], scheduled_cached_reqs=cached)
+    run._to_group_local_block_ids(out)
+    assert rows.group_of("new") == 3 and rows.row_of["new"] == 3 * (B // 4)  # the lowest free row of group 3
+    assert sched_new.block_ids == ([1, 2],) and scheduler_ids == ([31, 32],)  # the scheduler's lists unchanged
+    assert cached.new_block_ids == [([5],), None]
+    bad = types.SimpleNamespace(scheduled_new_reqs=[], scheduled_cached_reqs=types.SimpleNamespace(
+        req_ids=["old"], new_block_ids=[([25],)]))  # a block of another group's pool
+    with pytest.raises(AssertionError, match="outside row group 1"):
+        run._to_group_local_block_ids(bad)

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """RowGroupRows (pinned decode rows for row-group-local KV): admission to the least-loaded group, rows kept for the
 request's lifetime through any admit / finish order, decode_index mapping decode rows to InputBatch positions with
-padding rows, and the same rows on every rank for the same admissions.
+padding rows, and the same rows on every rank for the same admissions. With per-group KV block pools: admission to
+the scheduler's group, the group read off the block ids, and the group-local ids.
 
 Run:
     pytest test/vllm_neuron/vllm/worker/test_row_group_rows.py -v
@@ -10,7 +11,8 @@ import random
 
 import pytest
 
-from vllm_neuron.vllm.worker.row_group_rows import RowGroupRows, decode_row_index
+from vllm_neuron.vllm.worker.row_group_rows import (RowGroupRows, decode_row_index, group_of_block_ids,
+                                                    to_group_local)
 
 
 def test_admission_balances_groups_in_order():
@@ -96,3 +98,26 @@ def test_decode_row_index_full_batch():
     assert sorted(perm) == list(range(8)) and all(perm[inv[i]] == i for i in range(8))
     assert [compact[perm[r]] for r in range(8)] == [rows.req_at[r] for r in range(8)]
 
+
+def test_assign_in_the_schedulers_group():
+    rows = RowGroupRows(8, 4)
+    assert [rows.assign(r, group=3) for r in ("a", "b")] == [6, 7]
+    assert rows.assign("c") == 0  # without a group: least-loaded
+    assert rows.assign("a", group=3) == 6  # an admitted request keeps its row
+    with pytest.raises(AssertionError):
+        rows.assign("a", group=1)
+    with pytest.raises(AssertionError, match="row group 3 taken"):
+        rows.assign("d", group=3)
+
+
+def test_group_of_block_ids_and_group_local_ids():
+    M = 10
+    assert group_of_block_ids(([21, 29, 25],), M) == 2
+    assert to_group_local(([21, 29, 25],), 2, M) == ([1, 9, 5],)
+    assert to_group_local(None, 2, M) is None
+    assert to_group_local(([],), 2, M) == ([],)
+    for bad in (([21, 30],), ([20],), ([0],)):  # another group's block, or a reserved local block 0
+        with pytest.raises(AssertionError):
+            group_of_block_ids(bad, M)
+    with pytest.raises(AssertionError, match="outside row group 1"):
+        to_group_local(([21],), 1, M)

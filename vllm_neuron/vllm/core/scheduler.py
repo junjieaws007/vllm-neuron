@@ -167,6 +167,17 @@ class NeuronScheduler(Scheduler):
         self.model_name = vllm_config.model_config.model
         self._align_cut_prefill_chunks = self._needs_chunk_alignment(vllm_config)
 
+        # Per-group KV block pools (row-group-local KV): each request's KV blocks come from its decode row group's pool.
+        self._row_group_kv_pools = None
+        if envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS:
+            from vllm_neuron.vllm.core.row_group_kv_pools import RowGroupKVPools
+            from vllm_neuron.vllm.worker.row_group_rows import NUM_ROW_GROUPS
+
+            assert envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV, (
+                "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS needs VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV")
+            self._row_group_kv_pools = RowGroupKVPools(
+                self.kv_cache_manager, NUM_ROW_GROUPS, self.max_num_seqs // NUM_ROW_GROUPS)
+
         self._instrument_encoder_cache_manager()
         self._cap_encoder_budget_to_bucket(vllm_config)
 
@@ -374,6 +385,12 @@ class NeuronScheduler(Scheduler):
         self._max_kv_concurrent = (
             max_concurrent if max_concurrent > 0 else self.max_num_seqs
         )
+        if self._row_group_kv_pools is not None:
+            # Per-group KV block pools: what every group's own pool holds (vLLM's count above is over all N blocks,
+            # including each group's reserved local block 0), so no group runs short at the cap.
+            max_concurrent = min(max_concurrent if max_concurrent > 0 else self.max_num_seqs,
+                                 self._row_group_kv_pools.max_full_length_requests(self.max_model_len, block_size))
+            self._max_kv_concurrent = max_concurrent
 
         # A prefill step hides the running decodes from the base scheduler. When
         # the base scheduler then cannot allocate KV blocks for the prefill, the
@@ -618,6 +635,8 @@ class NeuronScheduler(Scheduler):
         kv_xfer_params, ec_xfer_params = super()._free_request(
             request, delay_free_blocks
         )
+        if self._row_group_kv_pools is not None:
+            self._row_group_kv_pools.release(request.request_id)
         if not self._ec_locator_by_mm_hash:
             return kv_xfer_params, ec_xfer_params
         # KNOWN LIMITATION (prototype): the emitted locator is not guaranteed

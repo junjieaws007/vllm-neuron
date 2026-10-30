@@ -1774,6 +1774,12 @@ class NeuronWorker(WorkerBase):
             available = self._determine_available_memory_cpu()
         else:
             available = self._determine_available_memory_neuron()
+        if envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS:
+            # Per-group KV block pools: a rank allocates one row group's pool, so the scheduler gets the blocks of all
+            # the groups' pools for this memory (NeuronModelRunner._kv_blocks_per_group).
+            from vllm_neuron.vllm.worker.row_group_rows import NUM_ROW_GROUPS
+
+            available *= NUM_ROW_GROUPS
         available = self._cap_kv_budget_for_stacked_gk(available)
         return self._reserve_dense_attention_pages(available)
 

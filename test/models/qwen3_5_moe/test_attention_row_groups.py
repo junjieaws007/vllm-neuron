@@ -220,3 +220,27 @@ def test_row_group_local_kv_startup_guard(monkeypatch):
     monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED")
     monkeypatch.setattr(mb, "row_group_pinning_active", lambda: True)  # once the scheduler pins rows
     mb.check_row_group_local_kv(4)
+
+
+def test_kv_pools_startup_guard(monkeypatch):
+    """Per-group KV block pools (group-local block ids) need row-group-local KV and the prefill K/V write masked by
+    request group (_prefill_slots_for_row_group): without the mask every rank would write every prefill sequence into
+    its own group's blocks."""
+    from vllm_neuron.model.qwen3_5_moe import model_bf16 as mb
+
+    monkeypatch.setattr(mb, "row_group_pinning_active", lambda: True)
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", raising=False)
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS", "1")
+    with pytest.raises(ValueError, match="needs VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV"):
+        mb.check_row_group_local_kv(4)
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+    if hasattr(mb, "_prefill_slots_for_row_group"):
+        mb.check_row_group_local_kv(4)
+        monkeypatch.delattr(mb, "_prefill_slots_for_row_group")
+    with pytest.raises(ValueError, match="prefill K/V write masked"):
+        mb.check_row_group_local_kv(4)
+    monkeypatch.setattr(mb, "_prefill_slots_for_row_group", lambda *a: None, raising=False)
+    mb.check_row_group_local_kv(4)
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS")
+    monkeypatch.delattr(mb, "_prefill_slots_for_row_group")
+    mb.check_row_group_local_kv(4)  # pools off: no mask needed

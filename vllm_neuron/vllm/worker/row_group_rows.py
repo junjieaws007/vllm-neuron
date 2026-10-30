@@ -9,8 +9,15 @@ least-loaded group and kept until the request finishes; rows without a request a
 The runner lays the decode inputs out in decode-row order (decode_index) and maps the outputs back.
 
 Every rank runs the same admissions in the same order, so every rank picks the same rows.
+
+With per-group KV block pools (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS, vllm/core/row_group_kv_pools.py) the
+scheduler picks the group, and the worker reads it off the request's block ids (group_of_block_ids), pins the row in
+that group and hands the model group-local block ids (to_group_local).
 """
 from collections.abc import Sequence
+
+# Decode row groups: TP128 at LNC-1, 32-rank attention groups.
+NUM_ROW_GROUPS = 4
 
 
 class RowGroupRows:
@@ -37,20 +44,24 @@ class RowGroupRows:
             n[self.group_of_row(row)] += 1
         return n
 
-    def assign(self, req_id: str) -> int:
-        """The request's decode row: its pinned row if it has one, else the lowest free row of the least-loaded group
-        (the lowest such group on ties)."""
+    def assign(self, req_id: str, group: int | None = None) -> int:
+        """The request's decode row: its pinned row if it has one, else the lowest free row of `group` (the
+        scheduler's choice with per-group KV block pools), or by default of the least-loaded group (the lowest such
+        group on ties)."""
         if req_id in self.row_of:
+            assert group is None or self.group_of(req_id) == group, (req_id, self.group_of(req_id), group)
             return self.row_of[req_id]
         load = self.load()
-        for g in sorted(range(self.num_groups), key=lambda g: (load[g], g)):
+        order = sorted(range(self.num_groups), key=lambda g: (load[g], g)) if group is None else [group]
+        for g in order:
             if load[g] == self.group_size:
                 continue
             row = next(r for r in range(g * self.group_size, (g + 1) * self.group_size) if self.req_at[r] is None)
             self.row_of[req_id] = row
             self.req_at[row] = req_id
             return row
-        raise AssertionError(f"RowGroupRows: all {self.num_rows} decode rows taken")
+        raise AssertionError(f"RowGroupRows: all {self.num_rows} decode rows taken" if group is None
+                             else f"RowGroupRows: all {self.group_size} decode rows of row group {group} taken")
 
     def release(self, req_id: str) -> int | None:
         """Free the request's row (None if it had none)."""
@@ -86,3 +97,24 @@ def decode_row_index(rows: RowGroupRows, req_ids: Sequence[str | None], num_reqs
             inv[i] = r
     return perm, inv
 
+
+def group_of_block_ids(block_ids: Sequence[Sequence[int]], blocks_per_group: int) -> int:
+    """The row group of a request's KV blocks (scheduler ids, per KV cache group) under per-group KV block pools:
+    all of them lie in one group's range [g * blocks_per_group + 1, (g + 1) * blocks_per_group)."""
+    ids = [b for group_ids in block_ids for b in group_ids]
+    assert ids, "a request without KV blocks"
+    g = ids[0] // blocks_per_group
+    assert all(b // blocks_per_group == g and b % blocks_per_group for b in ids), (
+        f"KV blocks outside one row group's pool (blocks_per_group={blocks_per_group}): {ids}")
+    return g
+
+
+def to_group_local(block_ids: Sequence[Sequence[int]] | None, group: int, blocks_per_group: int):
+    """Scheduler block ids of a request in row group `group` -> the group-local ids a rank's KV cache of
+    blocks_per_group blocks holds them at (None stays None)."""
+    if block_ids is None:
+        return None
+    lo, hi = group * blocks_per_group, (group + 1) * blocks_per_group
+    for group_ids in block_ids:
+        assert all(lo < b < hi for b in group_ids), f"KV blocks outside row group {group}'s pool [{lo}, {hi}): {group_ids}"
+    return tuple([b - lo for b in group_ids] for group_ids in block_ids)

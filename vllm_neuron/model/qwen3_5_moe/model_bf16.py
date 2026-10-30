@@ -461,7 +461,16 @@ def check_row_group_local_kv(num_attn_row_groups: int) -> None:
     row group's rows only, so a request that moves to another group (the persistent batch condenses its rows when a
     request finishes) would read KV its new ranks never wrote: wrong tokens, no error. So the flag needs the decode row
     groups and row pinning, or VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED (no request ever leaves its
-    row)."""
+    row). Per-group KV block pools (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS: group-local block ids) also need
+    the prefill K/V write masked by request group: a rank writing every prefill sequence's K/V would overwrite its own
+    group's blocks with the other groups' tokens."""
+    if envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS:
+        if not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
+            raise ValueError("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS needs "
+                             "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV")
+        if "_prefill_slots_for_row_group" not in globals():
+            raise ValueError("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS needs the prefill K/V write masked by "
+                             "request group (_prefill_slots_for_row_group), which this build doesn't have")
     if not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
         return
     if num_attn_row_groups <= 1:
