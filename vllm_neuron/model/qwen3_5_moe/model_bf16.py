@@ -405,6 +405,32 @@ def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
 # all_to_alls (~26 us each, trn3). At 2 KV blocks of 128 the kernel saves ~44 us per attention layer and 60L b128 TPOT
 # got ~1.0 ms slower; at 17 blocks it saves ~190 us and TPOT 2.4 ms faster (trn3, 10-28/29).
 KVDP_MIN_CTX = 1024
+
+
+def row_group_pinning_active() -> bool:
+    """Whether the scheduler keeps every request in the row group of its decode row (row // 32) for its whole life, as
+    row-group-local KV needs. The scheduler side (row-group admission, async reorder within the group) isn't in yet."""
+    return False
+
+
+def check_row_group_local_kv(num_attn_row_groups: int) -> None:
+    """Startup guard for VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV. A rank then writes and reads the KV of its own
+    row group's rows only, so a request that moves to another group (the persistent batch condenses its rows when a
+    request finishes) would read KV its new ranks never wrote: wrong tokens, no error. So the flag needs the decode row
+    groups and row pinning, or VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED (no request ever leaves its
+    row)."""
+    if not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
+        return
+    if num_attn_row_groups <= 1:
+        raise ValueError("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV needs the decode attention row groups "
+                         f"(TP > 32 heads at LNC-1 with ATTN_ROW_GROUPS), got {num_attn_row_groups} group(s)")
+    if not (row_group_pinning_active() or envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED):
+        raise ValueError("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV needs requests pinned to their row group, "
+                         "which the scheduler doesn't do yet: a request moved to another group would read KV its "
+                         "ranks never wrote. Set VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED=1 only when "
+                         "no request leaves its decode row (e.g. ignore_eos runs).")
+
+
 def decode_rope_tables(
     cos: torch.Tensor,
     sin: torch.Tensor,
@@ -1356,6 +1382,7 @@ class Qwen3_5MoeAttention(nn.Module):
         self.num_key_value_groups = (
             self.num_attention_heads_per_rank // self.num_key_value_heads_per_rank
         )
+        check_row_group_local_kv(self.num_attn_row_groups)
 
         q_size = self.num_attention_heads_per_rank * self.head_dim
         kv_size = self.num_key_value_heads_per_rank * self.head_dim
@@ -1670,6 +1697,14 @@ class Qwen3_5MoeAttention(nn.Module):
     def _first_group_mask(self, rank: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
         return (self._row_group(rank) == 0).to(dtype)
 
+    def _group_local_slots(self, slots: torch.Tensor, rank: torch.Tensor, pad: int) -> torch.Tensor:
+        """Row-group-local KV (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): this rank's pool holds only its row
+        group's blocks, so the rows of the other groups (rows [g N / G, (g + 1) N / G) are group g's) get slot `pad`
+        and are not written here. slots: [N] group-local slot ids."""
+        G = self.num_attn_row_groups
+        rows = torch.arange(slots.shape[0], device=slots.device) // (slots.shape[0] // G)
+        return torch.where(rows == self._row_group(rank), slots, torch.full_like(slots, pad))
+
     def forward_decode(
         self,
         hidden_states: torch.Tensor,
@@ -1727,7 +1762,8 @@ class Qwen3_5MoeAttention(nn.Module):
             one_hot = (torch.arange(G, device=hidden_states.device) == g).to(output_g.dtype)
             output = (one_hot.view(G, 1, 1) * output_g.view(1, Bs * S_decode, hidden)).reshape(tokens, hidden)
             # Every rank keeps the K/V of all rows: the runner can move a sequence to another row (and
-            # group) on the next step. Compute them as forward_prefill does. The zero term makes the cache
+            # group) on the next step. With row-group-local KV a sequence stays in its group, and a rank
+            # writes only its group's rows. Compute them as forward_prefill does. The zero term makes the cache
             # write depend on the kernel output, so it runs after the kernel reads the cache. Without it,
             # XLA copies the full K/V cache to keep the kernel's read of the old values (60L TPOT +35 ms).
             order_after_kernel = (output_g.reshape(-1)[:1] * 0).to(hidden_states.dtype)
@@ -1736,10 +1772,14 @@ class Qwen3_5MoeAttention(nn.Module):
             k = self.k_layernorm(k.view(tokens, nkh, self.head_dim).transpose(0, 1))
             v = v.view(tokens, nkh, self.head_dim).transpose(0, 1)
             _, k = apply_rotary_pos_emb(k, k, cos, sin)
+            if envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
+                slot_mapping = self._group_local_slots(slot_mapping, rank, -1)  # PAD_SLOT_ID: the null block
             self._write_kv_cache(
                 k.reshape(-1, self.head_dim), v.reshape(-1, self.head_dim), slot_mapping, block_size, nkh,
             )
         else:
+            assert not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV, (
+                f"row-group-local KV needs the decode row groups (G={G} > 1, B={B} divisible by G)")
             output, K_new, V_new = self._decode_attention_rows(
                 X, positions, cos, sin, block_table, B, S_decode, S_ctx, block_size,
             )
@@ -2758,6 +2798,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                                             s_prior=S_ctx, start_pos=None, block_len=block_size)
         n_rows = at.k_cache.shape[0] * at.k_cache.shape[-2]
         slots = meta["slot_mapping"][:N].to(torch.long)
+        if envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
+            slots = at._group_local_slots(slots, rank, -1)  # the kernel skips the other groups' rows (out of range)
         slots_k = torch.where(slots >= 0, slots, torch.full_like(slots, n_rows)).to(torch.int32).reshape(N, 1)
         tp_mesh = tuple(tuple(c) for c in resolve_full_mesh(at.tp_group))
         out = dict(cos_hf=cos_hf, sin_hf=sin_hf, cos_k=cos_k, sin_k=sin_k, bt_g=group_rows(block_table), mask=mask,

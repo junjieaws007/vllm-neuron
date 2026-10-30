@@ -85,6 +85,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_ATTN_ROW_GROUPS: bool = True
     VLLM_NEURON_BACKEND_QWEN35_BF16_MOE_BLOCK: bool = True
     VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_V3: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_LAYER_KERNEL: bool | None = None
@@ -553,6 +555,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scheduling (the forward assembles the input_ids from the previous step's device future). Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ASYNC_REORDER")) is True
+    ),
+    # Qwen3.5 at TP128 LNC-1 with attention row groups: row-group-local KV. A request stays in the row group of its decode
+    # row (row // 32) and its KV blocks come from that group's pool, so each rank holds only its group's blocks (4x less
+    # KV) and slot_mapping / block tables carry group-local ids. Decode writes the K/V of the rank's own group's rows
+    # only. The scheduler, the KV allocation and the prefill set the same flag. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV")) is True
+    ),
+    # With ROW_GROUP_LOCAL_KV but no row pinning in the scheduler (model_bf16.row_group_pinning_active): the caller states
+    # that no request ever leaves its decode row (e.g. ignore_eos runs, where no request finishes early and the batch
+    # never condenses). Otherwise the model refuses ROW_GROUP_LOCAL_KV at startup. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED")) is True
     ),
     # Qwen3.5 GatedDeltaNet decode at LNC-1: gather the batch's states from the slot caches and write them back
     # in-kernel (deltanet_decode_kernel_v3) instead of XLA index_select / index_copy_. Off by default.

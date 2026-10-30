@@ -4,7 +4,9 @@
 Qwen3.5 has 32 attention heads, so at TP128 the attention runs on attn_tp_size = 32 ranks, and ranks 32..127
 are 3 replica groups. With row groups, the replicas load the real weights (shard rank % 32), and group g runs
 the decode attention for rows [g * B / 4, (g + 1) * B / 4) only. Its o_proj partial goes into those rows of a
-zero output, so the all-reduce over all ranks sums each row once. Every rank still writes the K/V of all rows.
+zero output, so the all-reduce over all ranks sums each row once. Every rank still writes the K/V of all rows, except
+with row-group-local KV (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): then a rank writes its own group's rows only
+(the other rows' slots become out of range), in the per-op path and in the giga kernel's step inputs.
 
 The tests drive the real Qwen3_5MoeAttention.forward_decode with the kernel helper replaced by a row-local
 function, and the real _setup_weight_loaders.
@@ -131,3 +133,89 @@ def test_replicas_load_the_shard_of_rank_mod_32():
         ref = loader.load([_Slice(o_full)], r)
         for k in (1, 2, 3):
             assert torch.equal(loader.load([_Slice(o_full)], r + 32 * k), ref)
+
+
+@pytest.mark.parametrize("B", [128, 8])
+def test_row_group_local_kv_writes_only_the_groups_rows(B, monkeypatch):
+    """Same K/V as without the flag; the slots of the other groups' rows become PAD_SLOT_ID (-1, the null block)."""
+    hidden, positions, pe, meta = _inputs(B)
+    meta["layers.3.self_attn"]["slot_mapping"] = torch.randperm(4 * B)[:B]  # group-local ids, any order
+    slots = meta["layers.3.self_attn"]["slot_mapping"]
+    for rank in (0, 33, 70, 127):
+        g = rank // ATTN_TP
+        monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", raising=False)
+        off = _attention(rank, 4)
+        out_off = off.forward_decode(hidden, positions, pe, meta, rank=torch.tensor([rank], dtype=torch.int32))
+        monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+        on = _attention(rank, 4)
+        out_on = on.forward_decode(hidden, positions, pe, meta, rank=torch.tensor([rank], dtype=torch.int32))
+        assert torch.equal(out_on, out_off)
+        (k1, v1, s1), (k0, v0, s0) = on.written[0], off.written[0]
+        assert torch.equal(k1, k0) and torch.equal(v1, v0) and torch.equal(s0, slots)
+        mine = torch.arange(B) // (B // 4) == g
+        assert torch.equal(s1, torch.where(mine, slots, torch.full_like(slots, -1))), rank
+
+
+def test_row_group_local_kv_needs_the_row_groups(monkeypatch):
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+    hidden, positions, pe, meta = _inputs(6)  # 6 rows: no row groups
+    with pytest.raises(AssertionError, match="row-group-local KV"):
+        _attention(0, 4).forward_decode(hidden, positions, pe, meta, rank=torch.tensor([0]))
+
+
+@pytest.mark.parametrize("flag", [False, True])
+def test_giga_kernel_step_kv_slots(flag, monkeypatch):
+    """Qwen3_5MoeDecoderLayer._attn_step_inputs (the giga kernel's / attention layer kernel's per-step inputs): the K/V
+    slots [N, 1] int32 keep pad rows out of range (n_rows, the kernel's skip) and, with row-group-local KV, the other
+    groups' rows too. The row-block kernel and the mesh lookup are replaced by CPU stand-ins."""
+    import libtorch_neuronx_lite.nki.nki_hop as hop
+    import libtorch_neuronx_lite.parallel.replica_mesh as rm
+    from types import SimpleNamespace
+
+    from vllm_neuron.model.qwen3_5_moe.model_bf16 import Qwen3_5MoeDecoderLayer
+
+    if flag:
+        monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+    else:
+        monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", raising=False)
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP", raising=False)
+    monkeypatch.setattr(hop, "wrap_nki", lambda fn: {1: lambda t3, g: t3[int(g.reshape(-1)[0])]})
+    monkeypatch.setattr(rm, "resolve_full_mesh", lambda group: [list(range(WORLD))])
+    B, nb, bs = 128, 64, 128
+    hidden, positions, pe, meta = _inputs(B)
+    slots = torch.randperm(nb * bs)[:B]
+    slots[5] = -1  # a pad row
+    meta["layers.3.self_attn"]["slot_mapping"] = slots
+    for rank in (0, 45, 100):
+        at = _attention(rank, 4)
+        at.k_cache = torch.zeros(nb, NKH, bs, D)
+        at.tp_group = None
+        layer = SimpleNamespace(self_attn=at, layer_idx=3, _local_expert_ids=lambda r, dev: torch.zeros(1, 4))
+        st = Qwen3_5MoeDecoderLayer._attn_step_inputs(layer, hidden, positions, pe, meta,
+                                                      torch.tensor([rank], dtype=torch.int32))
+        want = torch.where(slots >= 0, slots, torch.full_like(slots, nb * bs))
+        if flag:
+            want = torch.where(torch.arange(B) // 32 == rank // 32, want, torch.full_like(want, nb * bs))
+        assert st["kv_slots"].dtype == torch.int32 and torch.equal(st["kv_slots"].reshape(-1).long(), want), rank
+
+
+def test_row_group_local_kv_startup_guard(monkeypatch):
+    """Without row pinning the flag is refused at startup (rows moving across groups would read KV their ranks never
+    wrote), unless the caller states that no request leaves its row; it also needs the row groups."""
+    from vllm_neuron.model.qwen3_5_moe import model_bf16 as mb
+
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", raising=False)
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED", raising=False)
+    mb.check_row_group_local_kv(1)  # flag off: nothing to check
+    mb.check_row_group_local_kv(4)
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
+    assert not mb.row_group_pinning_active()
+    with pytest.raises(ValueError, match="pinned to their row group"):
+        mb.check_row_group_local_kv(4)
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED", "1")
+    mb.check_row_group_local_kv(4)
+    with pytest.raises(ValueError, match="row groups"):
+        mb.check_row_group_local_kv(1)
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED")
+    monkeypatch.setattr(mb, "row_group_pinning_active", lambda: True)  # once the scheduler pins rows
+    mb.check_row_group_local_kv(4)
