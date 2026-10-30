@@ -110,6 +110,47 @@ def test_row_group_deltanet_matches_the_tp_world(monkeypatch, ckpt):
         torch.testing.assert_close(grp_out, world_out[seqs], rtol=2e-2, atol=2e-2)  # bf16 partials, other sums
 
 
+@pytest.mark.parametrize("row_group", [False, True])
+def test_compiled_prefill_keeps_states_local(monkeypatch, ckpt, row_group):
+    """In a compiled graph (torch.compiler.is_compiling) a row-group instance's _forward_prefill writes no module
+    attribute (each would be a fresh NEFF output allocated every call): the states reach the caller (return_states) and
+    equal the eager run's attributes, and the mixer output is the same. The TP-world instance (bound caches) keeps its
+    attribute writes, so its graph is unchanged."""
+    for flag in ("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL", "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK",
+                 "VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT"):
+        monkeypatch.delenv(flag, raising=False)
+    cfg = _config()
+    x = torch.randn(B, T, H, generator=torch.Generator().manual_seed(12))
+    lens = torch.randint(4, T + 1, (B,), generator=torch.Generator().manual_seed(9))
+    mask = (torch.arange(T).unsqueeze(0) < lens.unsqueeze(1)).to(torch.float32)  # right-padded rows
+    grp = _Group(GS, 1) if row_group else _Group(W, 3)
+    monkeypatch.setattr(model_bf16, "get_tp_group", lambda: grp)
+    la = Qwen3_5MoeGatedDeltaNet(cfg, layer_idx=0, tp_group=grp if row_group else None)
+    _load(la, ckpt, 1 if row_group else 3)
+    slots = None
+    if not row_group:  # TP-world instance with bound caches at slots 2..5
+        la.conv_state_cache = torch.zeros(8, la.conv_dim_per_rank, KS - 1)
+        la.recurrent_state_cache = torch.zeros(8, la.num_v_heads_per_rank, DK, DV)
+        slots = torch.arange(2, 2 + B)
+    eager = la(x.reshape(-1, H), is_decode=False, attention_mask=mask, state_slots=slots, num_prefill_seqs=B,
+               return_states=True)
+    rec_attr, conv_attr = la.recurrent_state.clone(), la.conv_state.clone()
+    caches = None if row_group else (la.recurrent_state_cache.clone(), la.conv_state_cache.clone())
+    la.conv_state = la.recurrent_state = None
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    comp = la(x.reshape(-1, H), is_decode=False, attention_mask=mask, state_slots=slots, num_prefill_seqs=B,
+              return_states=True)
+    if row_group:
+        assert la.conv_state is None and la.recurrent_state is None, "no module attribute written in a compiled graph"
+    else:
+        assert torch.equal(la.recurrent_state, rec_attr) and torch.equal(la.conv_state, conv_attr)
+    assert torch.equal(comp[0], eager[0])
+    assert torch.equal(comp[1], eager[1]) and torch.equal(eager[1], rec_attr)
+    assert torch.equal(comp[2], eager[2]) and torch.equal(eager[2], conv_attr)
+    if caches is not None:
+        assert torch.equal(la.recurrent_state_cache, caches[0]) and torch.equal(la.conv_state_cache, caches[1])
+
+
 def _layer(rg_world, flag_rows=8192):
     lay = model_bf16.Qwen3_5MoeDecoderLayer.__new__(model_bf16.Qwen3_5MoeDecoderLayer)
     torch.nn.Module.__init__(lay)
@@ -150,13 +191,14 @@ def test_row_group_handoff_in_layer(monkeypatch):
                                          conv_state=torch.randn(2, 12, 3).to(torch.bfloat16))
     slots = torch.arange(10, 0, -1)  # persistent batch + padding; the step has 8 sequences
     meta = {"layers.3.linear_attn": {"prefill_num_seqs": 8, "state_slots": slots}}
-    lay._dn_row_group_handoff(meta)
+    rec, conv = lay.linear_attn_rg.recurrent_state, lay.linear_attn_rg.conv_state
+    lay._dn_row_group_handoff(meta, rec, conv)
     assert len(calls) == 1
     kw = calls[0]
-    assert torch.equal(kw["final_states"], lay.linear_attn_rg.recurrent_state.unsqueeze(0))
-    assert torch.equal(kw["conv_states"], lay.linear_attn_rg.conv_state.unsqueeze(0))
+    assert torch.equal(kw["final_states"], rec.unsqueeze(0))
+    assert torch.equal(kw["conv_states"], conv.unsqueeze(0))
     assert torch.equal(kw["state_slots"], slots[:8])
     assert kw["targets"] == [lay.linear_attn] and kw["group_size"] == 32
     monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_NO_HANDOFF", "1")
-    lay._dn_row_group_handoff(meta)
+    lay._dn_row_group_handoff(meta, rec, conv)
     assert len(calls) == 1
