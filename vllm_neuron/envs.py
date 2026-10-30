@@ -106,7 +106,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
@@ -666,10 +666,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # share a kv head exchange their q heads (all_to_all), each runs the attention of its slice of the group's rows with
     # all those q heads, and the outputs go back (nkilib attention_block_tkg KVDP). The same math per (row, q head) with
     # 1 / 16 of the prior K/V loads and K transposes per rank. Decode only, and only for decode buckets with a context of
-    # at least model_bf16.KVDP_MIN_CTX tokens (at short context the two all_to_alls cost more than they save); off by
-    # default.
-    "VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP")) is True
+    # at least model_bf16.KVDP_MIN_CTX tokens (at short context the two all_to_alls cost more than they save) and whose
+    # row groups hold a multiple of the kv replicas (16) rows. Unset: on for the bf16 checkpoint (model_bf16.bf16_switch;
+    # trn2 60L b64 x ~1.5k decode TPOT -3.8 ms, tokens identical), off for MXFP4 W4A4; "0" / "1" force it for both.
+    "VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP")
     ),
     # Qwen3.5 DeltaNet prefill with the GDN prefill kernel: the causal conv, SiLU, padding mask, q/k l2norm, gates and
     # the kernel's input layout as one NKI kernel on the in_proj output (gdn_prefill_prologue_kernel) instead of ~550 us

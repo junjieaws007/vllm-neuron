@@ -2556,7 +2556,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         out = dict(cos_hf=cos_hf, sin_hf=sin_hf, cos_k=cos_k, sin_k=sin_k, bt_g=group_rows(block_table), mask=mask,
                    kv_slots=slots_k, g=g_i32, local_ids=self._local_expert_ids(rank, x.device), tp_mesh=tp_mesh)
         K = at.num_kv_replicas
-        if (envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP and S_ctx >= KVDP_MIN_CTX and K > 1 and R % K == 0
+        if (bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP) and S_ctx >= KVDP_MIN_CTX and K > 1 and R % K == 0
                 and len(tp_mesh) == 1 and at.num_attention_heads_per_rank == 1
                 and at.num_key_value_heads_per_rank == 1):
             # KV data parallelism (attn_mixer_rows kvdp): rank r holds q head r % attn_tp_size and kv head
