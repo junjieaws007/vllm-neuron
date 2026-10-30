@@ -407,6 +407,33 @@ def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
 KVDP_MIN_CTX = 1024
 
 
+DECODE_ROW_META_KEYS = ("slot_mapping", "block_table_tensor", "full_block_table_tensor", "raw_block_table_tensor",
+                        "state_slots", "seq_row_groups")
+
+
+def to_decode_rows(perm, input_ids, positions, attn_metadata, sampling_params=None, logit_mask=None):
+    """Row-group pinning (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV, vllm/worker/row_group_rows.py): the runner
+    keeps the decode inputs in its compact InputBatch order and passes perm [B] (decode row r <- compact row
+    perm[r]; a row without a request takes a padding row). Returns the decode step's per-row inputs in decode-row
+    order: input_ids and positions (one token per row), each attn_metadata dict with its per-row entries
+    (DECODE_ROW_META_KEYS) gathered, the sampling_params rows and the logit_mask rows. from_decode_rows takes the
+    outputs back."""
+    B = perm.shape[0]
+    assert input_ids.shape[0] == B, f"one token per decode row: {tuple(input_ids.shape)} for {B} rows"
+
+    def rows(t, dim=0):
+        return None if t is None else torch.index_select(t, dim, perm)
+
+    meta = {name: {k: rows(v) if k in DECODE_ROW_META_KEYS and isinstance(v, torch.Tensor) else v for k, v in m.items()}
+            for name, m in attn_metadata.items()}
+    return (rows(input_ids), rows(positions, positions.dim() - 1), meta, rows(sampling_params), rows(logit_mask))
+
+
+def from_decode_rows(inv, *outputs):
+    """Per-row decode outputs (decode-row order) back to the compact order: compact row i <- decode row inv[i]."""
+    return tuple(None if t is None else torch.index_select(t, 0, inv) for t in outputs)
+
+
 def row_group_pinning_active() -> bool:
     """Whether the scheduler keeps every request in the row group of its decode row (row // 32) for its whole life, as
     row-group-local KV needs. The scheduler side (row-group admission, async reorder within the group) isn't in yet."""
@@ -3334,6 +3361,17 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 torch.index_select(async_reorder_future, 0, async_reorder_perm),
             )
 
+        # Row-group pinning (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): the runner's compact decode inputs in pinned
+        # decode-row order (to_decode_rows); the outputs go back to the compact order below. Absent: a no-op.
+        decode_row_perm = kwargs.pop("decode_row_perm", None)
+        decode_row_inv = kwargs.pop("decode_row_inv", None)
+        if decode_row_perm is not None:
+            assert not is_prefill and spec_decode_metadata is None, "decode rows: plain decode steps only"
+            input_ids, positions, attn_metadata, sampling_params, logit_mask = to_decode_rows(
+                decode_row_perm, input_ids, positions, attn_metadata, sampling_params, logit_mask)
+            sampling_positions = torch.arange(input_ids.shape[0], dtype=sampling_positions.dtype,
+                                              device=sampling_positions.device)  # one token per row
+
         T = input_ids.shape[0]
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
             raise ValueError(
@@ -3353,7 +3391,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         logits = self.lm_head(hidden_states_for_logits)
 
         if self.on_device_sampling_config is None:
-            return logits
+            return logits if decode_row_inv is None else from_decode_rows(decode_row_inv, logits)[0]
 
         sampled_tokens = self.sampler(
             logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
@@ -3365,6 +3403,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 gathered_logits = self.tp_group.all_gather(logits, dim=1)
             else:
                 gathered_logits = logits
+        if decode_row_inv is not None:
+            sampled_tokens, gathered_logits = from_decode_rows(decode_row_inv, sampled_tokens, gathered_logits)
 
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler
@@ -3785,6 +3825,17 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
                 torch.index_select(async_reorder_future, 0, async_reorder_perm),
             )
 
+        # Row-group pinning (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): the runner's compact decode inputs in pinned
+        # decode-row order (to_decode_rows); the outputs go back to the compact order below. Absent: a no-op.
+        decode_row_perm = kwargs.pop("decode_row_perm", None)
+        decode_row_inv = kwargs.pop("decode_row_inv", None)
+        if decode_row_perm is not None:
+            assert not is_prefill and spec_decode_metadata is None, "decode rows: plain decode steps only"
+            input_ids, positions, attn_metadata, sampling_params, logit_mask = to_decode_rows(
+                decode_row_perm, input_ids, positions, attn_metadata, sampling_params, logit_mask)
+            sampling_positions = torch.arange(input_ids.shape[0], dtype=sampling_positions.dtype,
+                                              device=sampling_positions.device)  # one token per row
+
         T = input_ids.shape[0]
         if is_prefill and ((T <= self.world_size) or (T % self.world_size != 0)):
             raise ValueError(
@@ -3804,7 +3855,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
         logits = self.lm_head(hidden_states_for_logits)
 
         if self.on_device_sampling_config is None:
-            return logits
+            return logits if decode_row_inv is None else from_decode_rows(decode_row_inv, logits)[0]
 
         sampled_tokens = self.sampler(
             logits, sampling_params, logit_mask=logit_mask, tp_rank=rank
@@ -3813,6 +3864,8 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
         gathered_logits = None
         if self._gather_logits:
             gathered_logits = self.tp_group.all_gather(logits, dim=1)
+        if decode_row_inv is not None:
+            sampled_tokens, gathered_logits = from_decode_rows(decode_row_inv, sampled_tokens, gathered_logits)
 
         if spec_decode_metadata is not None:
             from vllm_neuron.nn.rejection_sampler import rejection_sampler

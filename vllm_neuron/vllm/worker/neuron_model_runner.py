@@ -2741,6 +2741,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             _dn_mgr = getattr(self, "_deltanet_state_mgr", None)
             if _dn_mgr is not None:
                 _dn_mgr.release(req_id)
+            # and its pinned decode row (row-group-local KV)
+            _rg_rows = self._row_group_rows()
+            if _rg_rows is not None:
+                _rg_rows.release(req_id)
 
         # Free the cached encoder outputs.
         # NOTE: upstream GPUModelRunner stores encoder cache as a dict[str, torch.Tensor]
@@ -2937,9 +2941,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         # Add the new or resumed requests to the persistent batch.
         # The smaller empty indices are filled first.
+        _rg_rows = self._row_group_rows()
         for request in reqs_to_add:
             self.input_batch.add_request(request)
             self.input_batch.update_req_spec_token_ids(request, scheduled_spec_tokens)
+            if _rg_rows is not None:
+                # its decode row for its lifetime, in the least-loaded row group (row-group-local KV)
+                _rg_rows.assign(request.req_id)
 
         # Condense the batched states if there are gaps left by removed requests
         self.input_batch.condense()
@@ -5763,6 +5771,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
 
+        # Row-group pinning (row-group-local KV): the row group of each row's request ([padded rows], -1 for a padding
+        # row), for the KV writes of a step whose sequences are not in row-group order (prefill). The decode step's rows
+        # are in pinned order already (decode_row_perm); the model gathers this with the other per-row entries.
+        if self._row_group_rows() is not None:
+            seq_row_groups = self._seq_row_groups(padded_num_reqs)
+            for _m in {id(m): m for m in attn_metadata.values()}.values():
+                _m["seq_row_groups"] = seq_row_groups
+
         # DeltaNet (linear-attention) state-cache slots. Each request's recurrent + conv
         # state lives at a fixed slot keyed by its persistent batch index (mirrors how vLLM
         # keys per-request state; the single-slot analog of the attention block table).
@@ -6017,6 +6033,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
             for layer_name in kv_cache_group_spec.layer_names:
                 attn_metadata[layer_name] = attn_metadata_i
+
+        if self._row_group_rows() is not None:  # row-group pinning: the runtime's seq_row_groups (values irrelevant)
+            seq_row_groups = torch.zeros(num_reqs, dtype=torch.int32, device=device)
+            for _m in {id(m): m for m in attn_metadata.values()}.values():
+                _m["seq_row_groups"] = seq_row_groups
 
         # DeltaNet state-cache slots (warmup). Values are irrelevant; only the shape must
         # match runtime (``[num_reqs]``) so the compiled graph input signature is identical
@@ -6552,6 +6573,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     input_ids.shape[0], input_ids.dtype, device
                 )
             )
+
+        if self._row_group_rows() is not None and self._is_decode_shaped(attn_metadata):
+            # row-group pinning: the identity decode-row order (the real step's perm / inv take its place)
+            ident = torch.arange(input_ids.shape[0], dtype=torch.long, device=device)
+            decode_warmup_kwargs.update(decode_row_perm=ident, decode_row_inv=ident.clone())
 
         return decode_warmup_kwargs
 
@@ -8171,6 +8197,39 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             and not self.supports_mm_inputs
         )
 
+    def _row_group_rows(self):
+        """Row-group pinning (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): every request's decode row, pinned in its
+        row group for its lifetime (row_group_rows.RowGroupRows over the max_num_reqs decode rows, 4 groups: TP128 at
+        LNC-1, 32-rank attention groups), or None with the flag off."""
+        if not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
+            return None
+        rows = getattr(self, "_rg_rows", None)
+        if rows is None:
+            from .row_group_rows import RowGroupRows
+
+            rows = self._rg_rows = RowGroupRows(self.max_num_reqs, 4)
+        return rows
+
+    def _seq_row_groups(self, padded_num_reqs: int) -> torch.Tensor:
+        """[padded_num_reqs] int32: the pinned row group of each InputBatch row's request, -1 for a padding row (the
+        attn_metadata entry "seq_row_groups"; a prefill step's KV write keeps its own group's requests by it)."""
+        rows = self._row_group_rows()
+        n = self.input_batch.num_reqs
+        groups = [rows.group_of(r) for r in self.input_batch.req_ids[:n]]
+        return torch.tensor(groups + [-1] * (padded_num_reqs - n), dtype=torch.int32, device=self.device)
+
+    def _decode_row_kwargs(self, num_rows: int) -> dict:
+        """The decode step's decode_row_perm / decode_row_inv (model_bf16.to_decode_rows / from_decode_rows): the
+        compact InputBatch rows in pinned decode-row order and back. The decode bucket must be the pinned row count."""
+        from .row_group_rows import decode_row_index
+
+        rows = self._row_group_rows()
+        assert num_rows == rows.num_rows, (
+            f"row-group pinning needs the decode bucket of all {rows.num_rows} rows, got {num_rows}")
+        perm, inv = decode_row_index(rows, self.input_batch.req_ids, self.input_batch.num_reqs)
+        return {"decode_row_perm": torch.tensor(perm, dtype=torch.long, device=self.device),
+                "decode_row_inv": torch.tensor(inv, dtype=torch.long, device=self.device)}
+
     @staticmethod
     def _noop_async_reorder_kwargs(
         num_slots: int, dtype: torch.dtype, device: torch.device
@@ -9195,6 +9254,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         # Test the type. The reorder inputs are a dict, or the reorder is off.
         if isinstance(self._async_reorder_kwargs, dict):
             model_kwargs.update(self._async_reorder_kwargs)
+        if self._row_group_rows() is not None and self._is_decode_shaped(attn_metadata):
+            model_kwargs.update(self._decode_row_kwargs(input_ids.shape[0]))
         model_kwargs["logit_mask"] = logit_mask
         if rotary_position_ids is not None:
             model_kwargs["rotary_position_ids"] = rotary_position_ids.to(self.device)
