@@ -57,7 +57,7 @@ BF16_STACK = ["VLLM_NEURON_BACKEND_QWEN35_GK", "VLLM_NEURON_BACKEND_QWEN35_GK_SP
               "VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16", "VLLM_NEURON_BACKEND_QWEN35_PREFILL_NORM_KERNEL",
               "VLLM_NEURON_BACKEND_QWEN35_PREFILL_BF16_MM", "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP",
               "VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL", "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP",
-              "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP"]
+              "VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP", "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK"]
 
 
 @pytest.mark.parametrize("value,bf16,mxfp4", [(None, True, False), ("0", False, False), ("1", True, True)])
@@ -104,13 +104,3 @@ def test_attn_kvdp_is_off_unless_set(monkeypatch, value, expected):
         monkeypatch.setenv(name, value)
     assert getattr(envs, name) is expected
 
-
-@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
-def test_dn_state_vk_is_off_unless_set(monkeypatch, value, expected):
-    """VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK (the transposed DeltaNet recurrent-state cache) is opt-in."""
-    name = "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK"
-    if value is None:
-        monkeypatch.delenv(name, raising=False)
-    else:
-        monkeypatch.setenv(name, value)
-    assert getattr(envs, name) is expected

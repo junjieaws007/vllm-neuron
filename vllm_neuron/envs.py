@@ -103,7 +103,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
-    VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool = False
@@ -646,9 +646,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # S^T k and S^T q, and a Vector-engine reduce over a strided k runs at half rate (13.8 vs 7.0 us per pass on trn3),
     # while with k innermost every pass of the recurrence is contiguous; the decode kernel also folds the exp(g) decay
     # into its first product and the state update (same fp32 roundings). Prefill writes the final state transposed and
-    # every decode path reads it so: the values are unchanged. Off by default (trn2 keeps the HF layout until ported).
-    "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK")) is True
+    # every decode path reads it so: the values are unchanged. Unset: on for the bf16 checkpoint (model_bf16.bf16_switch;
+    # trn2 60L b128 decode TPOT -0.60 ms, tokens identical), off for MXFP4 W4A4; "0" / "1" force it for both.
+    "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK")
     ),
     # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: only sequences of at least this many (padded) tokens take
     # the kernel; shorter ones keep NF.flash_attention's torch path.
