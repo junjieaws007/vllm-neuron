@@ -90,13 +90,14 @@ def _kvdp(step, kv_mesh, kv_a2a):
 
 
 def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh, softmax_scale, top_k,
-             ar_bf16, sp=False, sp_row=None, kv_mesh=None, kv_a2a=True, state_vk=False):
+             ar_bf16, sp=False, sp_row=None, kv_mesh=None, kv_a2a=True, state_vk=False, router_after_mix=False):
     """experts: None (MXFP4: the routed experts are rows of the wg / sg / wd / sd stacks) or the bf16 routed experts,
     one (wgu, wd) per layer."""
     if sp:  # sp == "exact": the row norms bit-identical to sp=False (rms_norm_shard exact=True; for tests)
         return _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh,
                            softmax_scale, top_k, ar_bf16, sp_row, exact=sp == "exact", kvdp=_kvdp(step, kv_mesh, kv_a2a),
-                           state_vk=state_vk)
+                           state_vk=state_vk, router_after_mix=router_after_mix)
+    assert not router_after_mix, "router_after_mix: sequence-parallel residual (sp) only"
     N, H = x.shape
     assert nl.num_programs(0) == 1 and N <= 128 and N % 4 == 0, "LNC1: one program, rows on the partitions"
     ar_dtype = nl.bfloat16 if ar_bf16 else nl.float32
@@ -178,11 +179,12 @@ def _sp_norm_gather(x_sh, gamma3, rg, N, exact):
     return full
 
 
-def _sp_tail(x_sh, mix, moe_fn, post_gamma3, rg, n_local, exact, bf16_moe=False):
+def _sp_tail(x_sh, mix, moe_fn, post_gamma3, rg, n_local, exact, bf16_moe=False, router_after_mix=False):
     """decode_layer_tail with the residual row of this rank: reduce-scatter of the mixer partial mix [N, H], h1 = x +
     bf16(mix), post-attention norm + MXFP4 QDQ of the row, one all-gather of normed | QDQ, the MoE block on the gathered
     rows (no norm or x QDQ), reduce-scatter of its partial, y = h1 + bf16(moe). Returns y's row [P, C] bf16 (SBUF).
-    bf16_moe: the bf16 MoE block (no QDQ): one all-gather of the normed rows."""
+    bf16_moe: the bf16 MoE block (no QDQ): one all-gather of the normed rows. router_after_mix (bf16_moe only): the
+    router weight load waits for mix to be written."""
     N, H = mix.shape
     P, C = x_sh.shape
     adt, bf16 = mix.dtype, nl.bfloat16
@@ -198,7 +200,7 @@ def _sp_tail(x_sh, mix, moe_fn, post_gamma3, rg, n_local, exact, bf16_moe=False)
         nisa.dma_copy(dst=row.reshape((P, C)), src=normed, dge_mode=DGE)
         full = nl.ndarray((N, H), dtype=bf16, buffer=nl.private_hbm)
         ncc.all_gather(srcs=[row], dsts=[full], replica_group=rg, collective_dim=0)
-        moe_fn(full, part, aff, None, normed=True)
+        moe_fn(full, part, aff, None, normed=True, router_after=mix if router_after_mix else None)
     else:
         from .mxfp4_moe_tkg import _qdq_rows_inplace  # lazy: a branch without the MX modules still imports this file
 
@@ -218,7 +220,7 @@ def _sp_tail(x_sh, mix, moe_fn, post_gamma3, rg, n_local, exact, bf16_moe=False)
 
 
 def _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_mesh, v_mesh, softmax_scale, top_k,
-                ar_bf16, sp_row, exact=False, kvdp=None, state_vk=False):
+                ar_bf16, sp_row, exact=False, kvdp=None, state_vk=False, router_after_mix=False):
     N, H = x.shape
     assert nl.num_programs(0) == 1 and len(tp_mesh) == 1 and N == len(tp_mesh[0]) and H % 128 == 0, \
         "sequence-parallel residual: LNC1, one TP group, one row per rank"
@@ -235,6 +237,7 @@ def _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp
     slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
     if conv:
         nisa.dma_copy(dst=slot_sb, src=step["dn_slots"], dge_mode=DGE)
+    assert experts is not None or not router_after_mix, "router_after_mix: bf16 MoE only"
     i_dn = i_at = 0
     for li, typ in enumerate(layer_types):
         moe_fn = _layer_moe_fn(w, step, experts, li, top_k)
@@ -256,7 +259,8 @@ def _gk_body_sp(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp
                                       step["sin_k"], step["bt_g"], step["mask"], kcache, vcache, step["kv_slots"],
                                       step["g"], softmax_scale, ar_dtype, hn_hbm=hn_hbm, kvdp=kvdp)
                 i_at += 1
-            x_sh = _sp_tail(x_sh, mix, moe_fn, w["post_g3"][li], rg_tp, n_local, exact, experts is not None)
+            x_sh = _sp_tail(x_sh, mix, moe_fn, w["post_g3"][li], rg_tp, n_local, exact, experts is not None,
+                            router_after_mix)
     row = nl.ndarray((1, H), dtype=nl.bfloat16, buffer=nl.private_hbm)
     nisa.dma_copy(dst=row.reshape((P, C)), src=x_sh, dge_mode=DGE)
     yg = nl.ndarray((N, H), dtype=nl.bfloat16, buffer=nl.private_hbm)
@@ -296,11 +300,12 @@ def make_qwen35_decode_gk(layer_types, bf16=False):
     src = (
         f"def qwen35_decode_gk({', '.join(params)}, sp_row=None, dv_full=None, tp_mesh=None, v_mesh=None, "
         f"softmax_scale=1.0, top_k=10, ar_bf16=False, sp=False, kv_mesh=None, kv_a2a=True, state_vk=False, "
+        f"router_after_mix=False, "
         f"{', '.join(f'{k}=None' for k in KVDP_KEYS)}):\n"
         f"    return _gk_body(LAYER_TYPES, x, dict({', '.join(f'{k}={k}' for k in wkeys)}), "
         f"dict({', '.join(f'{k}={k}' for k in step_keys)}), [{', '.join(conv)}], [{', '.join(rec)}], "
         f"[{', '.join(kk)}], [{', '.join(vv)}], {experts}, dv_full, tp_mesh, v_mesh, softmax_scale, top_k, ar_bf16, "
-        f"sp, sp_row, kv_mesh, kv_a2a, state_vk)\n"
+        f"sp, sp_row, kv_mesh, kv_a2a, state_vk, router_after_mix)\n"
     )
     fname = f"<qwen35_decode_gk {len(layer_types)}L{' bf16' if bf16 else ''} {abs(hash(layer_types)):x}>"
     linecache.cache[fname] = (len(src), None, src.splitlines(True), fname)  # source for tracebacks / inspect

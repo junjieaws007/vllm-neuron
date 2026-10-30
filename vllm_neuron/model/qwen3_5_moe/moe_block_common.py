@@ -51,9 +51,37 @@ def _identity(n):
     return ident
 
 
+def order_after(hbm, sb):
+    """Make the next write of the SBUF tile sb (a DMA load) wait until the last element of the HBM tensor hbm is written:
+    copy that element into sb's first element, which the load then overwrites (the scheduler keeps the write-after-write
+    order). For a load that shares the DMA engines with a latency-critical write (a collective's source) and would
+    otherwise start as soon as its SBUF frees up. hbm is written in program order, its last element last."""
+    n = hbm.shape[0] * hbm.shape[1]
+    last = hbm.reshape((1, n))
+    e = nl.ndarray((1, 1), dtype=hbm.dtype, buffer=nl.sbuf)
+    nisa.dma_copy(dst=e, src=last[:, n - 1:n], dge_mode=DGE)
+    free = 1
+    for d in sb.shape[1:]:
+        free *= d
+    nisa.tensor_copy(dst=sb.reshape((sb.shape[0], free))[0:1, 0:1], src=e)
+
+
+def load_router_w(router_w, after=None):
+    """router_w [H, E] (HBM) -> SBUF [128, H / 128, E] with w_sb[p, t, e] = router_w[t * 128 + p, e]: nkilib
+    router_topk's weight layout for x_sb_layout 2, loaded here so the caller chooses when (after: order_after)."""
+    H, E = router_w.shape
+    HT = H // 128
+    w_sb = nl.ndarray((128, HT, E), dtype=router_w.dtype, buffer=nl.sbuf)
+    if after is not None:
+        order_after(after, w_sb)
+    nisa.dma_copy(dst=w_sb, src=router_w.ap(pattern=[[E, 128], [128 * E, HT], [1, E]], offset=0), dge_mode=DGE)
+    return w_sb
+
+
 def _router_local(x_rt, router_w, local_ids, aff, T, E_L, top_k):
     """nkilib router_topk on x_rt (NF.router's settings), then this rank's local affinities into aff [T, E_L] fp32:
-    aff[t, e] = sum_k (idx[t, k] == local_ids[e]) * eager[t, k], rounded to bf16 (NF.router output)."""
+    aff[t, e] = sum_k (idx[t, k] == local_ids[e]) * eager[t, k], rounded to bf16 (NF.router output). router_w: [H, E]
+    in HBM (router_topk loads it) or load_router_w's SBUF tile."""
     f32, bf16 = nl.float32, nl.bfloat16
     idx_sb = nl.ndarray((T, top_k), dtype=nl.uint32, buffer=nl.sbuf)
     routed = _router_topk(

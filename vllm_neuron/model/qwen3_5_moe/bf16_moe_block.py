@@ -30,7 +30,7 @@ import nki.collectives as ncc
 import nki.isa as nisa
 import nki.language as nl
 
-from .moe_block_common import DGE, NCOL, _router_local, rms_norm_rows
+from .moe_block_common import DGE, NCOL, _router_local, load_router_w, rms_norm_rows
 
 ACT = nisa.engine.scalar
 GU_RING = 8  # gate_up K tiles in flight (4 KiB per partition each at 2I = 2048)
@@ -74,19 +74,21 @@ def bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, to
     _bf16_moe_block (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into
     out. normed=True (the giga kernel's sequence-parallel path): h1_hbm is the normed rows, no norm in the block (the
     router stays); mesh None leaves the partial in out."""
-    def moe_fn(h1_hbm, out, aff_out, mesh, normed=False):
+    def moe_fn(h1_hbm, out, aff_out, mesh, normed=False, router_after=None):
         _bf16_moe_block(h1_hbm, wgu, wd, sh_gu, sh_d, sh_g, gamma3=None if normed else post_gamma3, router_w=router_w,
-                        local_ids=local_ids, top_k=top_k, mesh=mesh, out=out, aff_out=aff_out)
+                        local_ids=local_ids, top_k=top_k, mesh=mesh, out=out, aff_out=aff_out,
+                        router_after=router_after)
     return moe_fn
 
 
 def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router_w=None, local_ids=None, top_k=10,
-                    mesh=None, out=None, aff_out=None):
+                    mesh=None, out=None, aff_out=None, router_after=None):
     """x: the normed rows (prequant, with aff; or with router_w and local_ids: router in-kernel) or the residual stream
     (with gamma3, router_w and local_ids: norm and router in-kernel). mesh: replica groups (rank tuples) or a ncc.ReplicaGroup for the in-kernel all-reduce.
     out [T, H] fp32 / aff_out [T, E_L] fp32: the caller's buffers (a layer kernel passes private_hbm scratch); by
     default out is a new kernel output. A bf16 out (the layer kernels' ar_bf16) rounds the partial to bf16 and makes
-    the all-reduce bf16."""
+    the all-reduce bf16. router_after (an HBM tensor, e.g. the mixer collective's source): the router weight load waits
+    until it is written (moe_block_common.order_after)."""
     full = router_w is not None  # the router in-kernel (and the norm with gamma3)
     assert full != (aff is not None), "give either aff (prequant) or router_w + local_ids (+ gamma3)"
     assert gamma3 is None or full, "the in-kernel norm comes with the in-kernel router"
@@ -190,7 +192,8 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
 
     gubs = {0: gate_up(0)}
     if full:  # the router fills Tensor Engine gaps while Scalar/Vector turn expert 0's gate_up into hT
-        _router_local(xT, router_w, local_ids, aff_sb, T, E_L, top_k)
+        rw = load_router_w(router_w, after=router_after) if router_after is not None else router_w
+        _router_local(xT, rw, local_ids, aff_sb, T, E_L, top_k)
     if aff_out is not None:
         nisa.dma_copy(dst=aff_out, src=aff_sb, dge_mode=DGE)
 

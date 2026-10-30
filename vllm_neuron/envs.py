@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
@@ -671,6 +672,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # trn2 60L b64 x ~1.5k decode TPOT -3.8 ms, tokens identical), off for MXFP4 W4A4; "0" / "1" force it for both.
     "VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP")
+    ),
+    # Qwen3.5 bf16 giga kernel (sequence-parallel residual), decode: load the router weight [H, E] into SBUF only after the
+    # mixer partial is in HBM. Without it the 4 MiB load starts when its SBUF frees up and shares the DMA engines with
+    # the write of that partial, so the mixer reduce-scatter starts ~10 us later per layer. Same values; off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX")) is True
     ),
     # Qwen3.5 DeltaNet prefill with the GDN prefill kernel: the causal conv, SiLU, padding mask, q/k l2norm, gates and
     # the kernel's input layout as one NKI kernel on the in_proj output (gdn_prefill_prologue_kernel) instead of ~550 us

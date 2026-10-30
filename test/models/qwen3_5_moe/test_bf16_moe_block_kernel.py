@@ -103,3 +103,52 @@ def test_bf16_moe_block_full_form_matches_model_norm_and_router(T, H, I, E, E_L,
     assert torch.allclose(aff_k.float(), aff, atol=1e-2, rtol=0), "router affinities"
     assert _rel(out.float(), ref) < 2e-2
     assert (out.float() - ref).abs().mean() / ref.abs().mean() < 2e-3
+
+
+def _ordered_block_kernel():
+    """bf16_moe_block_kernel with router_after: a private-HBM tensor written first (as the giga kernel's mixer
+    partial) that the router weight load waits for."""
+    import nki
+    import nki.isa as nisa
+    import nki.language as nl
+
+    from vllm_neuron.model.qwen3_5_moe.bf16_moe_block import _bf16_moe_block
+    from vllm_neuron.model.qwen3_5_moe.moe_block_common import DGE
+
+    @nki.jit
+    def kernel(h, gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k=10):
+        T, H = h.shape
+        E_L = wgu.shape[0]
+        hb = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.sbuf)
+        nisa.dma_copy(dst=hb, src=h, dge_mode=DGE)
+        prior = nl.ndarray((T, H), dtype=nl.bfloat16, buffer=nl.private_hbm)
+        nisa.dma_copy(dst=prior, src=hb, dge_mode=DGE)
+        aff_out = nl.ndarray((T, E_L), dtype=nl.float32, buffer=nl.shared_hbm)
+        out = _bf16_moe_block(h, wgu, wd, sh_gu, sh_d, sh_g, gamma3=gamma3, router_w=router_w, local_ids=local_ids,
+                              top_k=top_k, aff_out=aff_out, router_after=prior)
+        return out, aff_out
+
+    return kernel
+
+
+@pytest.mark.parametrize("T,H,I,E,E_L,Is", [(128, 1024, 512, 16, 4, 8)])
+def test_bf16_moe_block_dma_order_options_keep_the_values(T, H, I, E, E_L, Is):
+    """router_after (VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX) only moves when the router weight load runs: the
+    outputs equal the default block bit for bit."""
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from vllm_neuron.model.qwen3_5_moe.bf16_moe_block import bf16_moe_block_kernel
+    from vllm_neuron.model.qwen3_5_moe.moe_block_common import split_gamma_bf16x3
+
+    _, _, wgu, wd, sh_gu, sh_d, sh_g = _inputs(T, H, I, E_L, Is)
+    torch.manual_seed(5)
+    h = (torch.randn(T, H) * 2).to(bf16)
+    gamma3 = split_gamma_bf16x3(1.0 + torch.randn(H) * 0.1)
+    router_w = (torch.randn(H, E) * 0.05).to(bf16)
+    local_ids = (torch.arange(E_L) + E_L).float().reshape(1, E_L)
+    args = (h, gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g)
+    out0, aff0 = wrap_nki(bf16_moe_block_kernel)[1](*args, top_k=4)
+    out1, aff1 = wrap_nki(_ordered_block_kernel())[1](*args, top_k=4)
+    assert (aff0 > 0).any()
+    assert torch.equal(aff1, aff0), "local affinities"
+    assert torch.equal(out1, out0), "MoE partial"

@@ -2818,6 +2818,9 @@ class Qwen3_5MoeModel(nn.Module):
                 and mesh[0] == tuple(range(len(mesh[0]))):
             # sequence-parallel residual: this rank's row is its position in the TP group (= rank here)
             kw.update(sp=True, sp_row=rank.reshape(-1)[:1].to(torch.int32).reshape(1, 1))
+            if bf16:  # the router weight after the mixer partial (sequence-parallel bf16 path, opt-in)
+                if envs.VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX:
+                    kw.update(router_after_mix=True)
         caches = {}
         for i, layer in enumerate(dn):
             caches[f"conv_{i}"] = layer.linear_attn.conv_state_cache

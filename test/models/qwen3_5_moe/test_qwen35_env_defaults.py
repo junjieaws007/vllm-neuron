@@ -95,3 +95,13 @@ def test_gdn_prefill_min_t_follows_the_checkpoint(monkeypatch, value, bf16, mxfp
     assert mb.gdn_prefill_min_t() == mxfp4
 
 
+@pytest.mark.parametrize("value,expected", [(None, False), ("0", False), ("1", True)])
+def test_gk_router_after_mix_is_off_unless_set(monkeypatch, value, expected):
+    """VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX (the giga kernel loads the router weight after the mixer partial)
+    is opt-in."""
+    name = "VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX"
+    if value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, value)
+    assert getattr(envs, name) is expected

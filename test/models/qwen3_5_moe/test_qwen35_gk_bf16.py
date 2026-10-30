@@ -298,3 +298,48 @@ def test_bf16_giga_kernel_kvdp_matches_the_giga_kernel():
     print("KVDP vs row groups, worst rel rms over the ranks: " + ", ".join(f"{k} {v:.2e}" for k, v in worst.items()))
     assert max(worst.values()) < 2e-2
     assert all(torch.equal(o[1], outs[0][1]) for o in outs), "the ranks' KVDP outputs differ"
+
+
+class _GkDmaOrder(_Gk):
+    """The bf16 giga kernel (sequence-parallel residual, as the model runs it) without and with the DMA order options
+    (router_after_mix) on two copies of the caches."""
+    COPIES = ("gk", "do")
+
+    def __init__(self, st, experts, dn, at, order):
+        super().__init__(st, experts, dn, at)
+        self.order = order
+
+    def forward(self, x, local_ids, dn_w_out, at_o, g, sp_row):
+        from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+        w, experts, step = self._inputs(local_ids, dn_w_out, at_o, g)
+        kw = dict(dv_full=tdn.DV, tp_mesh=self.mesh, softmax_scale=D ** -0.5, top_k=tdn.TOP_K, ar_bf16=True,
+                  sp_row=sp_row, sp=True)
+        y = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("gk"), **experts, **kw)[0]
+        y_do = wrap_nki(self.gk_kernel)[1](x, **w, **step, **self._caches("do"), **experts, **kw, **self.order)[0]
+        gk, do = self._caches("gk"), self._caches("do")
+        return (y, y_do, *(t for k in gk for t in (gk[k], do[k])))
+
+
+def _load_dma_order(st, experts, dn, at, order):
+    from vllm_neuron.envs import get_compile_backend_name
+
+    return torch.compile(_GkDmaOrder(st, experts, dn, at, order).to("neuron:0"), fullgraph=True,
+                         backend=get_compile_backend_name())
+
+
+@pytest.mark.parametrize("order", [dict(router_after_mix=True)], ids=["router"])
+def test_bf16_giga_kernel_dma_order_matches_the_giga_kernel(order):
+    """VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX only moves when the router weight load runs: output and caches
+    bit-identical to the giga kernel without it."""
+    if WORLD != N:
+        pytest.skip(f"the sequence-parallel residual needs one row per rank (N {N}, world {WORLD})")
+    x, st, experts, dn, at = _stacks()
+    rows = [torch.tensor([[r]], dtype=torch.int32) for r in range(WORLD)]
+    outs = tdn._run(partial(_load_dma_order, st, experts, dn, at, order),
+                    [(x, *ri, rows[r]) for r, ri in enumerate(_rank_inputs())])
+    names = ["y"] + [f"{k}{i}" for k in ("conv", "rec", "k", "v") for i in range(2)]
+    for r, o in enumerate(outs):
+        for i, name in enumerate(names):
+            assert torch.equal(o[2 * i], o[2 * i + 1]), f"rank {r} {name}: {order} changes the values"
+    print(f"{order}: output and caches identical on all {len(outs)} ranks")
