@@ -39,6 +39,8 @@ REVIEWED = {
         "st.to(self.recurrent_state_cache.dtype))":
             "chunk prefill: st is the kernel's S^T or _rec_to_cache of the torch path's HF state",
         "rec_state = self._rec_from_cache(self.recurrent_state_cache.index_select(0, slots))": "_rec_from_cache",
+        'or getattr(self, "recurrent_state_cache", None) is None': "guard of VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS "
+            "(locals only with bound caches): layout-agnostic",
         "self.recurrent_state_cache.index_copy_(0, self._decode_slots, "
         "self._rec_to_cache(self.recurrent_state).to(self.recurrent_state_cache.dtype))": "_rec_to_cache",
         "scatter inside the kernel (deltanet_decode_kernel_v3 updates conv_state_cache / recurrent_state_cache in":

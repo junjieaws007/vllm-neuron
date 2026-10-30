@@ -805,7 +805,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                     and (attention_mask is None or attention_mask.shape[1] == T))
 
     def _forward_prefill(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None) -> torch.Tensor:
-        """Multi-token forward (prefill). Updates conv_state and recurrent_state."""
+        """Multi-token forward (prefill). Updates conv_state and recurrent_state (with
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS in a compiled graph with bound caches: the caches only)."""
         # Zero padding positions so they don't corrupt conv/recurrent state (matches HF)
         # apply_mask OFF: test delta_mask fix alone (g/beta masking + conv-gather do the masking)
         # hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
@@ -827,12 +828,26 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         mixed_qkv_t = mixed_qkv.transpose(1, 2)  # [B, conv_dim, T]
         state_len = self.conv_kernel_size - 1
         # Always init states (Dynamo can't handle None→Tensor guard changes)
-        self._init_states(B, hidden_states.device, hidden_states.dtype)
+        # VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS: in a compiled graph with bound caches the states stay locals.
+        # A module attribute written in the graph is a fresh NEFF output allocated on every prefill call (2 per DeltaNet
+        # layer); decode reads the caches. Eager runs, debug runs and runs without caches keep the attribute writes.
+        keep_attrs = (not envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS or bool(_DEBUG_DECODE)
+                      or not torch.compiler.is_compiling() or state_slots is None
+                      or getattr(self, "recurrent_state_cache", None) is None
+                      or getattr(self, "conv_state_cache", None) is None)
+        if keep_attrs:
+            self._init_states(B, hidden_states.device, hidden_states.dtype)
+            conv_state0, rec_state0 = self.conv_state, self.recurrent_state
+        else:
+            conv_state0 = torch.zeros(B, self.conv_dim_per_rank, self.conv_kernel_size - 1, device=hidden_states.device,
+                                      dtype=hidden_states.dtype)
+            rec_state0 = torch.zeros(B, self.num_v_heads_per_rank, self.head_k_dim, self.head_v_dim,
+                                     device=hidden_states.device, dtype=hidden_states.dtype)
         conv_shift = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT
         if conv_shift:  # token-major [B, state_len + T, conv_dim], with the conv state before this prefill's update
-            mixed_qkv_x = torch.cat([self.conv_state.transpose(1, 2), mixed_qkv], dim=1)
+            mixed_qkv_x = torch.cat([conv_state0.transpose(1, 2), mixed_qkv], dim=1)
         else:
-            mixed_qkv_t = torch.cat([self.conv_state, mixed_qkv_t], dim=-1)
+            mixed_qkv_t = torch.cat([conv_state0, mixed_qkv_t], dim=-1)
         # Update conv_state with the last kernel_size-1 positions.
         # With a padding mask (Neuron static-shape bucket), the real tokens may not be at the
         # tail of the padded tensor, so gather the last `state_len` REAL positions instead of
@@ -850,7 +865,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 torch.nn.functional.pad(mixed_qkv_raw, (state_len - T, 0))[:, :, -state_len:]
                 if T < state_len else mixed_qkv_raw[:, :, -state_len:]
             )
-        self.conv_state.copy_(conv_state_new)
+        if keep_attrs:
+            self.conv_state.copy_(conv_state_new)
         # Persist the conv window into the bound state cache at this batch's slots so decode
         # continues from it (in-place scatter -> survives the prefill->decode graph boundary).
         if state_slots is not None and getattr(self, "conv_state_cache", None) is not None:
@@ -868,7 +884,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                 state_vk=self.state_vk)
             if self.state_vk:  # S^T [B, 1, Dv, Dk] as the bytes of the cache's declared [B, 1, Dk, Dv] (a view)
                 final_state = final_state.reshape(B, 1, self.head_k_dim, self.head_v_dim)
-            self.recurrent_state = final_state.detach()
+            if keep_attrs:
+                self.recurrent_state = final_state.detach()
             if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
                 self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), final_state.detach().to(self.recurrent_state_cache.dtype))
             return self._prefill_out(out, z, B, T, _rank)
@@ -928,7 +945,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         if _want_chunk0:
             out, final_state, chunk0_state = _torch_chunk_gated_delta_rule(
                 query, key, value, g, beta, chunk_size=64,
-                initial_state=self.recurrent_state, output_final_state=True,
+                initial_state=rec_state0, output_final_state=True,
                 return_chunk0_state=True,
             )
         elif (bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL)
@@ -946,9 +963,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         else:
             out, final_state = _torch_chunk_gated_delta_rule(
                 query, key, value, g, beta, chunk_size=64,
-                initial_state=self.recurrent_state, output_final_state=True,
+                initial_state=rec_state0, output_final_state=True,
             )
-        self.recurrent_state = final_state.detach()
+        if keep_attrs:
+            self.recurrent_state = final_state.detach()
         # Persist the recurrent state into the bound cache at this batch's slots (float32).
         if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
             # S^T LAYOUT: the kernel's final state is already in the cache layout, the torch path's is HF
