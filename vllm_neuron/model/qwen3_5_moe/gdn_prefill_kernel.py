@@ -431,30 +431,33 @@ L2_EPS = 1e-6  # _l2norm eps
 
 
 @nki.jit
-def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, Dk=128, Dv=64):
+def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, Dk=128, Dv=64, HV=1):
     """The DeltaNet prefill between in_proj and this kernel (VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE), for one
-    key head and one value head (or a split of one) per rank, zero conv state, T a multiple of 128. Same op order as
+    key head and HV value heads (or a split of one) per rank, zero conv state, T a multiple of 128. Same op order as
     Qwen3_5MoeGatedDeltaNet._forward_prefill + gdn_prefill_inputs:
       conv:  bf16(sum_j fp32(x[t - 3 + j]) * w[:, j]) (zero rows before the sequence), then silu (bf16), times the mask
       q, k:  bf16(l2norm_fp32(.)); q *= Dk^-0.5 (fp32); kb = fp32(k) * beta; vb = fp32(v) * beta
       gates: g = A * softplus(a + dt_bias) * mask (fp32); beta = fp32(bf16(sigmoid(b))) * mask
-    Inputs: p [B, T, 2Dk + Dv + Dv + 2] bf16 (in_proj output: q | k | v | z | b | a), conv_w [2Dk + Dv, K] bf16,
-    mask [B, T] fp32 (1 real, 0 padding), gate_params [1, 2] fp32 (A = -exp(A_log), dt_bias).
-    Outputs (gdn_prefill_kernel's inputs, batch as the head axis): q, k, kb [B, T, Dk], vb [B, T, Dv], g [B, T], fp32.
+    Inputs: p [B, T, 2Dk + HV Dv + HV Dv + 2 HV] bf16 (in_proj output: q | k | v_0 .. v_HV-1 | z | b_0 .. | a_0 ..),
+    conv_w [2Dk + HV Dv, K] bf16, mask [B, T] fp32 (1 real, 0 padding), gate_params [HV, 2] fp32 (A = -exp(A_log),
+    dt_bias per value head).
+    Outputs (gdn_prefill_kernel's inputs, (batch, value head) as the head axis, index b HV + h): q, k, kb [B HV, T, Dk],
+    vb [B HV, T, Dv], g [B HV, T], fp32. q and k are the same for the HV heads of a sequence (one key head).
     Tokens on partitions, one 128-token chunk at a time; the 4 conv taps are 4 row-shifted loads of the chunk."""
     B, T, NC = p.shape
     CD, KS = conv_w.shape
     C = _PARTITION_MAX
     N = T // C
     kernel_assert(T % C == 0, "T must be a multiple of 128")
-    kernel_assert(CD == 2 * Dk + Dv and NC == CD + Dv + 2, "p columns must be q | k | v | z | b | a")
+    kernel_assert(CD == 2 * Dk + HV * Dv and NC == CD + HV * Dv + 2 * HV, "p columns must be q | k | v | z | b | a")
     f32, bf16 = nl.float32, nl.bfloat16
     DGE = nisa.dge_mode.none
-    q_h = nl.ndarray((B, T, Dk), dtype=f32, buffer=nl.shared_hbm)
-    k_h = nl.ndarray((B, T, Dk), dtype=f32, buffer=nl.shared_hbm)
-    kb_h = nl.ndarray((B, T, Dk), dtype=f32, buffer=nl.shared_hbm)
-    vb_h = nl.ndarray((B, T, Dv), dtype=f32, buffer=nl.shared_hbm)
-    g_h = nl.ndarray((B, T), dtype=f32, buffer=nl.shared_hbm)
+    q_h = nl.ndarray((B * HV, T, Dk), dtype=f32, buffer=nl.shared_hbm)
+    k_h = nl.ndarray((B * HV, T, Dk), dtype=f32, buffer=nl.shared_hbm)
+    kb_h = nl.ndarray((B * HV, T, Dk), dtype=f32, buffer=nl.shared_hbm)
+    vb_h = nl.ndarray((B * HV, T, Dv), dtype=f32, buffer=nl.shared_hbm)
+    g_h = nl.ndarray((B * HV, T), dtype=f32, buffer=nl.shared_hbm)
+    B_COL = CD + HV * Dv  # b_0 .. b_HV-1, then a_0 .. a_HV-1
 
     # conv weights broadcast to every partition, one contiguous fp32 [C, CD] tile per tap
     w_sb = nl.ndarray((C, CD * KS), dtype=bf16, buffer=nl.sbuf)
@@ -464,30 +467,43 @@ def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, Dk=128, Dv=64):
         wj = nl.ndarray((C, CD), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_copy(dst=wj, src=w_sb.ap(pattern=[[CD * KS, C], [KS, CD]], offset=j))
         w_tap.append(wj)
-    gp_sb = nl.ndarray((C, 2), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=gp_sb, src=gate_params.ap(pattern=[[0, C], [1, 2]], offset=0), dge_mode=DGE)
+    gp_sb = []
+    for h in range(HV):
+        gph = nl.ndarray((C, 2), dtype=f32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=gph, src=gate_params.ap(pattern=[[0, C], [1, 2]], offset=2 * h), dge_mode=DGE)
+        gp_sb.append(gph)
 
     for b in range(B):
-        # gates of every chunk at once: [C, N] tiles, chunk i in column i
-        ab_sb = nl.ndarray((C, 2 * N), dtype=bf16, buffer=nl.sbuf)   # chunk i: columns 2i (b), 2i + 1 (a)
         m_sb = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
         for i in range(N):
-            nisa.dma_copy(dst=ab_sb[:, 2 * i:2 * i + 2], src=p[b, i * C:(i + 1) * C, NC - 2:NC], dge_mode=DGE)
             nisa.dma_copy(dst=m_sb[:, i:i + 1], src=mask[b, i * C:(i + 1) * C].reshape((C, 1)), dge_mode=DGE)
-        af = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=af, data=ab_sb.ap(pattern=[[2 * N, C], [2, N]], offset=1), op0=nl.add,
-                           operand0=gp_sb[:, 1:2])                                   # a + dt_bias
-        sp = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
-        nisa.activation(dst=sp, op=nl.softplus, data=af)
-        g = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_scalar(dst=g, data=sp, op0=nl.multiply, operand0=gp_sb[:, 0:1])   # A * softplus
-        nisa.tensor_tensor(dst=g, data1=g, data2=m_sb, op=nl.multiply)
-        beta_b = nl.ndarray((C, N), dtype=bf16, buffer=nl.sbuf)
-        nisa.activation(dst=beta_b, op=nl.sigmoid, data=ab_sb.ap(pattern=[[2 * N, C], [2, N]], offset=0))
-        beta = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
-        nisa.tensor_tensor(dst=beta, data1=beta_b, data2=m_sb, op=nl.multiply)
-        for i in range(N):
-            nisa.dma_copy(dst=g_h[b, i * C:(i + 1) * C].reshape((C, 1)), src=g[:, i:i + 1], dge_mode=DGE)
+        betas = []
+        for h in range(HV):
+            # gates of every chunk at once: [C, N] tiles, chunk i in column i
+            ab_sb = nl.ndarray((C, 2 * N), dtype=bf16, buffer=nl.sbuf)   # chunk i: columns 2i (b), 2i + 1 (a)
+            for i in range(N):
+                if HV == 1:  # b, a adjacent
+                    nisa.dma_copy(dst=ab_sb[:, 2 * i:2 * i + 2], src=p[b, i * C:(i + 1) * C, NC - 2:NC], dge_mode=DGE)
+                else:
+                    nisa.dma_copy(dst=ab_sb[:, 2 * i:2 * i + 1], src=p[b, i * C:(i + 1) * C, B_COL + h:B_COL + h + 1],
+                                  dge_mode=DGE)
+                    nisa.dma_copy(dst=ab_sb[:, 2 * i + 1:2 * i + 2],
+                                  src=p[b, i * C:(i + 1) * C, B_COL + HV + h:B_COL + HV + h + 1], dge_mode=DGE)
+            af = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=af, data=ab_sb.ap(pattern=[[2 * N, C], [2, N]], offset=1), op0=nl.add,
+                               operand0=gp_sb[h][:, 1:2])                               # a + dt_bias
+            sp = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
+            nisa.activation(dst=sp, op=nl.softplus, data=af)
+            g = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=g, data=sp, op0=nl.multiply, operand0=gp_sb[h][:, 0:1])  # A * softplus
+            nisa.tensor_tensor(dst=g, data1=g, data2=m_sb, op=nl.multiply)
+            beta_b = nl.ndarray((C, N), dtype=bf16, buffer=nl.sbuf)
+            nisa.activation(dst=beta_b, op=nl.sigmoid, data=ab_sb.ap(pattern=[[2 * N, C], [2, N]], offset=0))
+            beta = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=beta, data1=beta_b, data2=m_sb, op=nl.multiply)
+            betas.append(beta)
+            for i in range(N):
+                nisa.dma_copy(dst=g_h[b * HV + h, i * C:(i + 1) * C].reshape((C, 1)), src=g[:, i:i + 1], dge_mode=DGE)
 
         for i in range(N):
             t0 = i * C
@@ -527,31 +543,38 @@ def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, Dk=128, Dv=64):
             nisa.tensor_scalar(dst=qs, data=qn, op0=nl.multiply, operand0=float(Dk) ** -0.5)
             kf = nl.ndarray((C, Dk), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_copy(dst=kf, src=kn)
-            kb = nl.ndarray((C, Dk), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=kb, data=kn, op0=nl.multiply, operand0=beta[:, i:i + 1])
-            vb = nl.ndarray((C, Dv), dtype=f32, buffer=nl.sbuf)
-            nisa.tensor_scalar(dst=vb, data=conv[:, 2 * Dk:CD], op0=nl.multiply, operand0=beta[:, i:i + 1])
-            nisa.dma_copy(dst=q_h[b, t0:t0 + C, :], src=qs, dge_mode=DGE)
-            nisa.dma_copy(dst=k_h[b, t0:t0 + C, :], src=kf, dge_mode=DGE)
-            nisa.dma_copy(dst=kb_h[b, t0:t0 + C, :], src=kb, dge_mode=DGE)
-            nisa.dma_copy(dst=vb_h[b, t0:t0 + C, :], src=vb, dge_mode=DGE)
+            for h in range(HV):
+                bh = b * HV + h
+                kb = nl.ndarray((C, Dk), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=kb, data=kn, op0=nl.multiply, operand0=betas[h][:, i:i + 1])
+                vb = nl.ndarray((C, Dv), dtype=f32, buffer=nl.sbuf)
+                nisa.tensor_scalar(dst=vb, data=conv[:, 2 * Dk + h * Dv:2 * Dk + (h + 1) * Dv], op0=nl.multiply,
+                                   operand0=betas[h][:, i:i + 1])
+                nisa.dma_copy(dst=q_h[bh, t0:t0 + C, :], src=qs, dge_mode=DGE)
+                nisa.dma_copy(dst=k_h[bh, t0:t0 + C, :], src=kf, dge_mode=DGE)
+                nisa.dma_copy(dst=kb_h[bh, t0:t0 + C, :], src=kb, dge_mode=DGE)
+                nisa.dma_copy(dst=vb_h[bh, t0:t0 + C, :], src=vb, dge_mode=DGE)
 
     return q_h, k_h, kb_h, vb_h, g_h
 
 
-def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, chunk_size=128, state_vk=False):
-    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: from the in_proj output p [B, T, NC] (gdn_prefill_prologue_kernel)
-    through gdn_prefill_kernel. Returns (out [B, T, 1, Dv] bf16, final state [B, 1, Dk, Dv] fp32, or [B, 1, Dv, Dk] with
-    state_vk), as chunk_gated_delta_rule_nki on the torch path's conv and gates."""
+def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, chunk_size=128, state_vk=False, HV=1):
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: from the in_proj output p [B, T, NC] (gdn_prefill_prologue_kernel,
+    HV value heads per key head) through gdn_prefill_kernel. Returns (out [B, T, HV, Dv] bf16, final state [B, HV, Dk, Dv]
+    fp32, or [B, HV, Dv, Dk] with state_vk), as chunk_gated_delta_rule_nki on the torch path's conv and gates."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     B, T, _ = p.shape
     C = chunk_size
-    q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, Dk=Dk, Dv=Dv)
-    out, state = wrap_nki(gdn_prefill_kernel)[1](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), H=B,
+    q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, Dk=Dk, Dv=Dv, HV=HV)
+    out, state = wrap_nki(gdn_prefill_kernel)[1](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), H=B * HV,
                                                  N=T // C, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8,
                                                  state_vk=state_vk)
-    return out.reshape(B, T, 1, Dv).to(p.dtype), state.reshape((B, 1, Dv, Dk) if state_vk else (B, 1, Dk, Dv))
+    if HV == 1:
+        out = out.reshape(B, T, 1, Dv)
+    else:  # [(b, h), T, Dv] -> [B, T, HV, Dv]
+        out = out.reshape(B, HV, T, Dv).transpose(1, 2).contiguous()
+    return out.to(p.dtype), state.reshape((B, HV, Dv, Dk) if state_vk else (B, HV, Dk, Dv))
 
 
 def chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128, state_vk=False):

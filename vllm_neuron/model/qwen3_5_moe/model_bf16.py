@@ -853,10 +853,10 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
     def _prefill_dn_prologue(self, T: int, attention_mask: torch.Tensor | None) -> bool:
         """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: conv, gates and l2norm in gdn_prefill_prologue_kernel. Only
         where the GDN prefill kernel runs (zero initial states; no chunk-0 or conv debug captures), with T a multiple of
-        128 and one key and one value head per rank."""
+        128 and one key head per rank (one value head at TP128, two on a prefill row group's linear_attn_rg)."""
         return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE
                     and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL) and T > 128 and T % 128 == 0 and not _DEBUG_DECODE
-                    and self.num_k_heads_per_rank == 1 and self.num_v_heads_per_rank == 1
+                    and self.num_k_heads_per_rank == 1 and self.num_v_heads_per_rank in (1, 2)
                     and getattr(self, "recurrent_chunk0_cache", None) is None
                     and getattr(self, "qkv_conv_debug", None) is None
                     and (attention_mask is None or attention_mask.shape[1] == T))
@@ -933,14 +933,14 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
             mask = (attention_mask.reshape(B, T).to(torch.float32) if attention_mask is not None
                     else torch.ones(B, T, dtype=torch.float32, device=p.device))
-            gate_params = torch.stack([-self.A_log.float().exp(), self.dt_bias.float()], dim=-1)  # [1, 2]: A, dt_bias
+            gate_params = torch.stack([-self.A_log.float().exp(), self.dt_bias.float()], dim=-1)  # [Hv, 2]: A, dt_bias
             # S^T LAYOUT: with state_vk the kernel stores the final state in the cache layout (no transpose here); the
             # layer's own recurrent_state then holds that layout too (decode reads the cache, see _forward_decode)
             out, final_state = chunk_gated_delta_rule_nki_from_proj(
                 p, self.conv1d.weight.squeeze(1), mask, gate_params, self.head_k_dim, self.head_v_dim,
-                state_vk=self.state_vk)
-            if self.state_vk:  # S^T [B, 1, Dv, Dk] as the bytes of the cache's declared [B, 1, Dk, Dv] (a view)
-                final_state = final_state.reshape(B, 1, self.head_k_dim, self.head_v_dim)
+                state_vk=self.state_vk, HV=self.num_v_heads_per_rank)
+            if self.state_vk:  # S^T [B, H, Dv, Dk] as the bytes of the cache's declared [B, H, Dk, Dv] (a view)
+                final_state = final_state.reshape(B, self.num_v_heads_per_rank, self.head_k_dim, self.head_v_dim)
             if keep_attrs:
                 self.recurrent_state = final_state.detach()
             if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:

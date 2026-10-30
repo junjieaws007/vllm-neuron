@@ -2,7 +2,8 @@
 """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE (CPU, NKI simulator): gdn_prefill_prologue_kernel on the in_proj
 output p (q | k | v | z | b | a columns) against Qwen3_5MoeGatedDeltaNet._forward_prefill's torch path between in_proj
 and the GDN prefill kernel: zero conv state, causal conv (_causal_conv1d_shift and the nn.Conv1d path), padding mask,
-gates, then gdn_prefill_inputs. The kernel's l2norm runs in fp32 with one bf16 rounding (the torch path rounds each op
+gates, the key head repeated to the value heads, then gdn_prefill_inputs. One value head (Dv 64: TP128's split head) and
+two value heads of 128 per key head (HV = 2: a prefill row group's linear_attn_rg). The kernel's l2norm runs in fp32 with one bf16 rounding (the torch path rounds each op
 to bf16), so q, k, kb are within one bf16 rounding of the torch path and equal to an fp32-l2norm reference up to
 fp32 summation order; vb and g match. Also the GDN kernel's output through the prologue vs through the torch path, and
 the flag's gate.
@@ -24,25 +25,30 @@ CD = 2 * Dk + Dv
 bf = torch.bfloat16
 
 
-def _inputs(B, T, pad, seed):
+def _inputs(B, T, pad, seed, HV=1, Dvh=Dv):
     g = torch.Generator().manual_seed(seed)
-    p = torch.randn(B, T, CD + Dv + 2, generator=g).to(bf)
-    conv_w = (torch.randn(CD, K, generator=g) * 0.5).to(bf)
+    cd = 2 * Dk + HV * Dvh
+    p = torch.randn(B, T, cd + HV * Dvh + 2 * HV, generator=g).to(bf)
+    conv_w = (torch.randn(cd, K, generator=g) * 0.5).to(bf)
     mask = torch.ones(B, T)
     if pad:
         mask[-1, T - pad:] = 0
-    A_log = torch.log(torch.rand(1, generator=g) * 15 + 1).to(bf)
-    dt_bias = torch.randn(1, generator=g).to(bf)
+    A_log = torch.log(torch.rand(HV, generator=g) * 15 + 1).to(bf)
+    dt_bias = torch.randn(HV, generator=g).to(bf)
     return p, conv_w, mask, A_log, dt_bias
 
 
 def _torch_path(p, conv_w, mask, A_log, dt_bias, conv_shift):
-    """_forward_prefill from the in_proj output to gdn_prefill_inputs (zero conv state, one head of each kind)."""
+    """_forward_prefill from the in_proj output to gdn_prefill_inputs (zero conv state, one key head, HV value heads)."""
     from vllm_neuron.model.qwen3_5_moe.gdn_prefill_kernel import gdn_prefill_inputs
 
     B, T, _ = p.shape
-    mixed_qkv, b, a = p[..., :CD], p[..., CD + Dv:CD + Dv + 1], p[..., CD + Dv + 1:]
-    state = torch.zeros(B, CD, K - 1, dtype=bf)
+    HV = A_log.numel()
+    cd = conv_w.shape[0]
+    Dvh = (cd - 2 * Dk) // HV
+    zc = cd + HV * Dvh  # b columns, then a
+    mixed_qkv, b, a = p[..., :cd], p[..., zc:zc + HV], p[..., zc + HV:]
+    state = torch.zeros(B, cd, K - 1, dtype=bf)
     if conv_shift:
         conv = _causal_conv1d_shift(torch.cat([state.transpose(1, 2), mixed_qkv], dim=1), conv_w, T)
     else:
@@ -51,10 +57,12 @@ def _torch_path(p, conv_w, mask, A_log, dt_bias, conv_shift):
     cm = mask[:, :, None]
     conv = conv * cm.to(conv.dtype)
     q, k = conv[..., :Dk].reshape(B, T, 1, Dk), conv[..., Dk:2 * Dk].reshape(B, T, 1, Dk)
-    v = conv[..., 2 * Dk:].reshape(B, T, 1, Dv)
+    v = conv[..., 2 * Dk:].reshape(B, T, HV, Dvh)
     gate = -A_log.float().exp() * torch.nn.functional.softplus(a.float() + dt_bias)
     beta = torch.sigmoid(b)
     gate, beta = gate * cm.to(gate.dtype), beta * cm.to(beta.dtype)
+    if HV > 1:  # the model's key-head expansion (repeat_interleave over the head axis)
+        q, k = q.repeat_interleave(HV, dim=2), k.repeat_interleave(HV, dim=2)
     return gdn_prefill_inputs(q, k, v, gate, beta, chunk_size=128), conv, beta
 
 
@@ -67,15 +75,19 @@ def _prologue(p, conv_w, mask, A_log, dt_bias):
     nki = pytest.importorskip("nki")
     from vllm_neuron.model.qwen3_5_moe.gdn_prefill_kernel import gdn_prefill_prologue_kernel
 
-    gp = torch.stack([-A_log.float().exp(), dt_bias.float()], dim=-1)
-    outs = nki.simulate(gdn_prefill_prologue_kernel)(_np(p), _np(conv_w), mask.numpy(), gp.numpy(), Dk=Dk, Dv=Dv)
+    HV = A_log.numel()
+    gp = torch.stack([-A_log.float().exp(), dt_bias.float()], dim=-1)  # [HV, 2], as the model's gate_params
+    Dvh = (conv_w.shape[0] - 2 * Dk) // HV
+    outs = nki.simulate(gdn_prefill_prologue_kernel)(_np(p), _np(conv_w), mask.numpy(), gp.numpy(), Dk=Dk, Dv=Dvh,
+                                                     HV=HV)
     return [torch.from_numpy(np.asarray(o, dtype=np.float32)) for o in outs]
 
 
-@pytest.mark.parametrize("B,T,pad", [(1, 256, 0), (2, 256, 50), (1, 384, 0), (2, 512, 300)])
+@pytest.mark.parametrize("B,T,pad,HV,Dvh", [(1, 256, 0, 1, 64), (2, 256, 50, 1, 64), (1, 384, 0, 1, 64),
+                                            (2, 512, 300, 1, 64), (2, 256, 50, 2, 128), (1, 384, 0, 2, 128)])
 @pytest.mark.parametrize("conv_shift", [True, False])
-def test_prologue_matches_the_torch_path(B, T, pad, conv_shift):
-    args = _inputs(B, T, pad, seed=B * T + pad)
+def test_prologue_matches_the_torch_path(B, T, pad, HV, Dvh, conv_shift):
+    args = _inputs(B, T, pad, seed=B * T + pad + HV, HV=HV, Dvh=Dvh)
     (tensors, _), _, _ = _torch_path(*args, conv_shift=conv_shift)
     got = _prologue(*args)
     for name, x, ref in zip(("q", "k", "kb", "vb", "g"), got, tensors[:5]):
@@ -106,12 +118,12 @@ def test_prologue_is_the_fp32_l2norm_of_the_shifted_conv(B, T, pad):
         torch.testing.assert_close(x.reshape(w.shape), w, rtol=8e-3, atol=1e-3)
 
 
-@pytest.mark.parametrize("B,T,pad", [(2, 256, 50), (1, 384, 0)])
-def test_gdn_output_through_the_prologue(B, T, pad):
+@pytest.mark.parametrize("B,T,pad,HV,Dvh", [(2, 256, 50, 1, 64), (1, 384, 0, 1, 64), (2, 256, 50, 2, 128)])
+def test_gdn_output_through_the_prologue(B, T, pad, HV, Dvh):
     nki = pytest.importorskip("nki")
     from vllm_neuron.model.qwen3_5_moe.gdn_prefill_kernel import gdn_prefill_consts, gdn_prefill_kernel
 
-    args = _inputs(B, T, pad, seed=B * T + pad + 2)
+    args = _inputs(B, T, pad, seed=B * T + pad + 2, HV=HV, Dvh=Dvh)
     (tensors, c), _, _ = _torch_path(*args, conv_shift=True)
     got = _prologue(*args)
     ref_out, ref_state = nki.simulate(gdn_prefill_kernel)(*(t.numpy() for t in tensors), **c)
@@ -121,6 +133,42 @@ def test_gdn_output_through_the_prologue(B, T, pad):
         x, r = np.asarray(x, dtype=np.float32), np.asarray(r, dtype=np.float32)
         assert np.linalg.norm(x - r) / np.linalg.norm(r) < 1e-2
 
+
+
+@pytest.mark.parametrize("state_vk", [False, True])
+def test_from_proj_two_value_heads_matches_the_torch_conv_path(monkeypatch, state_vk):
+    """chunk_gated_delta_rule_nki_from_proj with HV = 2 (out [B, T, 2, Dv], state [B, 2, ...]) against
+    chunk_gated_delta_rule_nki on the torch path's conv, gates and key-head expansion (the row-group DeltaNet's path
+    without the prologue), both kernels in the NKI simulator through a stand-in for wrap_nki."""
+    nki = pytest.importorskip("nki")
+    pytest.importorskip("libtorch_neuronx_lite")
+    import libtorch_neuronx_lite.nki.nki_hop as hop
+    from vllm_neuron.model.qwen3_5_moe import gdn_prefill_kernel as gk
+
+    def fake_wrap(kernel):
+        def run(*args, **kw):
+            outs = nki.simulate(kernel)(*(_np(a) if isinstance(a, torch.Tensor) else a for a in args), **kw)
+            return [torch.from_numpy(np.asarray(o, dtype=np.float32)) for o in outs]
+        return None, run
+
+    monkeypatch.setattr(hop, "wrap_nki", fake_wrap)
+    B, T, pad, HV, Dvh = 2, 256, 50, 2, 128
+    p, conv_w, mask, A_log, dt_bias = _inputs(B, T, pad, seed=11, HV=HV, Dvh=Dvh)
+    gp = torch.stack([-A_log.float().exp(), dt_bias.float()], dim=-1)
+    out, state = gk.chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gp, Dk, Dvh, state_vk=state_vk, HV=HV)
+    assert out.shape == (B, T, HV, Dvh) and state.shape == ((B, HV, Dvh, Dk) if state_vk else (B, HV, Dk, Dvh))
+    _, conv, _ = _torch_path(p, conv_w, mask, A_log, dt_bias, conv_shift=True)
+    cd = conv_w.shape[0]
+    zc = cd + HV * Dvh
+    q = conv[..., :Dk].reshape(B, T, 1, Dk).repeat_interleave(HV, dim=2)
+    k = conv[..., Dk:2 * Dk].reshape(B, T, 1, Dk).repeat_interleave(HV, dim=2)
+    v = conv[..., 2 * Dk:].reshape(B, T, HV, Dvh)
+    cm = mask[:, :, None]
+    g = (-A_log.float().exp() * torch.nn.functional.softplus(p[..., zc + HV:].float() + dt_bias)) * cm
+    beta = torch.sigmoid(p[..., zc:zc + HV]) * cm.to(bf)
+    ref_out, ref_state = gk.chunk_gated_delta_rule_nki(q, k, v, g, beta, chunk_size=128, state_vk=state_vk)
+    for x, r in ((out.float(), ref_out.float()), (state, ref_state)):
+        assert (x - r).norm() / r.norm() < 1e-2
 
 def _dn(k_heads=1, v_heads=1):
     dn = Qwen3_5MoeGatedDeltaNet.__new__(Qwen3_5MoeGatedDeltaNet)
@@ -134,7 +182,8 @@ def _dn(k_heads=1, v_heads=1):
     ("1", "1", 128, (1, 1), 128, False),      # the GDN kernel runs for T > 128 only
     ("1", "1", 200, (1, 1), 200, False),      # not a multiple of 128
     ("1", "1", 2048, (2, 1), 2048, False),    # two key heads per rank
-    ("1", "1", 2048, (1, 2), 2048, False),    # two value heads per rank
+    ("1", "1", 2048, (1, 2), 2048, True),     # two value heads per rank (a row group's linear_attn_rg)
+    ("1", "1", 2048, (1, 4), 2048, False),    # four value heads per rank
     ("1", "1", 2048, (1, 1), 1, False),       # mask of another length
     ("1", None, 2048, (1, 1), 2048, False),   # no GDN prefill kernel
     (None, "1", 2048, (1, 1), 2048, False),
