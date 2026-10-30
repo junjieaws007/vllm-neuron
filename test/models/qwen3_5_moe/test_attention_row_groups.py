@@ -200,8 +200,8 @@ def test_giga_kernel_step_kv_slots(flag, monkeypatch):
 
 
 def test_row_group_local_kv_startup_guard(monkeypatch):
-    """Without row pinning the flag is refused at startup (rows moving across groups would read KV their ranks never
-    wrote), unless the caller states that no request leaves its row; it also needs the row groups."""
+    """Without row pinning the flag would be refused at startup (rows moving across groups would read KV their ranks
+    never wrote), unless the caller states that no request leaves its row; it also needs the row groups."""
     from vllm_neuron.model.qwen3_5_moe import model_bf16 as mb
 
     monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", raising=False)
@@ -209,7 +209,8 @@ def test_row_group_local_kv_startup_guard(monkeypatch):
     mb.check_row_group_local_kv(1)  # flag off: nothing to check
     mb.check_row_group_local_kv(4)
     monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV", "1")
-    assert not mb.row_group_pinning_active()
+    assert mb.row_group_pinning_active()  # the runner pins rows (vllm/worker/row_group_rows.py)
+    monkeypatch.setattr(mb, "row_group_pinning_active", lambda: False)  # a build without row pinning
     with pytest.raises(ValueError, match="pinned to their row group"):
         mb.check_row_group_local_kv(4)
     monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED", "1")
