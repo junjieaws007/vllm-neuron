@@ -104,6 +104,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT_Q: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS: int = 8192
@@ -655,6 +656,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # trn2 60L b128 decode TPOT -0.60 ms, tokens identical), off for MXFP4 W4A4; "0" / "1" force it for both.
     "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK")
+    ),
+    # With PREFILL_ATTN_SPLIT: q's RMSNorm and rope on the row group's rows only (the split attention reads no other q).
+    # Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT_Q": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT_Q")) is True
     ),
     # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT in a sequence-parallel prefill: each row group reduce-scatters its
     # attention output over its own attn_tp_size consecutive ranks instead of the zero-padded world reduce-scatter

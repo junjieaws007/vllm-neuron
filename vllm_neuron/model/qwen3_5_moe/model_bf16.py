@@ -1467,18 +1467,32 @@ class Qwen3_5MoeAttention(nn.Module):
         q, k, v = torch.tensor_split(qkv, self.qkv_split_indices, dim=-1)
         gate = hidden_states @ self.gate_weight  # [T, num_heads_per_rank * head_dim]
 
-        q = q.view(tokens, self.num_attention_heads_per_rank, self.head_dim)
-        q = q.transpose(0, 1)  # [H, T, D]
+        layer_name = f"layers.{self.layer_idx}.self_attn"
+        # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT_Q: the split attention reads q of its row group's rows only, so q's
+        # norm and rope run on those T / G rows; K / V keep all rows (the cache write). Per row the same ops, but on device the
+        # smaller shape lowers differently and rounding moves (b128 short prompts: 35/128 rows equal; CPU score neutral).
+        q_split = (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT_Q and not attn_metadata[layer_name].get("kv_segment_size")
+                   and self._prefill_attn_split(attn_metadata[layer_name].get("prefill_num_seqs", 1), rank))
+        cos, sin = position_embeddings
+        cos_q, sin_q = cos, sin
+        if q_split:
+            g_q, G_q = self._row_group(rank), self.num_attn_row_groups
+            q, cos_q, sin_q = (_row_group_rows(x, g_q, G_q) for x in (q, cos, sin))
+
+        q = q.view(q.shape[0], self.num_attention_heads_per_rank, self.head_dim)
+        q = q.transpose(0, 1)  # [H, T (or T / G), D]
         k = k.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(0, 1)
         v = v.view(tokens, self.num_key_value_heads_per_rank, self.head_dim).transpose(0, 1)
 
         q = self.q_layernorm(q)
         k = self.k_layernorm(k)
 
-        cos, sin = position_embeddings
-        q, k = apply_rotary_pos_emb(q, k, cos, sin)
+        if q_split:
+            q, _ = apply_rotary_pos_emb(q, q, cos_q, sin_q)
+            _, k = apply_rotary_pos_emb(k, k, cos, sin)
+        else:
+            q, k = apply_rotary_pos_emb(q, k, cos, sin)
 
-        layer_name = f"layers.{self.layer_idx}.self_attn"
         slot_mapping = attn_metadata[layer_name]["slot_mapping"]
         block_size = attn_metadata[layer_name]["block_size"]
         block_table = attn_metadata[layer_name]["block_table_tensor"]
@@ -1518,7 +1532,9 @@ class Qwen3_5MoeAttention(nn.Module):
             v = v.repeat_interleave(self.num_key_value_groups, dim=0)
             H_pr, D, B_seq = self.num_attention_heads_per_rank, self.head_dim, num_prefill_seqs
             T_pad, S = tokens // B_seq, num_prefill_seqs // G
-            q_g, k_g, v_g = (_row_group_rows(x.reshape(H_pr, B_seq, T_pad, D), g, G, dim=1) for x in (q, k, v))
+            k_g, v_g = (_row_group_rows(x.reshape(H_pr, B_seq, T_pad, D), g, G, dim=1) for x in (k, v))
+            q_g = (q.reshape(H_pr, S, T_pad, D) if q_split
+                   else _row_group_rows(q.reshape(H_pr, B_seq, T_pad, D), g, G, dim=1))
             q_f = q_g.permute(1, 0, 3, 2).reshape(S * H_pr, D, T_pad)
             k_f = k_g.permute(1, 0, 3, 2).reshape(S * H_pr, D, T_pad)
             v_f = v_g.permute(1, 0, 2, 3).reshape(S * H_pr, T_pad, D)
