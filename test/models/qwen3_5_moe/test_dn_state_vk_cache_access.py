@@ -19,9 +19,17 @@ ROOT = os.path.dirname(vllm_neuron.__file__)
 DSC = "model/qwen3_5_moe/deltanet_state_cache.py"
 MB = "model/qwen3_5_moe/model_bf16.py"
 RUNNER = "vllm/worker/neuron_model_runner.py"
+HANDOFF = "model/qwen3_5_moe/dn_state_handoff.py"
 
 # file -> {stripped source line: how it handles the S^T layout}
 REVIEWED = {
+    HANDOFF: {
+        "recurrent_state_cache [slots, 1, Dk, Dv / 2]  fp32 (with DN_STATE_VK the bytes of S^T in that declared shape)":
+            "module docstring: the decode cache layout",
+        "unpack_dn_state_handoff(recv, state_slots, [t.recurrent_state_cache for t in targets],":
+            "writes the packed chunks: pack_dn_state_handoff builds S^T bytes when the targets' state_vk (consumer layout) "
+            "is set, from final_states_vk (producer layout)",
+    },
     DSC: {
         "self.recurrent_states[layer.name] = torch.zeros(": "allocation, declared HF shape (S^T LAYOUT comment)",
         "la.recurrent_state_cache = self.recurrent_states[name]": "binds the whole tensor",
