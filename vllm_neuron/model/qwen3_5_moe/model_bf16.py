@@ -652,7 +652,9 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # [.., head_v_dim, head_k_dim] (k innermost) in HF's declared [.., head_k_dim, head_v_dim] shape: the decode
         # kernel's sums over k are then contiguous (see envs.py). The layer's recurrent_state after a kernel prefill is
         # in the cache layout too; decode reads the cache (asserted in _forward_decode).
-        self.state_vk = bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK)  # unset: on for the bf16 checkpoint
+        # A row-group instance keeps its final states in the HF layout: dn_state_handoff moves them into the TP128 decode
+        # caches (and their layout). Unset: on for the bf16 checkpoint.
+        self.state_vk = bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK) and not self.row_group_instance
         self._setup_weight_loaders()
         if self.row_group_instance:
             # load_weights passes the TP world rank: the row group's rank j = rank % group size loads shard j
