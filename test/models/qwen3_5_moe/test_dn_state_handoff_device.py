@@ -162,3 +162,55 @@ def test_dn_state_handoff_device_repeated_steps():
             assert not bad
     finally:
         ex.shutdown()
+
+
+class _HandoffPerLayer(_HandoffRows):
+    """The model's form: one dn_state_handoff per layer (L calls in one graph, each [1, B_g, ...] into its own layer's
+    caches, as Qwen3_5MoeDecoderLayer._dn_row_group_handoff), then this step's slots read back."""
+
+    def forward(self, final_states, conv_states, state_slots):
+        from vllm_neuron.model.qwen3_5_moe.dn_state_handoff import dn_state_handoff
+
+        for layer, t in enumerate(self.targets):
+            dn_state_handoff(final_states[layer:layer + 1], conv_states[layer:layer + 1], state_slots, [t], group_size=GS)
+        sl = state_slots.to(torch.long)
+        return (torch.stack([t.recurrent_state_cache.index_select(0, sl) for t in self.targets]),
+                torch.stack([t.conv_state_cache.index_select(0, sl) for t in self.targets]))
+
+
+def _per_layer_load():
+    from vllm_neuron.envs import get_compile_backend_name
+
+    return torch.compile(_HandoffPerLayer(True, WIDE_SLOTS).to("neuron:0"), fullgraph=True,
+                         backend=get_compile_backend_name())
+
+
+def test_dn_state_handoff_device_per_layer():
+    """As test_dn_state_handoff_device_repeated_steps, with the model's L per-layer handoff calls in one graph."""
+    from vllm_neuron.model.qwen3_5_moe.model_bf16 import Qwen3_5MoeGatedDeltaNet
+    from vllm_neuron.utils.executor import MPExecutor
+
+    dvh = DV // 2
+    view = types.SimpleNamespace(state_vk=True)
+    ex = MPExecutor(world_size=WORLD, model_load=_per_layer_load, device="neuron:0")
+    try:
+        for step in range(REPEAT):
+            S, conv_full, slots, per_rank = _inputs(seed=21 + step, n_slots=WIDE_SLOTS)
+            ex.dispatch_per_rank(per_rank)
+            outs = ex.collect(timeout=3600)
+            bad, nan = [], 0
+            for r, (rec, conv) in enumerate(outs):
+                h, d, kh = r // 2, r % 2, r // 8
+                rec, conv = rec.cpu(), conv.cpu()
+                nan += int(torch.isnan(rec).sum())
+                got = Qwen3_5MoeGatedDeltaNet._rec_from_cache(view, rec.reshape(L * B, 1, DK, dvh)).reshape(L, B, DK, dvh)
+                want_conv = torch.cat([conv_full[:, :, kh * DK:(kh + 1) * DK],
+                                       conv_full[:, :, NKH * DK + kh * DK:NKH * DK + (kh + 1) * DK],
+                                       conv_full[:, :, 2 * NKH * DK + r * dvh:2 * NKH * DK + (r + 1) * dvh]], dim=2)
+                if not (torch.equal(got, S[:, :, h, :, d * dvh:(d + 1) * dvh]) and torch.equal(conv, want_conv)):
+                    bad.append(r)
+            print(f"per-layer step {step}: WORLD={WORLD} L={L} B_g={BG}: {WORLD - len(bad)} of {WORLD} ranks bit-exact, "
+                  f"NaN {nan}; bad {bad[:16]}", flush=True)
+            assert not bad
+    finally:
+        ex.shutdown()
