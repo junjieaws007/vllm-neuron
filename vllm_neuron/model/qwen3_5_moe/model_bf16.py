@@ -595,11 +595,19 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
     def _in_proj(self, x: torch.Tensor):
         """in_proj_qkv(x), in_proj_z(x), in_proj_b(x), in_proj_a(x) as one matmul with w_in."""
-        p = torch.matmul(x, self.w_in)
+        # One matmul per projection on column slices of w_in (not one fused matmul with sliced outputs): with the
+        # fused form, Qwen3.6-35B-A3B at TP32 (514 output columns per rank, 1-column b and a) loses accuracy on trn2
+        # (teacher-forced top-1 98.6% -> 90.2%, bisected to dd949a4042).
         c0 = self.in_proj_cols[0]
         c1 = c0 + self.in_proj_cols[1]
         c2 = c1 + self.in_proj_cols[2]
-        return p[..., :c0], p[..., c0:c1], p[..., c1:c2], p[..., c2:]
+        w = self.w_in
+        return (
+            torch.matmul(x, w[:, :c0]),
+            torch.matmul(x, w[:, c0:c1]),
+            torch.matmul(x, w[:, c1:c2]),
+            torch.matmul(x, w[:, c2:]),
+        )
 
     def _out_proj(self, o: torch.Tensor) -> torch.Tensor:
         """out_proj(o) on fp32(o): this rank's fp32 partial of the output. A prefill-size o under

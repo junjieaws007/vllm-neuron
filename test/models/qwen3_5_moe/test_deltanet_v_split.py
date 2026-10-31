@@ -13,6 +13,8 @@ w_out [Dv, H]; each block of w_in / w_out must be the shard that the separate pa
 Run:
     pytest test/models/qwen3_5_moe/test_deltanet_v_split.py -v
 """
+import operator
+
 import pytest
 import torch
 import torch.nn as nn
@@ -208,7 +210,7 @@ def test_gated_norm_without_split_is_the_module_norm():
     assert torch.equal(la._gated_norm(o, z), la.norm(o, z))
 
 
-@pytest.mark.parametrize("tp", [64, 128])
+@pytest.mark.parametrize("tp", [32, 64, 128])
 def test_fused_projections_match_the_separate_linears(ckpt, tp):
     """w_in / w_out have the parameter shapes and bytes of the 4 in_proj nn.Linear weights and out_proj, and
     _in_proj / _out_proj give their outputs on the same shards."""
@@ -227,3 +229,29 @@ def test_fused_projections_match_the_separate_linears(ckpt, tp):
             assert torch.allclose(got[i], ref, rtol=1e-5, atol=1e-5), (tp, r, name)
         ref = torch.nn.functional.linear(o.float(), _load(la, "out_proj", ckpt, r))
         assert torch.allclose(la._out_proj(o), ref, rtol=1e-5, atol=1e-5), (tp, r)
+
+
+def test_in_proj_runs_one_matmul_per_projection_on_weight_slices():
+    """_in_proj multiplies x by each projection's column block of w_in (4 matmuls). One matmul on the whole w_in
+    followed by slices of its output columns lost accuracy on trn2 for Qwen3.6-35B-A3B at TP32 (514 output columns
+    per rank, 1-column b and a): teacher-forced top-1 vs CPU fp32 98.6% -> 90.2% (bisected to dd949a4042)."""
+    la = _deltanet(64)
+
+    class InProj(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.la = la
+
+        def forward(self, x):
+            return self.la._in_proj(x)
+
+    gm = torch.fx.symbolic_trace(InProj())
+    matmuls = [
+        n
+        for n in gm.graph.nodes
+        if n.op == "call_function" and n.target is torch.matmul
+    ]
+    assert len(matmuls) == 4
+    # Each matmul's right operand is a column slice of w_in, not the whole weight.
+    for n in matmuls:
+        assert n.args[1].op == "call_function" and n.args[1].target is operator.getitem
