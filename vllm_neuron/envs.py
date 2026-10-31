@@ -105,7 +105,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS: bool | None = None
@@ -660,9 +660,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD", "2048")
     ),
     # Qwen3.5 prefill attention (head_dim 256) as the nkilib attention_cte kernel (head_dim <= 512) instead of
-    # NF.flash_attention's torch fallback (its kernel path caps head_dim at 128). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL")) is True
+    # NF.flash_attention's torch fallback (its kernel path caps head_dim at 128), for sequences of at least
+    # ..._PREFILL_ATTN_D256_MIN_TPAD tokens. Unset: on for the bf16 checkpoint (model_bf16.bf16_switch; trn2 60L b32 x ~1.5k
+    # prefill lever, B300 bf16 paired score +0.05 +- 0.18 pp, neutral), off for MXFP4 W4A4; "0" / "1" force it for both.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL")
     ),
     # Qwen3.5 giga-kernel decode attention with KV data parallelism inside each row group: the ranks of a group that
     # share a kv head exchange their q heads (all_to_all), each runs the attention of its slice of the group's rows with

@@ -353,11 +353,12 @@ def prefill_bf16_mm(t: torch.Tensor) -> bool:
 
 
 def _d256_kernel_len(S: int) -> bool:
-    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL for a prefill attention over sequences of S (padded) tokens:
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL (unset: on for the bf16 checkpoint) for a prefill attention over
+    sequences of S (padded) tokens:
     at least VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD (default 2048) of them. Shorter sequences
     keep the torch path: there the kernel was slower (trn3 60L b128 TTFT 612 -> 1096 ms at T_pad 64, 2119 -> 2163 ms at
     512) and was never accuracy-gated."""
-    return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL
+    return bool(bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL)
                 and S >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD)
 
 

@@ -94,14 +94,19 @@ def test_cpu_tensors_keep_the_flash_attention_path(monkeypatch, flag):
     torch.testing.assert_close(_attn()._prefill_flash(q, k, v), want, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("bf16", [False, True])
 @pytest.mark.parametrize("flag,min_tpad,S,expect", [
-    (None, None, 2048, False), ("1", None, 64, False), ("1", None, 2048, True), ("1", None, 2176, True),
-    ("1", "64", 64, True), ("1", "4096", 2176, False), ("0", "64", 2048, False)])
-def test_kernel_only_from_min_tpad(monkeypatch, flag, min_tpad, S, expect):
-    """_d256_kernel_len: the kernel only with the flag and sequences of at least ..._MIN_TPAD (padded) tokens. At T_pad 64
-    (b128 short prompts) the kernel made a trn3 60L prefill 612 -> 1096 ms; it was never accuracy-gated that short."""
+    (None, None, 2048, None), (None, None, 64, False), ("1", None, 64, False), ("1", None, 2048, True),
+    ("1", None, 2176, True), ("1", "64", 64, True), ("1", "4096", 2176, False), ("0", "64", 2048, False)])
+def test_kernel_only_from_min_tpad(monkeypatch, bf16, flag, min_tpad, S, expect):
+    """_d256_kernel_len: the kernel only with the switch on (unset: on for the bf16 checkpoint, off for MXFP4; expect None =
+    follows the checkpoint) and sequences of at least ..._MIN_TPAD (padded) tokens. At T_pad 64 (b128 short prompts) the
+    kernel made a trn3 60L prefill 612 -> 1096 ms; it was never accuracy-gated that short."""
+    import vllm_neuron.model.qwen3_5_moe.model_bf16 as mb
     from vllm_neuron.model.qwen3_5_moe.model_bf16 import _d256_kernel_len
 
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", bf16)
+    expect = bf16 if expect is None else expect
     for name, val in ((FLAG, flag), (MIN_TPAD, min_tpad)):
         if val is None:
             monkeypatch.delenv(name, raising=False)
