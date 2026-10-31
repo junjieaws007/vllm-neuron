@@ -104,3 +104,25 @@ def test_dn_state_handoff_lands_where_decode_reads(state_vk, max_bytes, src_vk, 
             assert torch.equal(tg.conv_state_cache[slots], want_conv), (r, layer)
             assert not tg.recurrent_state_cache[others].any(), "a slot outside the step was written"
             assert not tg.conv_state_cache[others].any(), "a slot outside the step was written"
+
+
+@pytest.mark.parametrize("n", [32, 128])
+def test_ag_a2a_is_the_all_to_all(n):
+    """make_ag_a2a (VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG, trn2): all_gather + the rank tensor's slice gives every
+    member k block k of every member's x, the all_to_all that dn_state_exchange's NKI kernel does (row groups: k is the TP
+    rank % 32)."""
+    from vllm_neuron.model.qwen3_5_moe.dn_state_handoff import ROW_GROUPS, WORLD_GROUP, make_ag_a2a
+
+    cells = ROW_GROUPS if n == 32 else WORLD_GROUP
+    xs = [torch.randn(n, 7, generator=torch.Generator().manual_seed(m)) for m in range(n)]
+
+    class _Group:
+        world_size = n
+
+        def all_gather(self, x, dim=0):  # every member's x in member order (the same on each member)
+            return torch.cat(xs, dim=0)
+
+    for k in (0, 1, n // 2 + 3, n - 1):
+        tp_rank = torch.tensor([k + (64 if n == 32 else 0)], dtype=torch.int32)  # a row-group rank in group 2
+        got = make_ag_a2a(_Group(), _Group(), tp_rank)(xs[k], cells)
+        assert torch.equal(got, torch.stack([xs[m][k] for m in range(n)]))

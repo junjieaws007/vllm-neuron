@@ -111,6 +111,24 @@ def dn_state_exchange(send: torch.Tensor, a2a=None, max_bytes=None) -> torch.Ten
     return recv.reshape(N_GROUPS, SUB * n_pieces * sub_p)[:, :E].reshape(N_GROUPS, L, Bg, P)
 
 
+def make_ag_a2a(row_group, world_group, rank: torch.Tensor):
+    """dn_state_exchange's a2a as all_gather + a slice (VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG; NF.all_to_all's trn2
+    path): over a cell of n members, gather every member's x [n, E] (member m's blocks at rows m n .. m n + n - 1) and keep
+    block k of each, k = this rank's index in the cell (rank % n for the row groups, rank for the world), taken from the
+    rank tensor (one graph for all ranks). n times the all_to_all's traffic. row_group / world_group: the group
+    coordinators of ROW_GROUPS (the prefill row group) and WORLD_GROUP (the TP group)."""
+
+    def a2a(x: torch.Tensor, cells) -> torch.Tensor:
+        group = row_group if cells == ROW_GROUPS else world_group
+        assert cells in (ROW_GROUPS, WORLD_GROUP) and group.world_size == len(cells[0])
+        n = group.world_size
+        k = (rank.reshape(-1)[:1].to(torch.int64) % n)
+        g = group.all_gather(x.contiguous(), dim=0)  # [n * n, E]
+        return g.reshape(n, n, -1).index_select(1, k).reshape(n, -1)
+
+    return a2a
+
+
 def _a2a_nki(x: torch.Tensor, cells) -> torch.Tensor:
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
@@ -134,15 +152,16 @@ def dn_state_a2a_kernel(x, cells=()):
     return out
 
 
-def dn_state_handoff(final_states, conv_states, state_slots, targets, group_size=32, final_states_vk=False):
+def dn_state_handoff(final_states, conv_states, state_slots, targets, group_size=32, final_states_vk=False, a2a=None):
     """The row-group prefill's end-of-step entry point (Qwen3_5MoeModel.forward, once after the layer loop): pack this
     TP32 rank's final states, exchange them, write the TP128 decode caches of `targets` (the layers' TP128 GatedDeltaNet
     modules) at state_slots (all B sequences of the step, step order; rank 32 g + j's are [g B_g, (g + 1) B_g)).
     final_states_vk: the layout of final_states (the producing module's state_vk); the targets' state_vk sets the
-    caches' layout, so producer and consumer layouts are both explicit."""
+    caches' layout, so producer and consumer layouts are both explicit. a2a: dn_state_exchange's all_to_all (default the
+    NKI kernel; make_ag_a2a on trn2; tests: the CPU simulation)."""
     assert group_size == 32
     state_vk = bool(targets[0].state_vk)
     assert all(bool(t.state_vk) == state_vk for t in targets)
-    recv = dn_state_exchange(pack_dn_state_handoff(final_states, conv_states, state_vk, final_states_vk))
+    recv = dn_state_exchange(pack_dn_state_handoff(final_states, conv_states, state_vk, final_states_vk), a2a=a2a)
     unpack_dn_state_handoff(recv, state_slots, [t.recurrent_state_cache for t in targets],
                             [t.conv_state_cache for t in targets])

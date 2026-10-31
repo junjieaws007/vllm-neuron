@@ -294,6 +294,10 @@ def unloaded_parameters(module: nn.Module) -> list[str]:
     return [n for n, p in module.named_parameters() if p.device.type == "meta"]
 
 
+# VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG applies to row-group prefill steps of at most this many sequences per row group
+DN_HANDOFF_AG_MAX_BG = 8
+
+
 def bf16_switch(value: bool | None) -> bool:
     """A switch of the trn2 bf16 stack (decode: the giga kernel, its sequence-parallel residual, bf16 layer all-reduces;
     prefill: the GDN kernel, bf16 all-reduces and matmuls, the norm kernel, router sharding, the fused MoE all-reduce,
@@ -2714,10 +2718,11 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             g = rank.reshape(-1)[:1].to(torch.int64) // rg.world_size
             mask = _row_group_rows(mask, g, G)
         out, rec, conv = rg(x, is_decode=False, attention_mask=mask, state_slots=None, num_prefill_seqs=n, return_states=True)
-        self._dn_row_group_handoff(attn_metadata, rec, conv)
+        self._dn_row_group_handoff(attn_metadata, rec, conv, rank)
         return out
 
-    def _dn_row_group_handoff(self, attn_metadata, final_state: torch.Tensor, conv_state: torch.Tensor) -> None:
+    def _dn_row_group_handoff(self, attn_metadata, final_state: torch.Tensor, conv_state: torch.Tensor,
+                              rank: torch.Tensor | None = None) -> None:
         """This layer's row-group final states (on linear_attn_rg: HF layout, this rank's v heads {2j, 2j + 1}, the
         group's B / G sequences in step order) into the TP128 decode caches of linear_attn at the step's state slots,
         through dn_state_handoff (trn3 decode). Once per layer, right after its mixer, as the TP-world prefill writes its
@@ -2736,12 +2741,21 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             # the step's sequences only, as the TP-world prefill writes state_slots[:B] (the tensor covers the persistent
             # batch's requests plus padding to padded_num_reqs)
             slots = meta["state_slots"][:meta.get("prefill_num_seqs", 1)]
+        a2a = None
+        if envs.VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG and rank is not None and final_state.shape[0] <= DN_HANDOFF_AG_MAX_BG:
+            # trn2: the exchange as all_gathers (the NKI all_to_all misroutes sub-blocks inside the 8 x 2048 prefill graph);
+            # only for small steps: the world all_gather holds 128x the send (B_g 2: 37.5 MB per rank, B_g 32: 600 MB), and
+            # the b128 x 64 steps (B_g 32) are clean on the NKI path
+            from .dn_state_handoff import make_ag_a2a
+
+            a2a = make_ag_a2a(rg.tp_group, self.tp_group, rank)
         dn_state_handoff(
             final_states=final_state.unsqueeze(0),  # [1, B_g, 2, Dk, Dv]
             conv_states=conv_state.unsqueeze(0),  # [1, B_g, conv_rg, KS - 1]
             state_slots=slots,
             targets=[self.linear_attn],
             group_size=rg.world_size,
+            a2a=a2a,
         )
 
     def _use_dn_layer_kernel(self, hidden_states: torch.Tensor, is_decode: bool, state_slots) -> bool:
