@@ -117,7 +117,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_GK_ROUTER_AFTER_MIX: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS: bool | None = None
-    VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
@@ -750,9 +750,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Qwen3.5 DeltaNet prefill with the GDN prefill kernel: the causal conv, SiLU, padding mask, q/k l2norm, gates and
     # the kernel's input layout as one NKI kernel on the in_proj output (gdn_prefill_prologue_kernel) instead of ~550 us
     # of XLA ops per layer at 8192 rows on trn3. One key and one value head per rank, T a multiple of 128; l2norm in
-    # fp32 with one bf16 rounding (FLA's l2norm). Off by default.
-    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE": lambda: (
-        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE")) is True
+    # fp32 with one bf16 rounding (FLA's l2norm). Unset: on for the bf16 checkpoint of Qwen3.5-397B-A17B's shape only
+    # (model_bf16.dn_prologue_switch; trn2 CPU and B300 teacher-forced scores neutral), off otherwise (other bf16 models
+    # on this file, MXFP4 W4A4); "0" / "1" force it for all.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE")
     ),
     # Qwen3.5 DeltaNet prefill: the causal depthwise conv1d (kernel 4) as shifted multiply-adds in fp32 on the token-major
     # rows (_causal_conv1d_shift) instead of nn.functional.conv1d on the channel-major transpose, which XLA lowers to

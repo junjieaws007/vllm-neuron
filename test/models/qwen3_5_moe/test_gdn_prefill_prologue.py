@@ -174,6 +174,7 @@ def _dn(k_heads=1, v_heads=1):
     dn = Qwen3_5MoeGatedDeltaNet.__new__(Qwen3_5MoeGatedDeltaNet)
     nn.Module.__init__(dn)
     dn.num_k_heads_per_rank, dn.num_v_heads_per_rank = k_heads, v_heads
+    dn.hidden_size, dn.num_k_heads, dn.num_v_heads = 4096, 16, 64  # Qwen3.5-397B-A17B (the flag's default scope)
     return dn
 
 
@@ -186,9 +187,12 @@ def _dn(k_heads=1, v_heads=1):
     ("1", "1", 2048, (1, 4), 2048, False),    # four value heads per rank
     ("1", "1", 2048, (1, 1), 1, False),       # mask of another length
     ("1", None, 2048, (1, 1), 2048, False),   # no GDN prefill kernel
-    (None, "1", 2048, (1, 1), 2048, False),
+    (None, "1", 2048, (1, 1), 2048, False),   # unset, not the bf16 checkpoint (default scope: test_qwen35_env_defaults)
 ])
 def test_prologue_gate(monkeypatch, flag, gdn, T, heads, mask_T, expect):
+    import vllm_neuron.model.qwen3_5_moe.model_bf16 as mb
+
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", False)
     for name, val in ((FLAG, flag), ("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL", gdn)):
         if val is None:
             monkeypatch.delenv(name, raising=False)

@@ -280,6 +280,22 @@ def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
 _BF16_CHECKPOINT = False
 
 
+# The DN prologue's bf16 default covers the shape it was scored on: Qwen3.5-397B-A17B, (hidden size, DeltaNet key heads,
+# value heads) = (4096, 16, 64), on trn2 at TP128 and on its 32-rank prefill row groups (paired CPU teacher-forced score
+# -0.44 +- 0.30 pp, B300 neutral). Other bf16 models served by this file (e.g. Qwen3.6-35B-A3B, 16 / 32 heads) keep the
+# torch prologue unless the flag is set: their accuracy gate has not run with it.
+_DN_PROLOGUE_DEFAULT_SHAPES = frozenset({(4096, 16, 64)})
+
+
+def dn_prologue_switch(hidden_size: int, num_k_heads: int, num_v_heads: int) -> bool:
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: an explicit value wins; unset, on for the bf16 checkpoint of a
+    shape in _DN_PROLOGUE_DEFAULT_SHAPES, off otherwise (and for MXFP4 W4A4)."""
+    value = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE
+    if value is not None:
+        return bool(value)
+    return _BF16_CHECKPOINT and (hidden_size, num_k_heads, num_v_heads) in _DN_PROLOGUE_DEFAULT_SHAPES
+
+
 def gdn_prefill_min_t() -> int:
     """The shortest prefill row length that takes the GDN prefill kernel: VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_MIN_T,
     or unset 64 for the bf16 checkpoint (the 64-token rows of a batched short-prompt prefill, accuracy-neutral in the GPU
@@ -950,10 +966,11 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         return (out, *states) if states is not None else out
 
     def _prefill_dn_prologue(self, T: int, attention_mask: torch.Tensor | None) -> bool:
-        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: conv, gates and l2norm in gdn_prefill_prologue_kernel. Only
-        where the GDN prefill kernel runs (zero initial states; no chunk-0 or conv debug captures), with T a multiple of
-        128 and one key head per rank (one value head at TP128, two on a prefill row group's linear_attn_rg)."""
-        return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE (dn_prologue_switch): conv, gates and l2norm in
+        gdn_prefill_prologue_kernel. Only where the GDN prefill kernel runs (zero initial states; no chunk-0 or conv debug
+        captures), with T a multiple of 128 and one key head per rank (one value head at TP128, two on a prefill row
+        group's linear_attn_rg)."""
+        return bool(dn_prologue_switch(self.hidden_size, self.num_k_heads, self.num_v_heads)
                     and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL) and T > 128 and T % 128 == 0 and not _DEBUG_DECODE
                     and self.num_k_heads_per_rank == 1 and self.num_v_heads_per_rank in (1, 2)
                     and getattr(self, "recurrent_chunk0_cache", None) is None

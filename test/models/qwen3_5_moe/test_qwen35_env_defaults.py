@@ -5,7 +5,8 @@ The fused DeltaNet decode kernel, the decode-only fused fp32 MoE all-reduce, the
 decode attention row groups and the LNC-1 bf16 MoE block kernel are on by default. "0" turns
 each one off. The trn2 bf16 stack's switches (decode: the giga kernel, its sequence-parallel residual, bf16 layer
 all-reduces; prefill: GDN kernel, bf16 all-reduces, NKI norm, bf16 matmuls, router sharding, fused MoE all-reduce,
-sequence-parallel prefill) are tristate: unset is on for the bf16 checkpoint and off for MXFP4 W4A4 (bf16_switch).
+sequence-parallel prefill) are tristate: unset is on for the bf16 checkpoint and off for MXFP4 W4A4 (bf16_switch). The
+DeltaNet prefill prologue kernel's default is on for the bf16 checkpoint of Qwen3.5-397B-A17B's shape only.
 
 Run:
     pytest test/models/qwen3_5_moe/test_qwen35_env_defaults.py -v
@@ -94,6 +95,47 @@ def test_gdn_prefill_min_t_follows_the_checkpoint(monkeypatch, value, bf16, mxfp
     assert mb.gdn_prefill_min_t() == bf16
     monkeypatch.setattr(mb, "_BF16_CHECKPOINT", False)
     assert mb.gdn_prefill_min_t() == mxfp4
+
+
+# (hidden size, DeltaNet key heads, value heads) of the two bf16 models this model file serves, and their key / value
+# heads per rank (Qwen3_5MoeGatedDeltaNet.__init__: one of each at these TP worlds)
+QWEN35_397B_DN = (4096, 16, 64)  # Qwen3.5-397B-A17B on trn2 at TP128 (config.json text_config)
+QWEN36_35B_DN = (2048, 16, 32)  # Qwen3.6-35B-A3B at TP32 (514 in_proj columns per rank: 1-column b and a)
+
+
+def _deltanet(hidden, nk, nv):
+    """A Qwen3_5MoeGatedDeltaNet with the attributes its prefill prologue gate reads (no process group needed)."""
+    import torch.nn as nn
+    from vllm_neuron.model.qwen3_5_moe.model_bf16 import Qwen3_5MoeGatedDeltaNet
+
+    dn = Qwen3_5MoeGatedDeltaNet.__new__(Qwen3_5MoeGatedDeltaNet)
+    nn.Module.__init__(dn)
+    dn.hidden_size, dn.num_k_heads, dn.num_v_heads = hidden, nk, nv
+    dn.num_k_heads_per_rank, dn.num_v_heads_per_rank = 1, 1
+    return dn
+
+
+@pytest.mark.parametrize("value,on_397b,on_35b", [(None, True, False), ("0", False, False), ("1", True, True)])
+def test_dn_prologue_default_is_scoped_to_the_397b_shape(monkeypatch, value, on_397b, on_35b):
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE unset: on for the bf16 checkpoint of Qwen3.5-397B-A17B's DeltaNet
+    shape only. Qwen3.6-35B-A3B (same model file; its accuracy gate has not run with the prologue) and MXFP4 W4A4
+    resolve off. "0" / "1" force it for all. Checked on the layers' own gate (_prefill_dn_prologue) at a 2048-token
+    prefill row, where every other condition of the gate holds for both models."""
+    import vllm_neuron.model.qwen3_5_moe.model_bf16 as mb
+
+    name = "VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE"
+    for flag in ("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL", name):
+        monkeypatch.delenv(flag, raising=False)
+    if value is not None:
+        monkeypatch.setenv(name, value)
+    assert envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE is (None if value is None else value == "1")
+    big, small = _deltanet(*QWEN35_397B_DN), _deltanet(*QWEN36_35B_DN)
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", True)
+    assert big._prefill_dn_prologue(2048, None) is on_397b
+    assert small._prefill_dn_prologue(2048, None) is on_35b
+    monkeypatch.setattr(mb, "_BF16_CHECKPOINT", False)  # MXFP4 W4A4: the GDN prefill kernel's own default is off
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL", "1")
+    assert big._prefill_dn_prologue(2048, None) is (value == "1")
 
 
 @pytest.mark.parametrize("sbuf_w", [True, False])
