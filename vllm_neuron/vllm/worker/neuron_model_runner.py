@@ -5808,11 +5808,16 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             state_slots = torch.tensor(
                 slot_list, dtype=torch.int32, device=self.device
             )
+            dn_meta = {"state_slots": state_slots, "prefill_num_seqs": prefill_num_seqs}
+            if envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE and not is_decode:
+                # Chunked prefill: 1 for a request whose chunk continues earlier tokens (its DeltaNet states start from
+                # its slot's caches), 0 for a new one and for padding rows.
+                prior = [float(self.input_batch.num_computed_tokens_cpu[i] > 0) for i in range(num_reqs)]
+                dn_meta["state_has_prior"] = torch.tensor(
+                    prior + [0.0] * (padded_num_reqs - num_reqs), dtype=torch.float32, device=self.device
+                )
             for dn_layer in mgr.spec.layers:
-                attn_metadata[dn_layer.name] = {
-                    "state_slots": state_slots,
-                    "prefill_num_seqs": prefill_num_seqs,
-                }
+                attn_metadata[dn_layer.name] = dict(dn_meta)
 
             # DEBUG (gated): prefill-side — which slot(s) each prefill targets. The model scatters
             # state_slots[:B] (B = prefill forward batch). If num_reqs>1 here while the forward is
@@ -6054,11 +6059,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
         mgr = getattr(self, "_deltanet_state_mgr", None)
         if mgr is not None:
             state_slots = torch.arange(num_reqs, dtype=torch.int32, device=device)
+            dn_meta = {"state_slots": state_slots, "prefill_num_seqs": num_reqs if is_prefill else 1}
+            if envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE and is_prefill:  # runtime: per-request 0 / 1
+                dn_meta["state_has_prior"] = torch.zeros(num_reqs, dtype=torch.float32, device=device)
             for dn_layer in mgr.spec.layers:
-                attn_metadata[dn_layer.name] = {
-                    "state_slots": state_slots,
-                    "prefill_num_seqs": num_reqs if is_prefill else 1,
-                }
+                attn_metadata[dn_layer.name] = dict(dn_meta)
 
         return attn_metadata
 

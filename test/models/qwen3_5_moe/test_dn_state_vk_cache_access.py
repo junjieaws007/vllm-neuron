@@ -40,6 +40,11 @@ REVIEWED = {
             "docstring of _rec_from_cache",
         'if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:':
             "guard (prefill prologue and chunk prefill writes)",
+        'and getattr(self, "recurrent_state_cache", None) is not None)':
+            "guard of the seeded (continued-chunk) prefill, VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE",
+        "rec_c = self.recurrent_state_cache.index_select(0, sl).to(torch.float32)":
+            "continued chunk: read in the cache layout; _rec_from_cache for the torch path, the S^T view "
+            "[B, H, Dv, Dk] for the GDN kernel (state_vk)",
         "self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), "
         "final_state.detach().to(self.recurrent_state_cache.dtype))":
             "prologue kernel path: the kernel stores S^T when state_vk (passed state_vk=self.state_vk)",

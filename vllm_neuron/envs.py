@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT_Q: bool = False
@@ -702,6 +703,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The final states go to the TP128 decode caches through dn_state_handoff. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN")) is True
+    ),
+    # Qwen3.5 chunked prefill (128K plan step 2): a prefill chunk of a sequence that already has tokens (a continued
+    # chunk) starts its DeltaNet conv and recurrent states from the sequence's state caches. The runner passes
+    # state_has_prior per sequence (num_computed_tokens > 0) in the DeltaNet metadata; the TP-world DeltaNet seeds the
+    # torch path, the GDN prefill kernel and its prologue from the caches where it is set (zeros elsewhere, so a reused
+    # slot's stale state can't leak). Prefill steps then use the TP-world DeltaNet, not the row groups. Off by default:
+    # today's prefill graphs are unchanged.
+    "VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE")) is True
     ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS", "8192")
