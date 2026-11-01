@@ -590,6 +590,21 @@ def _initialize_neuron_runtime_with_retry(
             time.sleep(poll_s)
 
 
+def tensor_bytes_once(tensors) -> int:
+    """Device bytes of `tensors`, each storage counted once: parameters that are views of another parameter's storage (e.g.
+    the Qwen3.5 bf16 static EPLB, whose decode expert parameters are a prefix view of the prefill [slots, ...] tensors)
+    add nothing beyond the extent of the storage the views reach. A tensor with its own storage counts its nbytes, as
+    before."""
+    extent = {}
+    for t in tensors:
+        try:
+            key = t.untyped_storage()._cdata
+        except (RuntimeError, NotImplementedError, AttributeError):
+            key = ("own", id(t))
+        end = t.storage_offset() * t.element_size() + t.nbytes
+        extent[key] = max(extent.get(key, 0), end) if not isinstance(key, tuple) else t.nbytes
+    return sum(extent.values())
+
 class _SuppressModelRegistryOverwrite(logging.Filter):
     """Filter to suppress expected model registration overwrite warnings from vLLM.
 
@@ -1625,17 +1640,12 @@ class NeuronWorker(WorkerBase):
         Use the model params and buffers to calculate the size of tensors
         allocated on device.
         """
-        bytes_used_params = sum(p.nbytes for p in self.model_runner.model.parameters())
-        bytes_used_buffers = sum(b.nbytes for b in self.model_runner.model.buffers())
+        tensors = list(self.model_runner.model.parameters()) + list(self.model_runner.model.buffers())
         # Add spec decode model weights.
         if self.model_runner.drafter is not None:
-            bytes_used_params += sum(
-                p.nbytes for p in self.model_runner.drafter.model.parameters()
-            )
-            bytes_used_buffers += sum(
-                b.nbytes for b in self.model_runner.drafter.model.buffers()
-            )
-        return bytes_used_params + bytes_used_buffers
+            tensors += list(self.model_runner.drafter.model.parameters())
+            tensors += list(self.model_runner.drafter.model.buffers())
+        return tensor_bytes_once(tensors)
 
     def _get_encoder_cache_bytes(self) -> int:
         """Return the HBM bytes of the on-device encoder cache, or 0.
