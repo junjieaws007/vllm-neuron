@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK: int = 256
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
@@ -762,6 +763,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # can run during the MoE all-gather. The values do not change. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG")) is True
+    ),
+    # Qwen3.5 prefill MoE: rows per block of the blockwise expert kernel (moe_cte). On trn2 the bf16 kernel reloads the
+    # expert weights for every block, so 512-row blocks cost 110 us per 256 rows instead of 143, which shortens the rank
+    # with the most routed rows (the other ranks wait for it in the MoE reduce-scatter). Default 256.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK": lambda: (
+        maybe_convert_int(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK")) or 256
     ),
     # Qwen3.5 DeltaNet prefill: the causal depthwise conv1d (kernel 4) as shifted multiply-adds in fp32 on the token-major
     # rows (_causal_conv1d_shift) instead of nn.functional.conv1d on the channel-major transpose, which XLA lowers to

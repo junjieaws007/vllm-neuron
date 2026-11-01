@@ -1961,7 +1961,7 @@ class Qwen3_5MoeExperts(nn.Module):
 
         # Routed experts: intermediate sharded across TP
         self.intermediate_size_per_rank = config.moe_intermediate_size // self.tp_degree
-        self.block_size = 256
+        self.block_size = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK  # prefill moe_cte rows per block
 
         # Shared expert: intermediate sharded across full world_size (not EP-local TP)
         self.shared_intermediate_size_per_rank = (
