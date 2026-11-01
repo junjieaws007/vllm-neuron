@@ -2347,6 +2347,25 @@ class Qwen3_5MoeExperts(nn.Module):
             affinities = self.tp_group.all_gather(affinities, dim=0)
         return affinities
 
+    def _prefill_router_local(self, local: torch.Tensor) -> torch.Tensor | None:
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG: _prefill_router's sequence-parallel routing from this rank's
+        own normed rows `local` [T / TP, H], before the MoE all-gather. These are the rows that router-SP selects from
+        the gathered tensor, so the affinities are the same. Returns None when router-SP does not apply."""
+        w = self.tp_group.world_size
+        if not (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG
+                and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_SP)
+                and w > 1 and local.shape[0] * w >= ROUTER_SP_MIN_ROWS):
+            return None
+        affinities = NF.router(
+            hidden_states=local,
+            router_weights=self.router_weight,
+            top_k=self.num_experts_per_token,
+            activation="softmax",
+            computation_dtype=torch.bfloat16,
+            router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
+        )
+        return self.tp_group.all_gather(affinities, dim=0)
+
     def forward_prefill(
         self,
         hidden_states: torch.Tensor,
@@ -2357,11 +2376,20 @@ class Qwen3_5MoeExperts(nn.Module):
         # Pre-MLP RMSNorm (in a sequence-parallel prefill on this rank's T / TP rows, then the normed rows are gathered)
         hidden_states = prefill_rms_norm(self.post_attention_layernorm, hidden_states)
         shared_dp = None
+        pre_ag_affinities = None
         if _PREFILL_SP:
             assert self._use_fused_moe_all_reduce(), "sequence-parallel prefill needs the fused MoE all-reduce"
             if self.shared_dp:
                 shared_dp = self._shared_expert_dp(hidden_states)  # this rank's T / TP rows, added after the reduce-scatter
-            hidden_states = self.tp_group.all_gather(hidden_states.reshape(-1, hidden_states.shape[-1]), dim=0)
+            ag_in = hidden_states.reshape(-1, hidden_states.shape[-1])
+            if getattr(self, "_router_logits_debug", None) is None:
+                pre_ag_affinities = self._prefill_router_local(ag_in)
+            if pre_ag_affinities is not None:
+                # The collectives run in issue order, and the scheduler issues the MoE all-gather first. Make its input
+                # depend on the gathered affinities, so the affinity all-gather goes first and the block mapping can run
+                # during the MoE all-gather. x - |nan_to_num(a[0] * 0)| is x bit for bit (also -0, and a NaN or inf a).
+                ag_in = ag_in - torch.nan_to_num(pre_ag_affinities.reshape(-1)[:1] * 0).abs().to(ag_in.dtype)
+            hidden_states = self.tp_group.all_gather(ag_in, dim=0)
 
         # Shared expert: this rank's gated partial when the routed and shared all-reduces are fused
         fused_ar = self._use_fused_moe_all_reduce() and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL)
@@ -2380,7 +2408,7 @@ class Qwen3_5MoeExperts(nn.Module):
                 router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER,
             )
         else:
-            _router_out = self._prefill_router(hidden_states)
+            _router_out = pre_ag_affinities if pre_ag_affinities is not None else self._prefill_router(hidden_states)
         if _want_router_dbg:
             expert_affinities, _router_logits = _router_out
             self._router_logits_debug.copy_(_router_logits.to(self._router_logits_debug.dtype))

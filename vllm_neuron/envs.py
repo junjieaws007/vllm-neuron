@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_STATE_LOCALS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG: bool = False
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
@@ -755,6 +756,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # on this file, MXFP4 W4A4); "0" / "1" force it for all.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE")
+    ),
+    # Qwen3.5 sequence-parallel prefill MoE with router-SP: route this rank's normed rows before the MoE all-gather (the
+    # rows that router-SP selects from the gathered tensor), and issue the affinity all-gather first, so the block mapping
+    # can run during the MoE all-gather. The values do not change. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG")) is True
     ),
     # Qwen3.5 DeltaNet prefill: the causal depthwise conv1d (kernel 4) as shifted multiply-adds in fp32 on the token-major
     # rows (_causal_conv1d_shift) instead of nn.functional.conv1d on the channel-major transpose, which XLA lowers to
