@@ -39,6 +39,13 @@ def auto_sampling_dp(sampling_dp, tp, decode_batch):
     return tp if tp == 128 and decode_batch % tp == 0 else 1
 
 
+def _tpads(args):
+    """The prefill T_pad buckets: --prefill-tpad-buckets (comma list, ascending) or the single --prefill-tpad."""
+    if getattr(args, "prefill_tpad_buckets", None):
+        return sorted(int(t) for t in args.prefill_tpad_buckets.split(","))
+    return [args.prefill_tpad]
+
+
 def build_llm(args):
     sdp = auto_sampling_dp(args.sampling_dp, args.tp, args.concurrency)
     additional_config = {
@@ -49,7 +56,9 @@ def build_llm(args):
                 # greedy decoding only: the sampler takes the distributed argmax instead of top-k / top-p
                 **({"all_greedy": True} if args.all_greedy else {}),
             },
-            "num_batched_tokens_buckets": [args.prefill_batch * args.prefill_tpad],
+            # --prefill-tpad-buckets: one compiled prefill bucket per T_pad; a batched prefill step takes the
+            # smallest whose T_pad holds its longest prompt (NeuronScheduler._batched_prefill_bucket)
+            "num_batched_tokens_buckets": [args.prefill_batch * t for t in _tpads(args)],
             "num_seqs_buckets": [args.num_seqs_bucket],
             "ep_degree": args.tp,
             "max_prefills_per_batch": args.prefill_batch,
@@ -71,7 +80,7 @@ def build_llm(args):
     return LLM(
         model=args.model_checkpoint,
         max_model_len=args.max_model_len,
-        max_num_batched_tokens=args.prefill_batch * args.prefill_tpad,
+        max_num_batched_tokens=args.prefill_batch * max(_tpads(args)),
         max_num_seqs=args.num_seqs_bucket,
         block_size=128,
         tensor_parallel_size=args.tp,
@@ -206,6 +215,10 @@ def main():
                              "all-to-all gives each rank batch/N rows over N vocab shards, so the top-k gather "
                              "spans TP/N ranks. 1 keeps the all-rank gather. Default: TP at TP 128 (LNC-1) when "
                              "the decode batch is a multiple of TP, else 1.")
+    parser.add_argument("--prefill-tpad-buckets", type=str, default=None,
+                        help="Comma list of prefill T_pad buckets (e.g. 32,64); each compiles a prefill graph of "
+                             "prefill_batch * T_pad tokens, and a step takes the smallest that holds its longest "
+                             "prompt. Overrides --prefill-tpad for the buckets (max_num_batched_tokens = the largest).")
     parser.add_argument("--prefill-tpad", type=int, default=256,
                         help="Per-row prefill length T_pad. Every prompt must fit in T_pad. The prefill "
                              "bucket is prefill_batch * T_pad. The default 256 equals max_model_len.")

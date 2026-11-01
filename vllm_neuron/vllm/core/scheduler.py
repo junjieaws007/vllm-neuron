@@ -1548,6 +1548,15 @@ class NeuronScheduler(Scheduler):
             return True  # No buckets configured, allow all
         return num_tokens <= self.num_batched_tokens_buckets[-1]
 
+    def _batched_prefill_bucket(self, longest_row: int) -> int:
+        """The total-token bucket of a batched prefill step whose longest prefill row has longest_row tokens: the
+        smallest compiled num_batched_tokens bucket b (a multiple of max_prefills_per_batch B) with b // B >=
+        longest_row, else the largest bucket. With one bucket this is that bucket (the previous behavior); with
+        e.g. [4096, 8192] at B = 128, short prompts (<= 32 tokens) take T_pad 32 instead of 64."""
+        B = self.max_prefills_per_batch
+        fits = [b for b in self.num_batched_tokens_buckets if b % B == 0 and b // B >= longest_row]
+        return min(fits) if fits else self.num_batched_tokens_buckets[-1]
+
     def _calculate_padded_count(self, token_count: int) -> int:
         """Calculate padded token count using bucket list.
 
@@ -1955,12 +1964,13 @@ class NeuronScheduler(Scheduler):
         # Batched prefill: promote every prefill row to a COMMON T_pad so the model can reshape
         # the flat [N] token stream into [prefill_num_seqs, T_pad] (all rows equal length). The
         # per-STEP total B*T_pad must equal a compiled num_batched_tokens bucket (the prefill
-        # NEFF is keyed by total tokens), so derive T_pad = (largest total bucket) //
-        # max_prefills_per_batch. Assumes this step scheduled exactly max_prefills_per_batch
-        # prefills, each with a real length <= T_pad (fixed-B bring-up). No-op for a single
-        # prefill (classic one-prefill-per-step).
+        # NEFF is keyed by total tokens), so T_pad = bucket // max_prefills_per_batch for the
+        # smallest compiled bucket whose T_pad holds the step's longest prefill row (the largest
+        # bucket if none does). Assumes this step scheduled exactly max_prefills_per_batch
+        # prefills (fixed-B bring-up). No-op for a single prefill (classic one-prefill-per-step).
         if len(prefill_req_ids) > 1 and self.max_prefills_per_batch > 1:
-            total_bucket = self.num_batched_tokens_buckets[-1]
+            total_bucket = self._batched_prefill_bucket(
+                max(scheduler_output.num_scheduled_tokens[r] for r in prefill_req_ids))
             common_tpad = total_bucket // self.max_prefills_per_batch
             for r in prefill_req_ids:
                 scheduler_output.num_scheduled_tokens_padded[r] = common_tpad
