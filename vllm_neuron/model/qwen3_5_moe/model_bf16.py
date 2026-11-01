@@ -356,6 +356,21 @@ def _prefill_rows(t: torch.Tensor) -> bool:
 # 2176-token b1 prefill 474 -> 484 ms (17 rows per rank: the affinity all-gathers cost more than the routing saves).
 ROUTER_SP_MIN_ROWS = 4096
 
+_EPLB_MAPS = {}
+
+
+def prefill_eplb_map():
+    """The static EPLB map of VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP (eplb_static.py), or None (loaded once)."""
+    path = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP
+    if not path:
+        return None
+    if not os.path.isabs(path) and not os.path.exists(path):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eplb_maps", path)
+    if path not in _EPLB_MAPS:
+        from .eplb_static import load_map
+        _EPLB_MAPS[path] = load_map(path)
+    return _EPLB_MAPS[path]
+
 
 def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
     """The partial a Qwen3.5 prefill all-reduce sums: rounded to bf16 under VLLM_NEURON_BACKEND_QWEN35_PREFILL_AR_BF16
@@ -1934,7 +1949,7 @@ class Qwen3_5MoeExperts(nn.Module):
     that is always active for every token.
     """
 
-    def __init__(self, config: Qwen3_5MoeConfig):
+    def __init__(self, config: Qwen3_5MoeConfig, layer_idx: int | None = None):
         super().__init__()
 
         self.tp_group = get_tp_group()
@@ -1997,6 +2012,27 @@ class Qwen3_5MoeExperts(nn.Module):
                 dtype=config.torch_dtype,
             )
         )
+        # Static EPLB for the bf16 prefill (VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP), in the layers the map covers: one
+        # [slots, ...] expert tensor per projection (this rank's contiguous experts first, then its replica slots), loaded
+        # instead of the [num_local_experts, ...] ones; after the load those become views of its first slots (bind_eplb_views)
+        self.eplb_slots, self.eplb_layer_slots = 0, None
+        m = prefill_eplb_map() if layer_idx is not None else None
+        if m is not None and self.ep_degree > 1 and m["layers"][layer_idx] is not None:
+            assert m["num_ranks"] == self.ep_degree and m["num_experts"] == self.total_num_experts, "EPLB map shape"
+            S = self.eplb_slots = len(m["layers"][layer_idx]) // m["num_ranks"]
+            self.eplb_layer_slots = m["layers"][layer_idx]
+            assert self.eplb_layer_slots[self.ep_rank * S:self.ep_rank * S + self.num_local_experts] == list(
+                range(self.ep_rank * self.num_local_experts, (self.ep_rank + 1) * self.num_local_experts)), \
+                "a bf16 EPLB map keeps each rank's contiguous experts as its first slots (eplb_place_keep)"
+            self.eplb_gate_up_weight = nn.Parameter(torch.empty(
+                S, self.hidden_size, self.intermediate_size_per_rank * 2, dtype=config.torch_dtype), requires_grad=False)
+            self.eplb_down_weight = nn.Parameter(torch.empty(
+                S, self.intermediate_size_per_rank, self.hidden_size, dtype=config.torch_dtype), requires_grad=False)
+            self.eplb_onehot = nn.Parameter(torch.empty(self.total_num_experts, S, dtype=torch.float32), requires_grad=False)
+            self.eplb_rep_idx = nn.Parameter(torch.empty(S, dtype=torch.int32), requires_grad=False)
+            self.eplb_n_rep = nn.Parameter(torch.empty(S, dtype=torch.int32), requires_grad=False)
+            from .eplb_static import EPLB_T_MAX
+            self.eplb_mine = nn.Parameter(torch.empty(EPLB_T_MAX, S, dtype=torch.bfloat16), requires_grad=False)
 
         # Shared expert weights (TP-sharded on full world_size)
         self.shared_gate_up_proj_weight = nn.Parameter(
@@ -2028,6 +2064,53 @@ class Qwen3_5MoeExperts(nn.Module):
             self.shared_down_full_weight = nn.Parameter(torch.empty(i_full, self.hidden_size, dtype=config.torch_dtype))
 
         self._setup_weight_loaders()
+
+    def _setup_eplb_weight_loaders(self):
+        """Static EPLB (bf16): the [slots, ...] expert tensors load this rank's map slots (contiguous experts, then replicas)
+        from the fused checkpoint tensors, one expert-range loader per run of consecutive ids; the routing tables come
+        from eplb_static.rank_tables (any checkpoint key as the source, see load_weights)."""
+        from vllm_neuron.utils.weight_loader import SafetensorsWeightLoader
+
+        from .eplb_static import rank_tables, replica_mask
+
+        S = self.eplb_slots
+        with torch.device("cpu"):  # __init__ may run under the meta device: these are real tables for the loaders
+            ids, onehot, rep_idx, n_rep = rank_tables(self.eplb_layer_slots, self.ep_rank, S, self.total_num_experts)
+            mine = replica_mask(rep_idx, n_rep)
+        runs = []
+        for e in ids:
+            if runs and runs[-1][1] == e:
+                runs[-1][1] = e + 1
+            else:
+                runs.append([e, e + 1])
+
+        def concat(make):
+            loaders = [make(a, b) for a, b in runs]
+            return SafetensorsWeightLoader(
+                transform=lambda slices, rank: torch.cat([ld.load(slices, rank) for ld in loaders], dim=0))
+
+        set_weight_loader(self.eplb_gate_up_weight, concat(lambda a, b: expert_gate_up_weight_loader(
+            num_experts=b - a, shard_size=self.intermediate_size_per_rank * 2, num_shards=self.tp_degree, fused=True,
+            ep_start=a, ep_end=b)))
+        set_weight_loader(self.eplb_down_weight, concat(lambda a, b: expert_down_weight_loader(
+            num_experts=b - a, shard_size=self.intermediate_size_per_rank, num_shards=self.tp_degree, fused=True,
+            ep_start=a, ep_end=b)))
+        for name, table in (("eplb_onehot", onehot), ("eplb_rep_idx", rep_idx), ("eplb_n_rep", n_rep), ("eplb_mine", mine)):
+            set_weight_loader(getattr(self, name), SafetensorsWeightLoader(transform=lambda slices, rank, t=table: t.clone()))
+
+    def bind_eplb_views(self):
+        """After the load: the [num_local_experts, ...] expert parameters (decode, and prefill without the map) become views
+        of the first slots of the loaded [slots, ...] tensors, so the replica slot is the only extra HBM."""
+        if not self.eplb_slots:
+            return
+        E = self.num_local_experts
+        self.gate_up_proj_weight = nn.Parameter(self.eplb_gate_up_weight.data[:E], requires_grad=False)
+        self.down_proj_weight = nn.Parameter(self.eplb_down_weight.data[:E], requires_grad=False)
+
+    def _prefill_use_eplb(self, rows: int) -> bool:
+        """Static EPLB (prefill_eplb_map) for this prefill step: a layer the map covers, and at least
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS rows (default 8192)."""
+        return bool(self.eplb_slots and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS)
 
     def _setup_weight_loaders(self):
         set_weight_loader(self.router_weight, router_weight_loader(self.hidden_size))
@@ -2061,6 +2144,8 @@ class Qwen3_5MoeExperts(nn.Module):
                 ep_end=ep_end,
             ),
         )
+        if self.eplb_slots:
+            self._setup_eplb_weight_loaders()
 
         # Shared expert: sharded on full world_size (not EP-local)
         set_weight_loader(
@@ -2418,7 +2503,14 @@ class Qwen3_5MoeExperts(nn.Module):
             expert_affinities = _router_out
 
         # No all_gather needed: all ranks have full T tokens (no SP for DeltaNet)
-        if self.ep_degree > 1:
+        use_eplb = self._prefill_use_eplb(hidden_states.shape[0])
+        num_slots = self.eplb_slots if use_eplb else self.num_local_experts
+        if use_eplb:
+            # Static EPLB: this rank's slot affinities [T, slots] (its share of each replicated expert's tokens)
+            from .eplb_static import local_affinities
+            expert_affinities = local_affinities(expert_affinities, self.eplb_onehot, self.eplb_rep_idx, self.eplb_n_rep,
+                                                 mine=self.eplb_mine)
+        elif self.ep_degree > 1:
             ep_rank = (rank % (self.ep_degree * self.tp_degree)) // self.tp_degree
             local_expert_indices = (
                 torch.arange(
@@ -2475,7 +2567,7 @@ class Qwen3_5MoeExperts(nn.Module):
             conditions,
         ) = NF.build_blockwise_mapping(
             expert_affinities=expert_affinities,
-            num_local_experts=self.num_local_experts,
+            num_local_experts=num_slots,
             num_experts_per_token=self.num_experts_per_token,
             block_size=self.block_size,
             moe_group=self.ep_tp_group,
@@ -2546,13 +2638,13 @@ class Qwen3_5MoeExperts(nn.Module):
             conditions=conditions,
             hidden_states=moe_hidden,
             expert_affinities_masked=expert_affinities_masked,
-            gate_up_proj_weight=self.gate_up_proj_weight.reshape(
-                self.num_local_experts,
+            gate_up_proj_weight=(self.eplb_gate_up_weight if use_eplb else self.gate_up_proj_weight).reshape(
+                num_slots,
                 self.hidden_size,
                 2,
                 self.intermediate_size_per_rank,
             ),
-            down_proj_weight=self.down_proj_weight,
+            down_proj_weight=self.eplb_down_weight if use_eplb else self.down_proj_weight,
             activation_function=ActFnType.SiLU,
             block_size=self.block_size,
             token_position_to_id=token_position_to_id.to(dtype=torch.int32),
@@ -2601,9 +2693,9 @@ class Qwen3_5MoeExperts(nn.Module):
 class Qwen3_5MoeMLP(nn.Module):
     """MLP layer with MoE + shared expert."""
 
-    def __init__(self, config: Qwen3_5MoeConfig):
+    def __init__(self, config: Qwen3_5MoeConfig, layer_idx: int | None = None):
         super().__init__()
-        self.experts = Qwen3_5MoeExperts(config)
+        self.experts = Qwen3_5MoeExperts(config, layer_idx)
         self.dtype = config.torch_dtype
 
     def forward(
@@ -2655,7 +2747,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         else:
             self.self_attn = Qwen3_5MoeAttention(config, layer_idx=layer_idx)
             self.linear_attn = None
-        self.mlp = Qwen3_5MoeMLP(config)
+        self.mlp = Qwen3_5MoeMLP(config, layer_idx)
         self.layer_idx = layer_idx
 
         self.tp_group = get_tp_group()
@@ -3636,13 +3728,15 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                 f"{ckpt_prefix}.mlp.gate.weight"
             )
 
-            # Routed expert weights (checkpoint stores as fused tensors)
-            mappings[f"{layer_prefix}.mlp.experts.gate_up_proj_weight"] = (
-                f"{ckpt_prefix}.mlp.experts.gate_up_proj"
-            )
-            mappings[f"{layer_prefix}.mlp.experts.down_proj_weight"] = (
-                f"{ckpt_prefix}.mlp.experts.down_proj"
-            )
+            # Routed expert weights (checkpoint stores as fused tensors). Static EPLB layers load the [slots, ...] tensors
+            # instead (bind_eplb_views makes the [num_local_experts, ...] parameters views of their first slots).
+            eplb = bool(getattr(self.model.layers[layer_id].mlp.experts, "eplb_slots", 0))
+            gate_up, down = ("eplb_gate_up_weight", "eplb_down_weight") if eplb else ("gate_up_proj_weight", "down_proj_weight")
+            mappings[f"{layer_prefix}.mlp.experts.{gate_up}"] = f"{ckpt_prefix}.mlp.experts.gate_up_proj"
+            mappings[f"{layer_prefix}.mlp.experts.{down}"] = f"{ckpt_prefix}.mlp.experts.down_proj"
+            if eplb:
+                for name in ("eplb_onehot", "eplb_rep_idx", "eplb_n_rep", "eplb_mine"):  # tables: any key as the source
+                    mappings[f"{layer_prefix}.mlp.experts.{name}"] = f"{ckpt_prefix}.mlp.gate.weight"
 
             # Shared expert weights
             mappings[f"{layer_prefix}.mlp.experts.shared_gate_up_proj_weight"] = [
@@ -3707,6 +3801,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
                 _t1 = _time.perf_counter()
                 self.load_state_dict(rank_sharded_checkpoint, strict=False, assign=True)
+                for layer in self.model.layers:  # static EPLB: decode's expert parameters become views of the slots
+                    layer.mlp.experts.bind_eplb_views()
                 _t2 = _time.perf_counter()
                 logger.info("TP%d: [batch %d/%d] load_state_dict done in %.1fs",
                             tp_rank, batch + 1, num_batches, _t2 - _t1)

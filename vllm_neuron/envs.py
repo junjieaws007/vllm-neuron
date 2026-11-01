@@ -121,6 +121,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROUTER_PRE_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK: int = 256
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP: Optional[str] = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS: int = 8192
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
@@ -769,6 +771,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # with the most routed rows (the other ranks wait for it in the MoE reduce-scatter). Default 256.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK": lambda: (
         maybe_convert_int(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK")) or 256
+    ),
+    # Qwen3.5 bf16 prefill MoE: a static expert placement with redundant experts (eplb_static.py) for the blockwise prefill
+    # kernel: a map file (a path, or a file name under vllm_neuron/model/qwen3_5_moe/eplb_maps/). In a layer the map
+    # covers, each EP rank keeps its contiguous experts as its first slots and adds the map's replica slots (one weight
+    # tensor; decode uses the contiguous prefix), and takes its share of each replicated expert's tokens. Unset (default): off.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP": lambda: os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP") or None,
+    # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP: only prefill steps of at least this many rows use the map.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS", "8192")
     ),
     # Qwen3.5 DeltaNet prefill: the causal depthwise conv1d (kernel 4) as shifted multiply-adds in fp32 on the token-major
     # rows (_causal_conv1d_shift) instead of nn.functional.conv1d on the channel-major transpose, which XLA lowers to
