@@ -110,6 +110,175 @@ def _metrics_ttft_tpot(out, n_out):
     return ttft, tpot, e2e
 
 
+# ---- QWEN35_DEBUG_HOSTGAP=1 (DEBUG, trn3 decode 10-31): host-side timing of each decode step on worker ranks 0 and 127.
+# Wraps the worker's model_runner.execute_model / _prepare_model_input / _run_forward_adapter / sample_tokens and the async
+# output's get_output with perf_counter stamps (host only; the compiled graphs are unchanged). Analysis: decode steps of the
+# last full pass (no new requests, one token per request), per phase median, and the start-to-start step interval.
+_HG_RANKS = (0, 127)
+
+
+def _hg_install(llm):
+    if os.environ.get("QWEN35_DEBUG_HOSTGAP", "0") != "1":
+        return
+
+    def _inst(self):
+        import time as _t
+
+        import torch.distributed as dist
+        r = dist.get_rank() if dist.is_initialized() else -1
+        if r not in _HG_RANKS:
+            return None
+        mr = self.model_runner
+        if getattr(mr, "_hg_ev", None) is not None:
+            return r
+        mr._hg_ev = []
+        ev = mr._hg_ev
+        import gc as _gc
+        _gcs = {}
+
+        def _gc_cb(phase, info):  # Python GC pauses on this worker
+            if phase == "start":
+                _gcs["t"] = _t.perf_counter()
+            elif "t" in _gcs:
+                ev.append(("gc", _gcs.pop("t"), _t.perf_counter(), [int(info.get("generation", -1))]))
+        _gc.callbacks.append(_gc_cb)
+
+        def wrap(obj, name, info=None):
+            orig = getattr(obj, name)
+
+            def w(*a, **k):
+                t0 = _t.perf_counter()
+                out = orig(*a, **k)
+                t1 = _t.perf_counter()
+                ev.append((name, t0, t1, info(*a, **k) if info else None))
+                return out
+            setattr(obj, name, w)
+
+        def so_info(so, *a, **k):
+            new = len(getattr(so, "scheduled_new_reqs", None) or [])
+            ntok = int(getattr(so, "total_num_scheduled_tokens", -1) or -1)
+            nreq = len(getattr(so, "num_scheduled_tokens", {}) or {})
+            cr = getattr(so, "scheduled_cached_reqs", None)
+            nb = getattr(cr, "new_block_ids", None) or []
+            nblk = sum(1 for ids in nb if ids and any(len(g) for g in ids))  # requests that got a new KV block
+            fin = len(getattr(so, "finished_req_ids", None) or [])
+            return [new, ntok, nreq, nblk, fin]
+        wrap(mr, "execute_model", so_info)
+        for nm in ("_prepare_model_input", "_run_forward_adapter", "sample_tokens"):
+            if hasattr(mr, nm):
+                wrap(mr, nm)
+        import vllm_neuron.vllm.worker.neuron_model_runner_v2 as m
+        cls = getattr(m, "_AsyncNeuronModelRunnerOutput", None)
+        if cls is not None and not getattr(cls, "_hg_wrapped", False):
+            orig = cls.get_output
+
+            def g(this):
+                t0 = _t.perf_counter()
+                out = orig(this)
+                ev.append(("async_get_output", t0, _t.perf_counter(), None))
+                return out
+            cls.get_output = g
+            cls._hg_wrapped = True
+        return r
+
+    ok = [x for x in llm.collective_rpc(_inst) if x is not None]
+    print(f"HOSTGAP installed on ranks {ok}", flush=True)
+
+
+def _hg_mark(llm, tag):
+    if os.environ.get("QWEN35_DEBUG_HOSTGAP", "0") != "1":
+        return
+
+    def _m(self, tag=tag):
+        import time as _t
+        mr = self.model_runner
+        if getattr(mr, "_hg_ev", None) is not None:
+            mr._hg_ev.append(("mark:" + tag, _t.perf_counter(), _t.perf_counter(), None))
+        return None
+    llm.collective_rpc(_m)
+
+
+def _hg_report(llm, last_tag):
+    if os.environ.get("QWEN35_DEBUG_HOSTGAP", "0") != "1":
+        return
+
+    def _c(self):
+        import torch.distributed as dist
+        mr = self.model_runner
+        ev = getattr(mr, "_hg_ev", None)
+        if ev is None:
+            return None
+        return [dist.get_rank(), [list(e[:3]) + [e[3]] for e in ev]]
+    res = [x for x in llm.collective_rpc(_c) if x is not None]
+    import statistics as stt
+    ttag = last_tag.replace("full", "ttft")
+    for rank, ev in res:  # the TTFT pass (max_tokens=1): every wrapped call, ms from the pass's start mark
+        try:
+            a = next(i for i, e in enumerate(ev) if e[0] == f"mark:{ttag}:start")
+            b = next(i for i, e in enumerate(ev) if e[0] == f"mark:{ttag}:end")
+        except StopIteration:
+            continue
+        t0 = ev[a][1]
+        rows = [(e[0], round(1e3 * (e[1] - t0), 2), round(1e3 * (e[2] - e[1]), 2), e[3]) for e in ev[a + 1:b]]
+        print(f"HOSTGAP rank {rank} TTFT pass ({ttag}, {1e3 * (ev[b][1] - t0):.1f} ms between the marks): "
+              f"(call, start ms, dur ms, info) {rows}", flush=True)
+    for rank, ev in res:
+        a = next(i for i, e in enumerate(ev) if e[0] == f"mark:{last_tag}:start")
+        b = next(i for i, e in enumerate(ev) if e[0] == f"mark:{last_tag}:end")
+        win = ev[a + 1:b]
+        ex = [e for e in win if e[0] == "execute_model"]
+        dec = [e for e in ex if e[3] and e[3][0] == 0 and e[3][1] == e[3][2] and e[3][2] > 0]
+        print(f"HOSTGAP rank {rank}: {len(ex)} execute_model calls in the pass, {len(dec)} decode steps", flush=True)
+        if len(dec) < 4:
+            continue
+        dec = dec[2:-1]  # steady state
+        starts = [e[1] for e in dec]
+        iv = [b2 - a2 for a2, b2 in zip(starts, starts[1:])]
+        def med(x):
+            return 1e3 * stt.median(x) if x else float("nan")
+        rows = {"step interval (execute_model start to start)": iv, "execute_model": [e[2] - e[1] for e in dec]}
+        t_lo, t_hi = dec[0][1], dec[-1][2]
+        for nm in ("_prepare_model_input", "_run_forward_adapter", "sample_tokens", "async_get_output"):
+            d = [e[2] - e[1] for e in win if e[0] == nm and t_lo <= e[1] <= t_hi]
+            n_steps = len(dec)
+            rows[f"{nm} (x{len(d)} in {n_steps} steps)"] = d
+        for k, v in rows.items():
+            print(f"  {k:58s} median {med(v):7.3f} ms  p90 {1e3 * sorted(v)[int(0.9 * (len(v) - 1))] if v else float('nan'):7.3f} ms", flush=True)
+        dump = os.environ.get("QWEN35_DEBUG_HOSTGAP_DUMP")
+        gcs = [e for e in win if e[0] == "gc"]
+        steps = []
+        for s0, s1 in zip(dec, dec[1:]):
+            prep = [e[2] - e[1] for e in win if e[0] == "_prepare_model_input" and s0[1] <= e[1] < s0[2]]
+            gc_ms = sum(min(e[2], s1[1]) - max(e[1], s0[1]) for e in gcs if e[2] > s0[1] and e[1] < s1[1])
+            steps.append(dict(interval=s1[1] - s0[1], exec=s0[2] - s0[1], prep=prep[0] if prep else None,
+                              new_blocks=s0[3][3], finished=s0[3][4], gc=gc_ms))
+        if dump:
+            with open(f"{dump}.rank{rank}.json", "w") as fh:
+                json.dump(steps, fh)
+        if steps:
+            iv = sorted(x["interval"] for x in steps)
+            thr = iv[int(0.8 * (len(iv) - 1))]
+            slow = [x for x in steps if x["interval"] >= thr]
+            fast = [x for x in steps if x["interval"] < thr]
+            def avg(xs, k):
+                v = [x[k] for x in xs if x[k] is not None]
+                return sum(v) / len(v) if v else float("nan")
+            print(f"  slow steps (interval >= p80 {1e3 * thr:.2f} ms): {len(slow)} of {len(steps)}; mean interval "
+                  f"{1e3 * avg(slow, 'interval'):.2f} vs {1e3 * avg(fast, 'interval'):.2f} ms; exec {1e3 * avg(slow, 'exec'):.2f} vs "
+                  f"{1e3 * avg(fast, 'exec'):.2f}; prep {1e3 * avg(slow, 'prep'):.2f} vs {1e3 * avg(fast, 'prep'):.2f}; requests "
+                  f"with a new KV block {avg(slow, 'new_blocks'):.1f} vs {avg(fast, 'new_blocks'):.1f}; finished "
+                  f"{avg(slow, 'finished'):.1f} vs {avg(fast, 'finished'):.1f}; GC ms {1e3 * avg(slow, 'gc'):.2f} vs "
+                  f"{1e3 * avg(fast, 'gc'):.2f}", flush=True)
+            print(f"  per-step (interval ms, new-block requests, GC ms): "
+                  f"{[(round(1e3 * x['interval'], 1), x['new_blocks'], round(1e3 * x['gc'], 1)) for x in steps]}", flush=True)
+        # host time per step outside the wrapped calls (worker side)
+        busy = []
+        for s0, s1 in zip(dec, dec[1:]):
+            inside = sum(e[2] - e[1] for e in win if e[0] in ("execute_model", "sample_tokens", "async_get_output") and s0[1] <= e[1] < s1[1])
+            busy.append((s1[1] - s0[1]) - inside)
+        print(f"  {'worker time outside execute_model / sample_tokens / get_output':58s} median {med(busy):7.3f} ms", flush=True)
+
+
 def run_batched(llm, args, sp, sp1, prompt_list):
     """Batched throughput: submit `--concurrency` prompts in one generate().
 
@@ -125,14 +294,19 @@ def run_batched(llm, args, sp, sp1, prompt_list):
     print("=== Warmup done ===", flush=True)
 
     ttfts, tpots, e2es, aggs = [], [], [], []
+    _hg_install(llm)
     for it in range(args.iters):
+        _hg_mark(llm, f"ttft{it}:start")
         t0 = time.perf_counter()
         _ = llm.generate(conc_prompts, sp1, use_tqdm=False)     # batch TTFT (max_tokens=1)
         ttft = time.perf_counter() - t0
+        _hg_mark(llm, f"ttft{it}:end")
 
+        _hg_mark(llm, f"full{it}:start")
         t1 = time.perf_counter()
         outs = llm.generate(conc_prompts, sp, use_tqdm=False)   # full pass -> E2E
         e2e = time.perf_counter() - t1
+        _hg_mark(llm, f"full{it}:end")
 
         total_out = sum(len(o.outputs[0].token_ids) for o in outs)
         n_out_max = max(len(o.outputs[0].token_ids) for o in outs)
@@ -161,6 +335,10 @@ def run_batched(llm, args, sp, sp1, prompt_list):
         else:
             print(f"  iter{it} decode-only TPOT: n/a (no RequestOutput.metrics)", flush=True)
         ttfts.append(ttft); tpots.append(tpot); e2es.append(e2e); aggs.append(agg_tps)
+    try:
+        _hg_report(llm, f"full{args.iters - 1}")
+    except Exception as e:  # noqa: BLE001  (DEBUG report only; never lose the run's timing lines)
+        print(f"HOSTGAP report failed: {e!r}", flush=True)
 
     if args.dump_tokens:
         rows = [
