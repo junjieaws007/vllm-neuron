@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE_ANY_T: bool = False
     VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
@@ -703,6 +704,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # sequences, with GDN_PREFILL_MIN_T <= T), where the conv, gates and l2norm otherwise run in XLA. Off by default.
     # The GDN prefill kernel (and the prologue kernel) with HF's chunk size 64 instead of 128 (torch_chunk_gated_delta_rule's
     # default; a different fp32 grouping of the same math). At b128S's 64-token sequences a 128 chunk is half padding. Off by default.
+    # Qwen3.5 DeltaNet prefill: the conv state (the last kernel_size - 1 real positions per sequence) as a gather of whole
+    # token rows of the token-major in_proj output instead of an element gather on its channel-major view (GpSimd indirect
+    # DMAs: ~1.25 ms per DeltaNet layer at b128S on trn2). The same elements. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS")) is True
+    ),
     "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64")) is True
     ),

@@ -1117,8 +1117,15 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             offs = torch.arange(state_len, device=mixed_qkv_raw.device)  # [state_len]
             # indices of the last `state_len` real positions per batch, clamped to >= 0
             idx = (real_len[:, None] - state_len + offs[None, :]).clamp(min=0)  # [B, state_len]
-            idx_exp = idx[:, None, :].expand(B, mixed_qkv_raw.shape[1], state_len)  # [B, conv_dim, state_len]
-            conv_state_new = torch.gather(mixed_qkv_raw, 2, idx_exp)  # [B, conv_dim, state_len]
+            if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS:
+                # whole token rows of the token-major in_proj output (B * state_len rows of conv_dim) instead of an
+                # element gather on the channel-major view (~1.25 ms of GpSimd indirect DMAs per DeltaNet layer at
+                # b128S's 128 x 64 rows on trn2); the same elements
+                bidx = torch.arange(B, device=mixed_qkv.device)[:, None].expand(B, state_len)
+                conv_state_new = mixed_qkv[bidx, idx].transpose(1, 2)  # [B, state_len, conv_dim] -> [B, conv_dim, state_len]
+            else:
+                idx_exp = idx[:, None, :].expand(B, mixed_qkv_raw.shape[1], state_len)  # [B, conv_dim, state_len]
+                conv_state_new = torch.gather(mixed_qkv_raw, 2, idx_exp)  # [B, conv_dim, state_len]
         else:
             conv_state_new = (
                 torch.nn.functional.pad(mixed_qkv_raw, (state_len - T, 0))[:, :, -state_len:]
