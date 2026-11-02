@@ -101,10 +101,11 @@ def load_router_w(router_w, after=None):
     return w_sb
 
 
-def _router_local(x_rt, router_w, local_ids, aff, T, E_L, top_k):
+def _router_local(x_rt, router_w, local_ids, aff, T, E_L, top_k, lid_offset=0):
     """nkilib router_topk on x_rt (NF.router's settings), then this rank's local affinities into aff [T, E_L] fp32:
-    aff[t, e] = sum_k (idx[t, k] == local_ids[e]) * eager[t, k], rounded to bf16 (NF.router output). router_w: [H, E]
-    in HBM (router_topk loads it) or load_router_w's SBUF tile."""
+    aff[t, e] = sum_k (idx[t, k] == local_ids[lid_offset + e]) * eager[t, k], rounded to bf16 (NF.router output).
+    router_w: [H, E] in HBM (router_topk loads it) or load_router_w's SBUF tile. local_ids: [1, >= lid_offset + E_L]
+    fp32 (lid_offset 0: the [1, E_L] ids; a per-layer table of an expert permutation otherwise)."""
     f32, bf16 = nl.float32, nl.bfloat16
     idx_sb = nl.ndarray((T, top_k), dtype=nl.uint32, buffer=nl.sbuf)
     routed = _router_topk(
@@ -118,7 +119,7 @@ def _router_local(x_rt, router_w, local_ids, aff, T, E_L, top_k):
     idx_f = nl.ndarray((T, top_k), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=idx_f, src=idx)
     lid = nl.ndarray((T, E_L), dtype=f32, buffer=nl.sbuf)
-    nisa.dma_copy(dst=lid, src=local_ids.ap(pattern=[[0, T], [1, E_L]], offset=0), dge_mode=DGE)
+    nisa.dma_copy(dst=lid, src=local_ids.ap(pattern=[[0, T], [1, E_L]], offset=lid_offset), dge_mode=DGE)
     for le in range(E_L):
         m = nl.ndarray((T, top_k), dtype=f32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=m, data=idx_f, op0=nl.equal, operand0=lid[:, le:le + 1])

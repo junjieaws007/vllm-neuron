@@ -56,33 +56,35 @@ def bf16_moe_block_prequant_kernel(x, aff, wgu, wd, sh_gu, sh_d, sh_g):
 
 
 @nki.jit
-def bf16_moe_block_kernel(h, gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k=10, mesh=None):
+def bf16_moe_block_kernel(h, gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k=10, mesh=None, lid_offset=0):
     """The full form: h [T, H] bf16 is the post-attention residual stream; gamma3 [3, H] bf16 (split_gamma_bf16x3 of
     1 + w of post_attention_layernorm), router_w [H, E] bf16, local_ids [1, E_L] fp32 (global ids of this rank's
-    experts). mesh (optional): the replica groups (rank tuples) of the in-kernel MoE all-reduce. Returns the fp32
+    experts; or a per-layer table read from lid_offset). mesh (optional): the replica groups (rank tuples) of the
+    in-kernel MoE all-reduce. Returns the fp32
     [T, H] partial (or its all-reduced sum with a mesh) and the [T, E_L] fp32 local affinities (for tests)."""
     T = h.shape[0]
     E_L = wgu.shape[0]
     aff_out = nl.ndarray((T, E_L), dtype=nl.float32, buffer=nl.shared_hbm)
     out = _bf16_moe_block(h, wgu, wd, sh_gu, sh_d, sh_g, gamma3=gamma3, router_w=router_w, local_ids=local_ids,
-                          top_k=top_k, mesh=mesh, aff_out=aff_out)
+                          top_k=top_k, mesh=mesh, aff_out=aff_out, lid_offset=lid_offset)
     return out, aff_out
 
 
-def bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k):
+def bf16_moe_fn(post_gamma3, router_w, local_ids, wgu, wd, sh_gu, sh_d, sh_g, top_k, lid_offset=0):
     """decode_layer_tail's MoE step for the bf16 block (dn_layer_kernel.py): moe_fn(h1_hbm, out, aff_out, mesh) runs
     _bf16_moe_block (post-attention norm, router, routed + gated shared experts, in-kernel all-reduce over mesh) into
     out. normed=True (the giga kernel's sequence-parallel path): h1_hbm is the normed rows, no norm in the block (the
-    router stays); mesh None leaves the partial in out."""
+    router stays); mesh None leaves the partial in out. lid_offset: where this layer's E_L ids start in local_ids (a
+    per-layer table, see qwen35_gk._layer_moe_fn)."""
     def moe_fn(h1_hbm, out, aff_out, mesh, normed=False, router_after=None):
         _bf16_moe_block(h1_hbm, wgu, wd, sh_gu, sh_d, sh_g, gamma3=None if normed else post_gamma3, router_w=router_w,
                         local_ids=local_ids, top_k=top_k, mesh=mesh, out=out, aff_out=aff_out,
-                        router_after=router_after)
+                        router_after=router_after, lid_offset=lid_offset)
     return moe_fn
 
 
 def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router_w=None, local_ids=None, top_k=10,
-                    mesh=None, out=None, aff_out=None, router_after=None):
+                    mesh=None, out=None, aff_out=None, router_after=None, lid_offset=0):
     """x: the normed rows (prequant, with aff; or with router_w and local_ids: router in-kernel) or the residual stream
     (with gamma3, router_w and local_ids: norm and router in-kernel). mesh: replica groups (rank tuples) or a ncc.ReplicaGroup for the in-kernel all-reduce.
     out [T, H] fp32 / aff_out [T, E_L] fp32: the caller's buffers (a layer kernel passes private_hbm scratch); by
@@ -193,7 +195,7 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
     gubs = {0: gate_up(0)}
     if full:  # the router fills Tensor Engine gaps while Scalar/Vector turn expert 0's gate_up into hT
         rw = load_router_w(router_w, after=router_after) if router_after is not None else router_w
-        _router_local(xT, rw, local_ids, aff_sb, T, E_L, top_k)
+        _router_local(xT, rw, local_ids, aff_sb, T, E_L, top_k, lid_offset=lid_offset)
     if aff_out is not None:
         nisa.dma_copy(dst=aff_out, src=aff_sb, dge_mode=DGE)
 

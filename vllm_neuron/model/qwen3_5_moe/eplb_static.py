@@ -92,6 +92,22 @@ def load_map(path):
     return m
 
 
+def load_perm_map(path):
+    """An expert permutation map (VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP): the map format above with
+    slots_per_rank = num_experts / num_ranks and no replicas, so each layer entry is a permutation of the experts (slot
+    j holds expert layers[l][j]: rank j // slots_per_rank, local expert j % slots_per_rank), e.g. eplb_place(counts,
+    num_ranks, 0), the LPT packing of one layer's loads onto the ranks; null keeps the contiguous placement. The model
+    applies it at load time by permuting the router's expert columns the same way, so the routing picks the same
+    experts and nothing changes at run time (decode included); only which rank computes each expert does."""
+    m = load_map(path)
+    R, E, S = m["num_ranks"], m["num_experts"], m["slots_per_rank"]
+    assert R * S == E, "an expert permutation has num_experts / num_ranks slots per rank"
+    for perm in m["layers"]:
+        if perm is not None:
+            assert sorted(perm) == list(range(E)), "a permutation of the experts"
+    return m
+
+
 def rank_tables(layer_slots, rank, slots_per_rank, num_experts):
     """One rank's tables for one layer: onehot [num_experts, S] fp32 (column j selects the logical expert of slot j; all
     zeros for an empty slot), rep_idx [S] int32 (which replica of its expert slot j is, in slot order over all ranks) and

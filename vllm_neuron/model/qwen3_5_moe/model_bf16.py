@@ -267,6 +267,20 @@ def router_weight_loader(hidden_size: int) -> SafetensorsWeightLoader:
     )
 
 
+def expert_runs_loader(ids, make) -> SafetensorsWeightLoader:
+    """A loader for the experts ids (in order) from the fused checkpoint tensors: one expert-range loader make(a, b) per
+    run of consecutive ids, concatenated on the expert dim."""
+    runs = []
+    for e in ids:
+        if runs and runs[-1][1] == e:
+            runs[-1][1] = e + 1
+        else:
+            runs.append([e, e + 1])
+    loaders = [make(a, b) for a, b in runs]
+    return SafetensorsWeightLoader(
+        transform=lambda slices, rank: torch.cat([ld.load(slices, rank) for ld in loaders], dim=0))
+
+
 def layer_kernel_switch(value: bool | None, mxfp4: bool) -> bool:
     """A decode layer kernel switch (VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL, _ATTN_LAYER_KERNEL): an explicit
     value wins; unset
@@ -359,17 +373,27 @@ ROUTER_SP_MIN_ROWS = 4096
 _EPLB_MAPS = {}
 
 
-def prefill_eplb_map():
-    """The static EPLB map of VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP (eplb_static.py), or None (loaded once)."""
-    path = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP
+def _placement_map(path, loader):
     if not path:
         return None
     if not os.path.isabs(path) and not os.path.exists(path):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "eplb_maps", path)
-    if path not in _EPLB_MAPS:
-        from .eplb_static import load_map
-        _EPLB_MAPS[path] = load_map(path)
-    return _EPLB_MAPS[path]
+    key = (path, loader.__name__)
+    if key not in _EPLB_MAPS:
+        _EPLB_MAPS[key] = loader(path)
+    return _EPLB_MAPS[key]
+
+
+def prefill_eplb_map():
+    """The static EPLB map of VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP (eplb_static.py), or None (loaded once)."""
+    from .eplb_static import load_map
+    return _placement_map(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP, load_map)
+
+
+def expert_perm_map():
+    """The expert permutation map of VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP (eplb_static.load_perm_map), or None."""
+    from .eplb_static import load_perm_map
+    return _placement_map(envs.VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP, load_perm_map)
 
 
 def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
@@ -2033,6 +2057,19 @@ class Qwen3_5MoeExperts(nn.Module):
             self.eplb_n_rep = nn.Parameter(torch.empty(S, dtype=torch.int32), requires_grad=False)
             from .eplb_static import EPLB_T_MAX
             self.eplb_mine = nn.Parameter(torch.empty(EPLB_T_MAX, S, dtype=torch.bfloat16), requires_grad=False)
+        # Expert permutation (VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP), in the layers the map covers: rank r holds
+        # experts perm[r * E_L:(r + 1) * E_L] (loaded at load time) and selects their columns of the routing by id
+        # (expert_local_ids: prefill's get_local_expert_affinities, the decode kernels' local_ids). The router keeps the
+        # checkpoint's column order, so top-k breaks exact ties as HF does (the lower expert id) and the routing is the
+        # contiguous placement's exactly (a permuted router changes about 1/3 of the tokens' experts: exact 10th / 11th
+        # bf16 ties).
+        self.expert_perm = None
+        pm = expert_perm_map() if layer_idx is not None else None
+        if pm is not None and self.ep_degree > 1 and pm["layers"][layer_idx] is not None:
+            assert pm["num_ranks"] == self.ep_degree and pm["num_experts"] == self.total_num_experts, "expert perm map shape"
+            assert not self.eplb_slots, f"layer {layer_idx}: in both the static EPLB map and the expert permutation map"
+            self.expert_perm = pm["layers"][layer_idx]
+            self.expert_local_ids = nn.Parameter(torch.empty(self.num_local_experts, dtype=torch.int32), requires_grad=False)
 
         # Shared expert weights (TP-sharded on full world_size)
         self.shared_gate_up_proj_weight = nn.Parameter(
@@ -2077,24 +2114,7 @@ class Qwen3_5MoeExperts(nn.Module):
         with torch.device("cpu"):  # __init__ may run under the meta device: these are real tables for the loaders
             ids, onehot, rep_idx, n_rep = rank_tables(self.eplb_layer_slots, self.ep_rank, S, self.total_num_experts)
             mine = replica_mask(rep_idx, n_rep)
-        runs = []
-        for e in ids:
-            if runs and runs[-1][1] == e:
-                runs[-1][1] = e + 1
-            else:
-                runs.append([e, e + 1])
-
-        def concat(make):
-            loaders = [make(a, b) for a, b in runs]
-            return SafetensorsWeightLoader(
-                transform=lambda slices, rank: torch.cat([ld.load(slices, rank) for ld in loaders], dim=0))
-
-        set_weight_loader(self.eplb_gate_up_weight, concat(lambda a, b: expert_gate_up_weight_loader(
-            num_experts=b - a, shard_size=self.intermediate_size_per_rank * 2, num_shards=self.tp_degree, fused=True,
-            ep_start=a, ep_end=b)))
-        set_weight_loader(self.eplb_down_weight, concat(lambda a, b: expert_down_weight_loader(
-            num_experts=b - a, shard_size=self.intermediate_size_per_rank, num_shards=self.tp_degree, fused=True,
-            ep_start=a, ep_end=b)))
+        self._set_expert_loaders(self.eplb_gate_up_weight, self.eplb_down_weight, ids)
         for name, table in (("eplb_onehot", onehot), ("eplb_rep_idx", rep_idx), ("eplb_n_rep", n_rep), ("eplb_mine", mine)):
             set_weight_loader(getattr(self, name), SafetensorsWeightLoader(transform=lambda slices, rank, t=table: t.clone()))
 
@@ -2112,7 +2132,17 @@ class Qwen3_5MoeExperts(nn.Module):
         VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS rows (default 8192)."""
         return bool(self.eplb_slots and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS)
 
+    def _set_expert_loaders(self, gate_up, down, ids):
+        """gate_up / down load the experts ids (in order) from the fused checkpoint tensors."""
+        set_weight_loader(gate_up, expert_runs_loader(ids, lambda a, b: expert_gate_up_weight_loader(
+            num_experts=b - a, shard_size=self.intermediate_size_per_rank * 2, num_shards=self.tp_degree, fused=True,
+            ep_start=a, ep_end=b)))
+        set_weight_loader(down, expert_runs_loader(ids, lambda a, b: expert_down_weight_loader(
+            num_experts=b - a, shard_size=self.intermediate_size_per_rank, num_shards=self.tp_degree, fused=True,
+            ep_start=a, ep_end=b)))
+
     def _setup_weight_loaders(self):
+        perm = getattr(self, "expert_perm", None)
         set_weight_loader(self.router_weight, router_weight_loader(self.hidden_size))
         set_weight_loader(
             self.post_attention_layernorm.weight,
@@ -2122,28 +2152,34 @@ class Qwen3_5MoeExperts(nn.Module):
         ep_start = self.ep_rank * self.num_local_experts if self.ep_degree > 1 else None
         ep_end = (self.ep_rank + 1) * self.num_local_experts if self.ep_degree > 1 else None
 
-        set_weight_loader(
-            self.gate_up_proj_weight,
-            expert_gate_up_weight_loader(
-                num_experts=self.num_local_experts,
-                shard_size=self.intermediate_size_per_rank * 2,
-                num_shards=self.tp_degree,
-                fused=True,
-                ep_start=ep_start,
-                ep_end=ep_end,
-            ),
-        )
-        set_weight_loader(
-            self.down_proj_weight,
-            expert_down_weight_loader(
-                num_experts=self.num_local_experts,
-                shard_size=self.intermediate_size_per_rank,
-                num_shards=self.tp_degree,
-                fused=True,
-                ep_start=ep_start,
-                ep_end=ep_end,
-            ),
-        )
+        if perm is not None:
+            self._set_expert_loaders(self.gate_up_proj_weight, self.down_proj_weight, perm[ep_start:ep_end])
+            # explicitly on the CPU: __init__ runs under the meta device, and a meta tensor here would load as garbage
+            ids = torch.tensor(perm[ep_start:ep_end], dtype=torch.int32, device="cpu")
+            set_weight_loader(self.expert_local_ids, SafetensorsWeightLoader(transform=lambda slices, rank, t=ids: t.clone()))
+        else:
+            set_weight_loader(
+                self.gate_up_proj_weight,
+                expert_gate_up_weight_loader(
+                    num_experts=self.num_local_experts,
+                    shard_size=self.intermediate_size_per_rank * 2,
+                    num_shards=self.tp_degree,
+                    fused=True,
+                    ep_start=ep_start,
+                    ep_end=ep_end,
+                ),
+            )
+            set_weight_loader(
+                self.down_proj_weight,
+                expert_down_weight_loader(
+                    num_experts=self.num_local_experts,
+                    shard_size=self.intermediate_size_per_rank,
+                    num_shards=self.tp_degree,
+                    fused=True,
+                    ep_start=ep_start,
+                    ep_end=ep_end,
+                ),
+            )
         if self.eplb_slots:
             self._setup_eplb_weight_loaders()
 
@@ -2332,6 +2368,12 @@ class Qwen3_5MoeExperts(nn.Module):
         )
 
     def forward_decode(self, hidden_states: torch.Tensor, rank: torch.Tensor):
+        # These decode paths take this rank's experts as the contiguous column block ep_rank * E_L .. (row_block_kernel,
+        # moe_tkg / moe_block_tkg rank_id): wrong columns for a permuted layer. The layer kernels and the giga kernel
+        # select by id (local_ids) and take it.
+        assert getattr(self, "expert_perm", None) is None, (
+            "forward_decode selects contiguous expert columns: a VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP layer needs the "
+            "decode layer kernels / giga kernel")
         if self.ep_degree > 1:
             ep_rank = (rank % (self.ep_degree * self.tp_degree)) // self.tp_degree
         else:
@@ -2510,6 +2552,9 @@ class Qwen3_5MoeExperts(nn.Module):
             from .eplb_static import local_affinities
             expert_affinities = local_affinities(expert_affinities, self.eplb_onehot, self.eplb_rep_idx, self.eplb_n_rep,
                                                  mine=self.eplb_mine)
+        elif self.ep_degree > 1 and getattr(self, "expert_perm", None) is not None:
+            local_expert_indices = self.expert_local_ids  # this rank's experts (expert permutation)
+            expert_affinities = NF.get_local_expert_affinities(expert_affinities, local_expert_indices)
         elif self.ep_degree > 1:
             ep_rank = (rank % (self.ep_degree * self.tp_degree)) // self.tp_degree
             local_expert_indices = (
@@ -3029,9 +3074,12 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         return out
 
     def _local_expert_ids(self, rank: torch.Tensor, device) -> torch.Tensor:
-        """[1, E_L] fp32: this rank's expert ids (a tensor: all ranks share one graph)."""
+        """[1, E_L] fp32: this rank's expert ids in this layer (a tensor: all ranks share one graph; the expert permutation's
+        are a per-rank parameter)."""
         ex = self.mlp.experts
         E = ex.num_local_experts
+        if getattr(ex, "expert_perm", None) is not None:
+            return ex.expert_local_ids.to(torch.float32).reshape(1, E)
         ep_rank = (rank % (ex.ep_degree * ex.tp_degree)) // ex.tp_degree
         return (torch.arange(E, device=device, dtype=torch.int32) + ep_rank.to(torch.int32) * E).to(
             torch.float32).reshape(1, E)
@@ -3266,6 +3314,10 @@ class Qwen3_5MoeModel(nn.Module):
                 kw.update(kv_mesh=st["kv_mesh"], **{k: st[k] for k in KVDP_KEYS})
         dummy = torch.zeros(1, 1, dtype=torch.int32, device=x.device)
         step = {k: step.get(k, dummy) for k in STEP_KEYS}
+        if any(getattr(layer.mlp.experts, "expert_perm", None) is not None for layer in self.layers):
+            # expert permutation: one [1, E_L] row of local expert ids per layer, in layer order (the giga kernel reads
+            # layer li's at li * E_L); without it all layers share the contiguous ids
+            step["local_ids"] = torch.cat([layer._local_expert_ids(rank, x.device) for layer in self.layers], dim=1)
         mesh = kw["tp_mesh"]
         if bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GK_SP) and len(mesh) == 1 and x.shape[0] == len(mesh[0]) \
                 and mesh[0] == tuple(range(len(mesh[0]))):
@@ -3737,6 +3789,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             if eplb:
                 for name in ("eplb_onehot", "eplb_rep_idx", "eplb_n_rep", "eplb_mine"):  # tables: any key as the source
                     mappings[f"{layer_prefix}.mlp.experts.{name}"] = f"{ckpt_prefix}.mlp.gate.weight"
+            if getattr(self.model.layers[layer_id].mlp.experts, "expert_perm", None) is not None:  # the ids: any key
+                mappings[f"{layer_prefix}.mlp.experts.expert_local_ids"] = f"{ckpt_prefix}.mlp.gate.weight"
 
             # Shared expert weights
             mappings[f"{layer_prefix}.mlp.experts.shared_gate_up_proj_weight"] = [

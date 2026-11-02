@@ -152,3 +152,51 @@ def test_bf16_moe_block_dma_order_options_keep_the_values(T, H, I, E, E_L, Is):
     assert (aff0 > 0).any()
     assert torch.equal(aff1, aff0), "local affinities"
     assert torch.equal(out1, out0), "MoE partial"
+
+
+@pytest.mark.parametrize("T,H,I,E,E_L,Is,L,li", [(128, 1024, 512, 16, 4, 8, 5, 3), (32, 1024, 512, 16, 4, 8, 3, 0)],
+                         ids=["t128_li3", "t32_li0"])
+def test_bf16_moe_block_per_layer_local_ids_table(T, H, I, E, E_L, Is, L, li):
+    """The expert permutation's per-layer local ids (VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP; the giga kernel's
+    [1, L * E_L] table read at lid_offset = li * E_L). (1) The default path is unchanged: contiguous ids as [1, E_L] at
+    offset 0 and the same ids as row li of a table give bit-identical outputs (this is also the MXFP4 giga kernel's
+    _router_local call, which keeps offset 0). (2) Non-contiguous ids select their experts' affinities: the local
+    affinities equal the model's NF.router + get_local_expert_affinities (index_select) of those ids, from the table
+    and from a [1, E_L] input alike."""
+    from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
+
+    from vllm_neuron import functional as NF
+    from vllm_neuron.functional.moe.router import RouterComputationOrder
+    from vllm_neuron.model.qwen3_5_moe.bf16_moe_block import bf16_moe_block_kernel
+    from vllm_neuron.model.qwen3_5_moe.model_bf16 import Qwen3_5MoeRMSNorm
+    from vllm_neuron.model.qwen3_5_moe.moe_block_common import split_gamma_bf16x3
+
+    _, _, wgu, wd, sh_gu, sh_d, sh_g = _inputs(T, H, I, E_L, Is)
+    torch.manual_seed(11)
+    h = (torch.randn(T, H) * 2).to(bf16)
+    norm = Qwen3_5MoeRMSNorm(H, 1e-6, bf16)
+    with torch.no_grad():
+        norm.weight.copy_(torch.randn(H) * 0.1)
+    gamma3 = split_gamma_bf16x3(1.0 + norm.weight.float())
+    router_w = (torch.randn(H, E) * 0.05).to(bf16)
+    args = (h, gamma3, router_w)
+    rest = (wgu, wd, sh_gu, sh_d, sh_g)
+    g = torch.Generator().manual_seed(li)
+    table = torch.stack([torch.randperm(E, generator=g)[:E_L] for _ in range(L)]).float()  # other layers' ids
+    contiguous = (torch.arange(E_L) + E_L).float()
+    table[li] = contiguous
+    out0, aff0 = wrap_nki(bf16_moe_block_kernel)[1](*args, contiguous.reshape(1, E_L), *rest, top_k=4)
+    out1, aff1 = wrap_nki(bf16_moe_block_kernel)[1](*args, table.reshape(1, L * E_L), *rest, top_k=4, lid_offset=li * E_L)
+    assert (aff0 > 0).any()
+    assert torch.equal(aff1, aff0) and torch.equal(out1, out0), "the table row equals the [1, E_L] input bit for bit"
+    ids = torch.tensor([13, 2, 9, 6])[:E_L]  # a permuted layer's rank: non-contiguous ids
+    table[li] = ids.float()
+    aff_full = NF.router(hidden_states=norm(h), router_weights=router_w, top_k=4, activation="softmax",
+                         computation_dtype=bf16,
+                         router_computation_order=RouterComputationOrder.PRENORM_LINEAR_ACT_TOPK_RENORM_SCATTER)
+    ref = NF.get_local_expert_affinities(aff_full, ids.to(torch.int32)).float()  # forward_prefill's selection
+    out2, aff2 = wrap_nki(bf16_moe_block_kernel)[1](*args, table.reshape(1, L * E_L), *rest, top_k=4, lid_offset=li * E_L)
+    out3, aff3 = wrap_nki(bf16_moe_block_kernel)[1](*args, ids.float().reshape(1, E_L), *rest, top_k=4)
+    assert (ref > 0).any()
+    assert torch.allclose(aff2.float(), ref, atol=1e-2, rtol=0), "the permuted ids' affinities"
+    assert torch.equal(aff2, aff3) and torch.equal(out2, out3)

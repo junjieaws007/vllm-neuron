@@ -16,7 +16,7 @@ Inputs:
   the GK stacks (Qwen3_5MoeModel.gk_decode_inputs: in_g3, post_g3, router_w, wg, sg, wd, sd, sh_gu, sh_d, sh_g over all
   layers, without wg, sg, wd, sd for bf16; dn_w_in, dn_conv_w, dn_gate_params, dn_norm_w, dn_w_out over the DeltaNet layers; at_qkv, at_gate, at_o,
   at_qn1, at_kn1, at_kn over the attention layers);
-  per step: local_ids [1, E_L] fp32, dn_slots [N, 1] int32 (the DeltaNet state slots, out of range for pad rows), and
+  per step: local_ids [1, E_L] fp32 (or [1, L * E_L], one row per layer, under an expert permutation; bf16 only), dn_slots [N, 1] int32 (the DeltaNet state slots, out of range for pad rows), and
   for the attention layers cos_hf / sin_hf [N, RD], cos_k / sin_k / bt_g / mask (the row group's), kv_slots [N, 1]
   int32, g [1, 1] int32 (the row group), as qwen35_attn_layer_kernel takes them; with kv_mesh (KV data parallel
   attention, attn_layer_kernel.attn_mixer_rows kvdp) also kvdp_rank [1] uint32, bt_kv / mask_kv (the rank's KVDP slice
@@ -136,11 +136,15 @@ def _gk_body(layer_types, x, w, step, conv, rec, kc, vc, experts, dv_full, tp_me
 def _layer_moe_fn(w, step, experts, li, top_k):
     """Layer li's MoE step: the MXFP4 block on rows of the expert stacks (experts None) or the bf16 block on layer li's
     routed experts."""
+    lids = step["local_ids"]
     if experts is None:
-        return mxfp4_moe_fn(*(w[k][li] for k in ("post_g3", "router_w")), step["local_ids"],
+        return mxfp4_moe_fn(*(w[k][li] for k in ("post_g3", "router_w")), lids,
                             *(w[k][li] for k in ("wg", "sg", "wd", "sd", "sh_gu", "sh_d", "sh_g")), top_k)
-    return bf16_moe_fn(*(w[k][li] for k in ("post_g3", "router_w")), step["local_ids"], *experts[li],
-                       *(w[k][li] for k in ("sh_gu", "sh_d", "sh_g")), top_k)
+    E_L = experts[li][0].shape[0]
+    # local_ids [1, E_L] (every layer's) or [1, L * E_L] (expert permutation: layer li's ids at li * E_L)
+    return bf16_moe_fn(*(w[k][li] for k in ("post_g3", "router_w")), lids, *experts[li],
+                       *(w[k][li] for k in ("sh_gu", "sh_d", "sh_g")), top_k,
+                       lid_offset=li * E_L if lids.shape[1] > E_L else 0)
 
 
 def _caches_3d(kcache, vcache):

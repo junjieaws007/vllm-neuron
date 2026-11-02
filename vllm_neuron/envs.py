@@ -123,6 +123,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK: int = 256
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP: Optional[str] = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS: int = 8192
+    VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP: Optional[str] = None
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
@@ -781,6 +782,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS", "8192")
     ),
+    # Qwen3.5 bf16 MoE: a static permutation of the experts over the EP ranks (eplb_static.load_perm_map: a path, or a
+    # file name under vllm_neuron/model/qwen3_5_moe/eplb_maps/), in the layers the map covers (none of them a static EPLB
+    # layer). Applied at load time to the router's expert columns and the expert weights alike, so routing is unchanged
+    # and decode runs as before; in prefill, it spreads the hot experts over the ranks (the slowest rank's MoE sets the
+    # step: the other ranks wait for it in the MoE reduce-scatter). Unset (default): the contiguous placement.
+    "VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP": lambda: os.getenv("VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP") or None,
     # Qwen3.5 DeltaNet prefill: the causal depthwise conv1d (kernel 4) as shifted multiply-adds in fp32 on the token-major
     # rows (_causal_conv1d_shift) instead of nn.functional.conv1d on the channel-major transpose, which XLA lowers to
     # ~600 us per layer at 8192 rows on trn3. Same sums up to fp32 association. Off by default.

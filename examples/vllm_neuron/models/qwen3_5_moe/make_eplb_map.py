@@ -6,6 +6,9 @@ on another histogram (out of sample).
 
 python make_eplb_map.py --hist calib.json --out map.json [--ranks 128] [--redundant 128] [--keep] [--eval bench.json]
   --keep: keep the contiguous experts as each rank's first slots (eplb_place_keep; bf16, no padding slot)
+  --perm: an expert permutation map instead (VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP): LPT packing of each layer's
+          loads onto the ranks, no replicas (eplb_place(counts, ranks, 0)); --null-layers-of map.json leaves out the
+          layers a static EPLB map covers (a layer takes one or the other)
   hist: list of {"step", "layer", "n_e": [E counts]} rows (mxfp4-trn3/scripts/routing_hist.py)."""
 import argparse
 import importlib.util
@@ -52,6 +55,8 @@ ap.add_argument("--ranks", type=int, default=128)
 ap.add_argument("--redundant", type=int, default=128)
 ap.add_argument("--eval", default=None)
 ap.add_argument("--keep", action="store_true")
+ap.add_argument("--perm", action="store_true")
+ap.add_argument("--null-layers-of", default=None, help="null the layers this map covers")
 ap.add_argument("--top-layers", type=int, default=0,
                 help="replicas only in the K layers with the largest drop in max blocks per rank on --hist (others null)")
 ap.add_argument("--tokens", type=float, default=0, help="scale --hist counts to this many tokens per step")
@@ -61,7 +66,9 @@ ap.add_argument("--source", default="")
 a = ap.parse_args()
 fit = layer_counts(a.hist)
 E = len(fit[0])
-if a.keep:
+if a.perm:
+    layers = [eplb_place(c, a.ranks, 0) for c in fit]
+elif a.keep:
     layers = [eplb_place_keep(c, a.ranks, a.redundant) for c in fit]
 else:
     layers = [pad_even(eplb_place(c, a.ranks, a.redundant), a.ranks) for c in fit]  # even slots: block-mapping kernel
@@ -75,8 +82,14 @@ if a.top_layers:
     keep = {-g[1] for g in gain[:a.top_layers]}
     layers = [layers[l] if l in keep else None for l in range(len(layers))]
     print(f"replica layers (top {a.top_layers} on --hist): {sorted(keep)}")
+if a.null_layers_of:
+    other = json.load(open(a.null_layers_of))["layers"]
+    layers = [None if other[l] is not None else s for l, s in enumerate(layers)]
+    print(f"null layers (in {a.null_layers_of}): {[l for l, s in enumerate(other) if s is not None]}")
+desc = ("expert permutation (LPT, no replicas)" if a.perm else
+        f"vLLM EPLB policy{', contiguous experts kept' if a.keep else ''}, +{a.redundant} redundant")
 json.dump({"num_ranks": a.ranks, "num_experts": E, "slots_per_rank": S, "layers": layers,
-           "source": a.source or f"vLLM EPLB policy{', contiguous experts kept' if a.keep else ''}, +{a.redundant} redundant, fit on {a.hist}"}, open(a.out, "w"))
+           "source": a.source or f"{desc}, fit on {a.hist}"}, open(a.out, "w"))
 print(f"{len(layers)} layers, {E} experts, {a.ranks} ranks x {S} slots -> {a.out}")
 if a.eval:
     ev = layer_counts(a.eval)
