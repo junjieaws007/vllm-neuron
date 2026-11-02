@@ -196,11 +196,12 @@ def gdn_prefill_kernel(
         glast_all = [None] * H           # per head: [C, N] g_last broadcast down partitions
         glastD_all = [None] * H          # per head: [D, N] g_last broadcast (Stage 10, C-independent)
         for h in range(H):
-            # g_h[h] is [Tp] = N chunks of C contiguous. Build [C, N] with chunk i in column i:
-            # element [c, i] = g_h[h, i*C + c] -> partition stride 1, free-axis stride C.
-            gmat = nl.ndarray((C, N), dtype=nl.float32, buffer=nl.sbuf)
-            for i in range(N):
-                nisa.dma_copy(dst=gmat[0:C, i:i + 1], src=g_h[h, i * C:(i + 1) * C].reshape((C, 1)))
+            # g_h[h] is [Tp] = N chunks of C contiguous: one DMA loads it as [N, C] (chunk i on partition i, its C values
+            # contiguous), and a PE transpose gives [C, N] with chunk i in column i. (N single-column [C, 1] DMAs per head
+            # serialized on the queue: ~250 us of start-up per call on trn2 at H = 4, N = 16; the values are the same.)
+            gmatT = nl.ndarray((N, C), dtype=nl.float32, buffer=nl.sbuf)  # [N,C] chunk i on partition i
+            nisa.dma_copy(dst=gmatT, src=g_h[h, 0:Tp].reshape((N, C)))
+            gmat = _transpose(gmatT, N, C)                       # [C,N] chunk i in column i
             gcum_all[h] = _mm(triu_sb, gmat, C, N)              # triu^T @ gmat -> [C,N] all cumsums
             gexp_all[h] = nl.ndarray((C, N), dtype=nl.float32, buffer=nl.sbuf)
             nisa.activation(dst=gexp_all[h], op=nl.exp, data=gcum_all[h])
@@ -210,7 +211,6 @@ def gdn_prefill_kernel(
             # k_decay/G into every output element. So transpose to [N,C] (chunk per partition) and
             # reduce along the free axis — the same sequential order over the same C values as the
             # per-chunk tensor_reduce(grow) — then broadcast back.
-            gmatT = _transpose(gmat, C, N)                       # [N,C] chunk i on partition i
             gsum_col = nl.ndarray((N, 1), dtype=nl.float32, buffer=nl.sbuf)
             nisa.tensor_reduce(dst=gsum_col, op=nl.add, data=gmatT, axis=(1,))
             gsum_row = _transpose(gsum_col, N, 1)                # [1,N] g_last per chunk
