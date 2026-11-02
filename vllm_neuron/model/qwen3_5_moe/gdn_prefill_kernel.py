@@ -38,7 +38,7 @@ def _mm(stationary, moving, M, N):
     ps = nl.ndarray((M, N), dtype=nl.float32, buffer=nl.psum)
     nisa.nc_matmul(dst=ps, stationary=stationary, moving=moving)
     sb = nl.ndarray((M, N), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=sb, src=ps)
+    nisa.tensor_copy(dst=sb, src=ps, engine=nisa.engine.scalar)  # on Scalar, as _transpose's (exact fp32 copy)
     return sb
 
 
@@ -51,7 +51,10 @@ def _transpose(src, P, F):
     ps = nl.ndarray((F, P), dtype=nl.float32, buffer=nl.psum)
     nisa.nc_transpose(dst=ps, data=src, engine=nisa.engine.tensor)
     dst = nl.ndarray((F, P), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=dst, src=ps)
+    # on the Scalar engine (also _mm's): the kernel is Vector-bound on trn2 (Vector ~9.1 vs Scalar ~1.9 ms per 12L prefill
+    # step, ~4 ms of it these PSUM -> SBUF copies), and an fp32 -> fp32 copy is exact on either engine. 1-core bench (H 4, N 16):
+    # 835 -> 727 us with the transposes' copies, -> 652 us with _mm's too (alternating _mm's: 698 us)
+    nisa.tensor_copy(dst=dst, src=ps, engine=nisa.engine.scalar)
     return dst
 
 
