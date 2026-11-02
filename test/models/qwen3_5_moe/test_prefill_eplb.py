@@ -128,13 +128,16 @@ def test_partial_map_loads(tmp_path):
         load_map(str(p))
 
 
-def test_shipped_bf16_map_is_valid():
-    path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "vllm_neuron", "model", "qwen3_5_moe", "eplb_maps",
-                        "qwen3_5_397b_a17b_bf16_keep5_calib_long_r128.json")
+@pytest.mark.parametrize("name,layers", [
+    ("qwen3_5_397b_a17b_bf16_keep5_calib_long_r128.json", [0, 26, 38, 56, 59]),
+    ("qwen3_5_397b_a17b_bf16_keep8_calib_long_r128.json", [0, 26, 38, 39, 47, 49, 56, 59]),
+])
+def test_shipped_bf16_map_is_valid(name, layers):
+    path = os.path.join(os.path.dirname(__file__), "..", "..", "..", "vllm_neuron", "model", "qwen3_5_moe", "eplb_maps", name)
     m = load_map(path)
     assert (m["num_ranks"], m["num_experts"], m["slots_per_rank"], len(m["layers"])) == (128, 512, 5, 60)
     covered = [l for l, s in enumerate(m["layers"]) if s is not None]
-    assert covered == [0, 26, 38, 56, 59]
+    assert covered == layers
     for l in covered:
         s = m["layers"][l]
         assert all(s[r * 5:r * 5 + 4] == list(range(4 * r, 4 * r + 4)) for r in range(128)), "contiguous experts first"
