@@ -144,7 +144,10 @@ def gdn_prefill_kernel(
     s0_h: the initial state of each head (a continued prefill chunk, VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE),
     [H, D, Dv] fp32, or [H, Dv, D] with state_vk (the cache layout; one PE transpose per head); None: zero."""
     Tp = N * C
-    kernel_assert(C == _PARTITION_MAX, "C (chunk) must be 128 (the source branch's free-axis C<128 inverse does not compile on trn3)")
+    # C = 64 (HF's chunk size; VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64): the same partition-axis kernel on 64 partitions, the
+    # inverse's level 3 over 2 blocks of 32 (C // 32 - 1 substitution steps). (The source branch's free-axis C < 128 inverse did
+    # not compile on trn3; this is not that.)
+    kernel_assert(C in (64, _PARTITION_MAX), "C (chunk) must be 64 or 128")
     kernel_assert(D <= _PARTITION_MAX and Dv <= _PARTITION_MAX, "head dims must be <= 128")
     # NOTE: D<=C is NO LONGER required — G's [D,D] identity comes from the dedicated eye_d tile
     # (not sliced from eye[C,C]) and g_last is broadcast to [D,1] independently, so any chunk
@@ -168,6 +171,8 @@ def gdn_prefill_kernel(
     r8T_sb, r32T_sb = [], []
     for s in range(3):
         for src, dst in ((inv_r8T, r8T_sb), (inv_r32T, r32T_sb)):
+            if dst is r32T_sb and s >= C // 32 - 1:  # C = 64: one block row of 32 after the first
+                continue
             t = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
             nisa.dma_copy(dst=t, src=src[s, 0:C, 0:C])
             dst.append(t)
@@ -444,11 +449,12 @@ L2_EPS = 1e-6  # _l2norm eps
 
 
 @nki.jit
-def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, conv0=None, Dk=128, Dv=64, HV=1):
+def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, conv0=None, Dk=128, Dv=64, HV=1, C=128):
     """The DeltaNet prefill between in_proj and this kernel (VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE), for one
     key head and HV value heads (or a split of one) per rank, any T (VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE_ANY_T for T
     not a multiple of 128: the outputs are zero-padded to Tp = ceil(T / 128) * 128 rows, the zeros gdn_prefill_inputs pads with,
-    so the GDN kernel runs on them as on the torch path's padded inputs), the conv state conv0 [B, K - 1, 2Dk +
+    so the GDN kernel runs on them as on the torch path's padded inputs), C the GDN chunk (128, or 64 under
+    VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64: 64-token tiles on 64 partitions, padded to whole 64 chunks), the conv state conv0 [B, K - 1, 2Dk +
     HV Dv] bf16 (token-major: the K - 1 positions before the sequence; a continued prefill chunk) or zero. Same op order as
     Qwen3_5MoeGatedDeltaNet._forward_prefill + gdn_prefill_inputs:
       conv:  bf16(sum_j fp32(x[t - 3 + j]) * w[:, j]) (conv0's rows, or zero, before the sequence), then silu (bf16),
@@ -465,7 +471,7 @@ def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, conv0=None, Dk=128
     conv of a real row never reads them."""
     B, T, NC = p.shape
     CD, KS = conv_w.shape
-    C = _PARTITION_MAX
+    kernel_assert(C in (64, _PARTITION_MAX), "C (chunk) must be 64 or 128")
     N = -(-T // C)
     Tp = N * C  # outputs zero-padded to whole chunks
     kernel_assert(CD == 2 * Dk + HV * Dv and NC == CD + HV * Dv + 2 * HV, "p columns must be q | k | v | z | b | a")
@@ -603,12 +609,12 @@ def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, c
     Tp = -(-T // C) * C  # the prologue's outputs are zero-padded to whole chunks (T not a multiple of 128: PREFILL_DN_PROLOGUE_ANY_T)
     assert (conv_state is None) == (initial_state is None), "a continued chunk passes both states"
     if conv_state is None:
-        q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, Dk=Dk, Dv=Dv, HV=HV)
+        q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, Dk=Dk, Dv=Dv, HV=HV, C=C)
         s0 = ()
     else:
         conv0 = conv_state.transpose(1, 2).contiguous().to(p.dtype)  # [B, K - 1, conv_dim], token-major
         q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, conv0, Dk=Dk, Dv=Dv,
-                                                                    HV=HV)
+                                                                    HV=HV, C=C)
         s0 = (initial_state.to(torch.float32).reshape(B * HV, *initial_state.shape[2:]).contiguous(),)
     out, state = wrap_nki(gdn_prefill_kernel)[1](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), *s0,
                                                  H=B * HV, N=Tp // C, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1,

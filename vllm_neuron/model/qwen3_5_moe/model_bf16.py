@@ -666,6 +666,14 @@ def _torch_causal_conv1d(hidden_states: torch.Tensor, weight: torch.Tensor, seq_
     return torch.nn.functional.silu(out[:, :, :seq_len])
 
 
+def _gdn_prefill_chunk(T: int) -> int:
+    """The GDN prefill kernel's chunk size for T tokens: 128 (tokens on the 128 partitions, full PE tiles), or HF's 64
+    under VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64 (torch_chunk_gated_delta_rule and FLA chunk at 64; at b128S's
+    64-token sequences a 128 chunk is half padding) while the chunk count fits the partitions: the kernel's [N, C]
+    g-chain load puts one chunk per partition, so ceil(T / 64) <= 128 (T <= 8192), else 128."""
+    return 64 if envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64 and -(-T // 64) <= 128 else 128
+
+
 def _causal_conv1d_shift(x: torch.Tensor, weight: torch.Tensor, seq_len: int) -> torch.Tensor:
     """The last seq_len outputs of _torch_causal_conv1d, token-major (VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_SHIFT).
     x [B, K - 1 + seq_len, C]: the conv state, then the new tokens; weight [C, K]. Output [B, seq_len, C] =
@@ -1135,7 +1143,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                                               initial_state=rec_state0_cache if self.state_vk else rec_state0)
             out, final_state = chunk_gated_delta_rule_nki_from_proj(
                 p, self.conv1d.weight.squeeze(1), mask, gate_params, self.head_k_dim, self.head_v_dim,
-                state_vk=self.state_vk, HV=self.num_v_heads_per_rank, **seed)
+                chunk_size=_gdn_prefill_chunk(T), state_vk=self.state_vk, HV=self.num_v_heads_per_rank, **seed)
             if self.state_vk:  # S^T [B, H, Dv, Dk] as the bytes of the cache's declared [B, H, Dk, Dv] (a view)
                 final_state = final_state.reshape(B, self.num_v_heads_per_rank, self.head_k_dim, self.head_v_dim)
             if keep_attrs:
@@ -1211,7 +1219,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             from .gdn_prefill_kernel import chunk_gated_delta_rule_nki
 
             out, final_state = chunk_gated_delta_rule_nki(
-                query, key, value, g, beta, chunk_size=128, state_vk=self.state_vk,
+                query, key, value, g, beta, chunk_size=_gdn_prefill_chunk(T), state_vk=self.state_vk,
                 initial_state=(rec_state0_cache if self.state_vk else rec_state0) if seeded else None)
             state_in_cache_layout = self.state_vk
             if self.state_vk:  # S^T [B, H, Dv, Dk] as the bytes of the cache's declared [B, H, Dk, Dv] (a view)

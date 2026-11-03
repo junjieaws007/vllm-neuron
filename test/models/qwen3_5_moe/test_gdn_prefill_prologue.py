@@ -87,7 +87,7 @@ def _prologue(p, conv_w, mask, A_log, dt_bias):
                                             (2, 512, 300, 1, 64), (2, 256, 50, 2, 128), (1, 384, 0, 2, 128),
                                             # PREFILL_DN_PROLOGUE_ANY_T: T not a multiple of 128 (b128S: 64)
                                             (3, 64, 10, 1, 64), (3, 64, 10, 2, 128), (2, 200, 30, 2, 128),
-                                            (1, 96, 0, 1, 64)])
+                                            (1, 96, 0, 1, 64), (4, 32, 12, 2, 128)])  # T 32: the timed b128S bucket
 @pytest.mark.parametrize("conv_shift", [True, False])
 def test_prologue_matches_the_torch_path(B, T, pad, HV, Dvh, conv_shift):
     args = _inputs(B, T, pad, seed=B * T + pad + HV, HV=HV, Dvh=Dvh)
