@@ -105,6 +105,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SHARED_DP: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE_ANY_T: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
@@ -696,6 +697,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (step 0 of the L1 prefill row groups). Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUP_RS")) is True
+    ),
+    # With PREFILL_DN_PROLOGUE: also run the prologue kernel for prefill lengths that are not a multiple of 128 (b128S's 64-token
+    # sequences, with GDN_PREFILL_MIN_T <= T), where the conv, gates and l2norm otherwise run in XLA. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE_ANY_T": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE_ANY_T")) is True
     ),
     # Row-group prefill for the DeltaNet layers: a second DeltaNet weight copy sharded over each attn_tp_size-rank row
     # group (+0.31 GiB per rank at TP128); sequence-parallel batched prefills of at least ..._ROW_GROUPS_MIN_ROWS rows whose

@@ -1009,8 +1009,12 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         gdn_prefill_prologue_kernel. Only where the GDN prefill kernel runs (zero or seeded initial states; no chunk-0 or conv debug
         captures), with T a multiple of 128 and one key head per rank (one value head at TP128, two on a prefill row
         group's linear_attn_rg)."""
+        # PREFILL_DN_PROLOGUE_ANY_T: also T not a multiple of 128 (e.g. b128S's 64-token sequences), wherever the GDN prefill
+        # kernel runs (T >= GDN_PREFILL_MIN_T); the kernel zero-pads its outputs to whole chunks
+        t_ok = (T > 128 and T % 128 == 0) or (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE_ANY_T
+                                             and T >= gdn_prefill_min_t())
         return bool(dn_prologue_switch(self.hidden_size, self.num_k_heads, self.num_v_heads)
-                    and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL) and T > 128 and T % 128 == 0 and not _DEBUG_DECODE
+                    and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL) and t_ok and not _DEBUG_DECODE
                     and self.num_k_heads_per_rank == 1 and self.num_v_heads_per_rank in (1, 2)
                     and getattr(self, "recurrent_chunk0_cache", None) is None
                     and getattr(self, "qkv_conv_debug", None) is None
