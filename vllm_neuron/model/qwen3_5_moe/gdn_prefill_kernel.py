@@ -33,13 +33,33 @@ def kernel_assert(condition, message=""):
 _PARTITION_MAX = 128
 
 
+# The engine of _mm's and _transpose's PSUM -> SBUF copies (an exact fp32 copy on either), set per gdn_prefill_kernel trace
+# from its copy_engine argument: Scalar on trn2 (the kernel is Vector-bound there), Vector elsewhere until measured.
+_COPY_ENGINE = {"engine": None}
+_PSUM_DIRECT = {"on": False}  # gdn_prefill_kernel(psum_direct=): consumers read matmul results from PSUM, set per trace
+
+
+def _copy_engine():
+    return nisa.engine.scalar if _COPY_ENGINE["engine"] == "scalar" else nisa.engine.vector
+
+
 def _mm(stationary, moving, M, N):
     """stationary[K,M] -> stationary^T @ moving[K,N] -> SBUF [M,N]."""
     ps = nl.ndarray((M, N), dtype=nl.float32, buffer=nl.psum)
     nisa.nc_matmul(dst=ps, stationary=stationary, moving=moving)
     sb = nl.ndarray((M, N), dtype=nl.float32, buffer=nl.sbuf)
-    nisa.tensor_copy(dst=sb, src=ps, engine=nisa.engine.scalar)  # on Scalar, as _transpose's (exact fp32 copy)
+    nisa.tensor_copy(dst=sb, src=ps, engine=_copy_engine())  # copy_engine, as _transpose's (exact fp32 copy)
     return sb
+
+
+def _mm_ps(stationary, moving, M, N):
+    """psum_direct: stationary^T @ moving left in PSUM [M,N] for a consumer that reads PSUM directly (a Vector / Scalar op
+    right after it), instead of a PSUM -> SBUF copy (the values are the same fp32 bits the copy would hold); else _mm."""
+    if not _PSUM_DIRECT["on"]:
+        return _mm(stationary, moving, M, N)
+    ps = nl.ndarray((M, N), dtype=nl.float32, buffer=nl.psum)
+    nisa.nc_matmul(dst=ps, stationary=stationary, moving=moving)
+    return ps
 
 
 def _transpose(src, P, F):
@@ -51,10 +71,11 @@ def _transpose(src, P, F):
     ps = nl.ndarray((F, P), dtype=nl.float32, buffer=nl.psum)
     nisa.nc_transpose(dst=ps, data=src, engine=nisa.engine.tensor)
     dst = nl.ndarray((F, P), dtype=nl.float32, buffer=nl.sbuf)
-    # on the Scalar engine (also _mm's): the kernel is Vector-bound on trn2 (Vector ~9.1 vs Scalar ~1.9 ms per 12L prefill
-    # step, ~4 ms of it these PSUM -> SBUF copies), and an fp32 -> fp32 copy is exact on either engine. 1-core bench (H 4, N 16):
-    # 835 -> 727 us with the transposes' copies, -> 652 us with _mm's too (alternating _mm's: 698 us)
-    nisa.tensor_copy(dst=dst, src=ps, engine=nisa.engine.scalar)
+    # on gdn_prefill_kernel's copy_engine (also _mm's). Scalar on trn2: the kernel is Vector-bound there (Vector ~9.1 vs
+    # Scalar ~1.9 ms per 12L prefill step, ~4 ms of it these PSUM -> SBUF copies), and an fp32 -> fp32 copy is exact on either
+    # engine. trn2 1-core bench (H 4, N 16): 835 -> 727 us with the transposes' copies, -> 652 us with _mm's too (alternating
+    # _mm's: 698 us)
+    nisa.tensor_copy(dst=dst, src=ps, engine=_copy_engine())
     return dst
 
 
@@ -68,7 +89,7 @@ def _substitute(X, d, dT, AT, masksT, C):
         nisa.tensor_tensor(dst=aT, data1=AT, data2=rT, op=nl.multiply)
         t = _mm(aT, X, C, C)                                # (A * R) @ X: this block row's sum over earlier blocks
         yield
-        u = _mm(dT, t, C, C)                                # d @ t
+        u = _mm_ps(dT, t, C, C)                             # d @ t (psum_direct: read from PSUM)
         nisa.tensor_tensor(dst=X, data1=X, data2=u, op=nl.add)
         yield
 
@@ -92,7 +113,7 @@ def _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, ndb):
     nisa.tensor_tensor(dst=dm[:, C:2 * C], data1=M, data2=bd8_sb, op=nl.multiply)
     for _ in range(ndb):
         mpT = _transpose(dm[:, C:2 * C], C, C)
-        t = _mm(mpT, dm, C, 2 * C)                          # [mp @ d | mp @ mp]
+        t = _mm_ps(mpT, dm, C, 2 * C)                       # [mp @ d | mp @ mp] (psum_direct: read from PSUM)
         nisa.tensor_tensor(dst=dm[:, 0:C], data1=dm[:, 0:C], data2=t[:, 0:C], op=nl.add)
         nisa.tensor_copy(dst=dm[:, C:2 * C], src=t[:, C:2 * C])
         yield
@@ -134,7 +155,7 @@ def _interleave(bodies, width):
 @nki.jit
 def gdn_prefill_kernel(
     q_h, k_h, kb_h, vb_h, g_h, eye, tril_incl, strict_lower, eye_d, inv_bd8, inv_bd32, inv_r8T, inv_r32T, s0_h=None,
-    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1, interleave=1, state_vk=False,
+    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1, interleave=1, state_vk=False, copy_engine="vector", psum_direct=False,
 ):
     """Per-chunk GDN math + cross-chunk scan for H heads x N chunks. Compile-time ints: H, N, C (128), D, Dv (<= 128),
     inv_ndb = 3 (doubling steps of the stable inverse's 8 x 8 blocks). inv_bd8, inv_bd32 [C, C], inv_r8T, inv_r32T
@@ -142,7 +163,15 @@ def gdn_prefill_kernel(
     bodies in flight at once (_interleave; 1 = one after another). state_vk: the final state stored transposed,
     [H, Dv, D] (VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK's cache layout; one PE transpose per head).
     s0_h: the initial state of each head (a continued prefill chunk, VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE),
-    [H, D, Dv] fp32, or [H, Dv, D] with state_vk (the cache layout; one PE transpose per head); None: zero."""
+    [H, D, Dv] fp32, or [H, Dv, D] with state_vk (the cache layout; one PE transpose per head); None: zero.
+    copy_engine: "vector" or "scalar", the engine of the PSUM -> SBUF copies after its matmuls and PE transposes (exact
+    either way; gdn_copy_engine() picks Scalar).
+    psum_direct: the Vector / Scalar consumers right after 9 of the matmuls read the result from PSUM instead of a PSUM -> SBUF
+    copy (bit-identical; gdn_psum_direct() picks it on trn3). 1-core trn3 (H 4 x N 16 / H 64 x N 1), Vector copies ~708 / ~748 us,
+    Scalar ~668 / ~697, psum_direct ~684 / ~724, both ~648 / ~683."""
+    kernel_assert(copy_engine in ("vector", "scalar"), "copy_engine must be 'vector' or 'scalar'")
+    _COPY_ENGINE["engine"] = copy_engine
+    _PSUM_DIRECT["on"] = bool(psum_direct)
     Tp = N * C
     # C = 64 (HF's chunk size; VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64): the same partition-axis kernel on 64 partitions, the
     # inverse's level 3 over 2 blocks of 32 (C // 32 - 1 substitution steps). (The source branch's free-axis C < 128 inverse did
@@ -285,7 +314,7 @@ def gdn_prefill_kernel(
 
         # ===== Stage 3: decay[c,j] = exp(gcum[c]-gcum[j]) * (j<=c) [C,C] =====
         gcum_row = _transpose(gcum, C, 1)                   # [1,C]  gcum as row (index j)
-        gcum_row_bc = _mm(ones_1C, gcum_row, C, C)          # [C,C] every row = gcum_row
+        gcum_row_bc = _mm_ps(ones_1C, gcum_row, C, C)       # [C,C] every row = gcum_row (psum_direct: from PSUM)
         diff = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_scalar(dst=diff, data=gcum_row_bc, op0=nl.subtract,
                            operand0=gcum, reverse0=True)     # gcum[c] - gcum[j]
@@ -302,8 +331,13 @@ def gdn_prefill_kernel(
         # ===== Stage 4: M = -(kb@k^T) * decay * strict_lower  [C,C] =====
         kbT = _transpose(kb, C, D)                          # [D,C]
         kT = _transpose(k, C, D)                            # [D,C]
-        M = _mm(kbT, kT, C, C)                              # kb @ k^T  [C,C]
-        nisa.tensor_tensor(dst=M, data1=M, data2=decay, op=nl.multiply)
+        if _PSUM_DIRECT["on"]:
+            M_ps = _mm_ps(kbT, kT, C, C)                    # kb @ k^T  [C,C], read from PSUM
+            M = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=M, data1=M_ps, data2=decay, op=nl.multiply)
+        else:
+            M = _mm(kbT, kT, C, C)                          # kb @ k^T  [C,C]
+            nisa.tensor_tensor(dst=M, data1=M, data2=decay, op=nl.multiply)
         nisa.tensor_tensor(dst=M, data1=M, data2=slow_sb, op=nl.multiply)
         nisa.tensor_scalar(dst=M, data=M, op0=nl.multiply, operand0=-1.0)
 
@@ -324,8 +358,13 @@ def gdn_prefill_kernel(
 
         # ===== Stage 7: A = (q@k^T) * decay  [C,C]  (keeps j<=c via decay) =====
         qT = _transpose(q, C, D)                            # [D,C]
-        A = _mm(qT, kT, C, C)                               # q @ k^T
-        nisa.tensor_tensor(dst=A, data1=A, data2=decay, op=nl.multiply)
+        if _PSUM_DIRECT["on"]:
+            A_ps = _mm_ps(qT, kT, C, C)                     # q @ k^T, read from PSUM
+            A = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=A, data1=A_ps, data2=decay, op=nl.multiply)
+        else:
+            A = _mm(qT, kT, C, C)                           # q @ k^T
+            nisa.tensor_tensor(dst=A, data1=A, data2=decay, op=nl.multiply)
 
         yield
 
@@ -342,8 +381,14 @@ def gdn_prefill_kernel(
 
         # ===== Stage 9: Y = A @ u [C,Dv]; P = qg - A @ w [C,D] =====
         AT = _transpose(A, C, C)                            # [C,C]  (A^T)
-        Yaw = _mm(AT, uw, C, Dv + D)                        # [A @ u | A @ w], one matmul
-        Y, Aw = Yaw[:, 0:Dv], Yaw[:, Dv:Dv + D]
+        if _PSUM_DIRECT["on"]:
+            Yaw = _mm_ps(AT, uw, C, Dv + D)                 # [A @ u | A @ w], one matmul, read from PSUM
+            Y = nl.ndarray((C, Dv), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=Y, src=Yaw[:, 0:Dv])       # Y is read after a yield (Stage 11): keep it in SBUF
+            Aw = Yaw[:, Dv:Dv + D]
+        else:
+            Yaw = _mm(AT, uw, C, Dv + D)                    # [A @ u | A @ w], one matmul
+            Y, Aw = Yaw[:, 0:Dv], Yaw[:, Dv:Dv + D]
         P = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=P, data1=qg, data2=Aw, op=nl.subtract)
 
@@ -360,7 +405,7 @@ def gdn_prefill_kernel(
         # ELIMINATED. Bit-exact: identical accumulation order (sum over the same partition K),
         # identical subtraction order; the operand-swap yields the exact transpose.
         KU = _mm(k_decay, u, D, Dv)                         # k_decay^T @ u  [D,Dv]
-        GkwT = _mm(w, k_decay, D, D)                        # w^T @ k_decay = (k_decay^T@w)^T  [D,D]
+        GkwT = _mm_ps(w, k_decay, D, D)                     # w^T @ k_decay = (k_decay^T@w)^T  [D,D] (psum_direct: PSUM)
         glast_exp_D = nl.ndarray((D, 1), dtype=nl.float32, buffer=nl.sbuf)
         nisa.activation(dst=glast_exp_D, op=nl.exp, data=glast_col_D)  # [D,1], C-independent
         GT = nl.ndarray((D, D), dtype=nl.float32, buffer=nl.sbuf)
@@ -372,10 +417,10 @@ def gdn_prefill_kernel(
 
         # ===== Stage 11: scan  out_i = Y + P@S ;  S = KU + G@S =====
         PT = _transpose(P, C, D)                            # [D,C]  (P^T)
-        PS = _mm(PT, S_sb, C, Dv)                           # P @ S  [C,Dv]
+        PS = _mm_ps(PT, S_sb, C, Dv)                        # P @ S  [C,Dv] (psum_direct: read from PSUM)
         out_cd = nl.ndarray((C, Dv), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=out_cd, data1=Y, data2=PS, op=nl.add)
-        GS = _mm(GT, S_sb, D, Dv)                           # G @ S  [D,Dv]
+        GS = _mm_ps(GT, S_sb, D, Dv)                        # G @ S  [D,Dv] (psum_direct: read from PSUM)
         S_new = nl.ndarray((D, Dv), dtype=nl.float32, buffer=nl.sbuf)
         nisa.tensor_tensor(dst=S_new, data1=KU, data2=GS, op=nl.add)
         nisa.tensor_copy(dst=S_sb, src=S_new)               # carry forward
@@ -393,6 +438,31 @@ def gdn_prefill_kernel(
     return out_hbm, state_hbm
 
 
+
+
+def gdn_copy_engine():
+    """gdn_prefill_kernel's copy_engine for this host: VLLM_NEURON_BACKEND_QWEN35_GDN_COPY_ENGINE ("scalar" / "vector") if set,
+    else Scalar: it pays on both chips (1-core H 4 x N 16: trn2 835 -> 652 us, Vector-bound there; trn3 ~708 -> ~668 us)."""
+    import os
+
+    return os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_COPY_ENGINE") or "scalar"
+
+
+def gdn_psum_direct():
+    """gdn_prefill_kernel's psum_direct for this host: VLLM_NEURON_BACKEND_QWEN35_GDN_PSUM_DIRECT ("1" / "0") if set, else on
+    trn3 (1-core, with Scalar copies: H 4 x N 16 ~668 -> ~648 us, H 64 x N 1 ~697 -> ~683) and off elsewhere (trn2: pending
+    its 1-core bench of the merged file)."""
+    import os
+
+    e = os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PSUM_DIRECT")
+    if e:
+        return e.strip().lower() in ("1", "true", "yes", "on")
+    try:
+        from libtorch_neuronx_lite.compile.platform import get_platform_target
+
+        return str(get_platform_target()).startswith("trn3")
+    except Exception:  # no Neuron runtime (CPU tests): the kernel's default
+        return False
 
 
 def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128):
@@ -618,7 +688,8 @@ def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, c
         s0 = (initial_state.to(torch.float32).reshape(B * HV, *initial_state.shape[2:]).contiguous(),)
     out, state = wrap_nki(gdn_prefill_kernel)[1](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), *s0,
                                                  H=B * HV, N=Tp // C, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1,
-                                                 interleave=8, state_vk=state_vk)
+                                                 interleave=8, state_vk=state_vk, copy_engine=gdn_copy_engine(),
+                                                 psum_direct=gdn_psum_direct())
     if Tp > T:  # drop the padding rows, as chunk_gated_delta_rule_nki does
         out = out.reshape(B * HV, Tp, Dv)[:, :T]
     if HV == 1:
@@ -639,7 +710,8 @@ def chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128, state
     tensors, c = gdn_prefill_inputs(query, key, value, g, beta, chunk_size)
     if initial_state is not None:
         tensors = tensors + (initial_state.to(torch.float32).reshape(B * H, *initial_state.shape[2:]).contiguous(),)
-    out, state = wrap_nki(gdn_prefill_kernel)[1](*tensors, **c, state_vk=state_vk)
+    out, state = wrap_nki(gdn_prefill_kernel)[1](*tensors, **c, state_vk=state_vk, copy_engine=gdn_copy_engine(),
+                                                 psum_direct=gdn_psum_direct())
     Tp, Dv = c["N"] * c["C"], c["Dv"]
     out = out.reshape(B, H, Tp, Dv)[:, :, :T].transpose(1, 2).contiguous().to(query.dtype)
     return out, state.reshape((B, H, Dv, c["D"]) if state_vk else (B, H, c["D"], Dv))
