@@ -127,6 +127,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK: int = 256
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP: Optional[str] = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS: int = 8192
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_TPAD: int = 1024
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK_MIN_TPAD: int = 1024
     VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP: Optional[str] = None
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
@@ -808,6 +810,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # tensor; decode uses the contiguous prefix), and takes its share of each replicated expert's tokens. Unset (default): off.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP": lambda: os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP") or None,
     # With VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP: only prefill steps of at least this many rows use the map.
+    # Static EPLB only for sequences padded to at least this many tokens (b128 x ~1.5k pays; b128S's 64-token step does not).
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_TPAD": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_TPAD", "1024")
+    ),
+    # VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK only for sequences padded to at least this many tokens (else 256 rows).
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK_MIN_TPAD": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK_MIN_TPAD", "1024")
+    ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS", "8192")
     ),

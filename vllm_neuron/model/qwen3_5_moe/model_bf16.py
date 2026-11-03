@@ -2179,10 +2179,21 @@ class Qwen3_5MoeExperts(nn.Module):
         self.gate_up_proj_weight = nn.Parameter(self.eplb_gate_up_weight.data[:E], requires_grad=False)
         self.down_proj_weight = nn.Parameter(self.eplb_down_weight.data[:E], requires_grad=False)
 
-    def _prefill_use_eplb(self, rows: int) -> bool:
-        """Static EPLB (prefill_eplb_map) for this prefill step: a layer the map covers, and at least
-        VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS rows (default 8192)."""
-        return bool(self.eplb_slots and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS)
+    def _prefill_use_eplb(self, rows: int, num_prefill_seqs: int = 1) -> bool:
+        """Static EPLB (prefill_eplb_map) for this prefill step: a layer the map covers, at least
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS rows (default 8192), and sequences padded to at least
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_TPAD tokens (default 1024): EPLB pays on long-prompt steps (b128 x ~1.5k,
+        8 x 2048 rows), not on the short-prompt step (b128S, 128 x 64 rows: +27 ms TTFT on trn2, d2-321)."""
+        return bool(self.eplb_slots and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_ROWS
+                    and rows // max(num_prefill_seqs, 1) >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_TPAD)
+
+    def _prefill_block_size(self, rows: int, num_prefill_seqs: int = 1) -> int:
+        """The prefill moe_cte block size of this step: VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK for sequences padded
+        to at least VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK_MIN_TPAD tokens (default 1024), else 256: 512-row blocks
+        pay on long-prompt steps (b128 x ~1.5k: -0.14 s), not on b128S (128 x 64 rows: +8 ms TTFT on trn2, d2-321)."""
+        if rows // max(num_prefill_seqs, 1) >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK_MIN_TPAD:
+            return self.block_size
+        return 256
 
     def _set_expert_loaders(self, gate_up, down, ids):
         """gate_up / down load the experts ids (in order) from the fused checkpoint tensors."""
@@ -2597,7 +2608,8 @@ class Qwen3_5MoeExperts(nn.Module):
             expert_affinities = _router_out
 
         # No all_gather needed: all ranks have full T tokens (no SP for DeltaNet)
-        use_eplb = self._prefill_use_eplb(hidden_states.shape[0])
+        block = self._prefill_block_size(hidden_states.shape[0], num_prefill_seqs)  # moe_cte rows per block, this step
+        use_eplb = self._prefill_use_eplb(hidden_states.shape[0], num_prefill_seqs)
         num_slots = self.eplb_slots if use_eplb else self.num_local_experts
         if use_eplb:
             # Static EPLB: this rank's slot affinities [T, slots] (its share of each replicated expert's tokens)
@@ -2666,7 +2678,7 @@ class Qwen3_5MoeExperts(nn.Module):
             expert_affinities=expert_affinities,
             num_local_experts=num_slots,
             num_experts_per_token=self.num_experts_per_token,
-            block_size=self.block_size,
+            block_size=block,
             moe_group=self.ep_tp_group,
             tp_degree=self.tp_degree,
             padding_mask=padding_mask,
@@ -2701,7 +2713,7 @@ class Qwen3_5MoeExperts(nn.Module):
 
         num_tokens = hidden_states.shape[0]
         num_static_block = math.ceil(
-            num_tokens * self.num_experts_per_token / self.ep_degree / self.block_size
+            num_tokens * self.num_experts_per_token / self.ep_degree / block
         )
 
         # moe_cte indexes hidden_states via block-aligned token_position_to_id, which can
@@ -2710,7 +2722,7 @@ class Qwen3_5MoeExperts(nn.Module):
         # the kernel's indexing stays in-bounds, then slice the output back to num_tokens.
         # HF's MoE gathers per-expert tokens and needs no padding; this is a Neuron-kernel
         # accommodation that produces HF-equivalent output for the real tokens.
-        moe_padded_tokens = num_static_block * self.block_size
+        moe_padded_tokens = num_static_block * block
         moe_hidden = hidden_states
         if num_tokens < moe_padded_tokens:
             pad_rows = moe_padded_tokens - num_tokens
@@ -2743,7 +2755,7 @@ class Qwen3_5MoeExperts(nn.Module):
             ),
             down_proj_weight=self.eplb_down_weight if use_eplb else self.down_proj_weight,
             activation_function=ActFnType.SiLU,
-            block_size=self.block_size,
+            block_size=block,
             token_position_to_id=token_position_to_id.to(dtype=torch.int32),
             block_to_expert=block_to_expert.to(dtype=torch.int32),
             expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
