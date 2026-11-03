@@ -420,6 +420,15 @@ def prefill_sp_rows(t: torch.Tensor, world_size: int) -> bool:
             and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS and rows % world_size == 0)
 
 
+def _after(x: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
+    """x unchanged, but computed from dep too, so a collective on the result waits for dep (an ordering edge XLA keeps:
+    the same multiply-by-zero pattern held a fresh zero buffer per layer before). The zero is nan_to_num'd (a NaN or inf
+    in dep can't leak), made +0 by abs (a negative dep gives -0), and subtracted (x - (+0) keeps x's negative zeros;
+    integer rows take an integer 0)."""
+    zero = torch.nan_to_num(dep.reshape(-1)[:1].to(torch.float32) * 0.0, nan=0.0, posinf=0.0, neginf=0.0).abs()
+    return x - zero.to(x.dtype)
+
+
 def prefill_all_reduce(group, t: torch.Tensor) -> torch.Tensor:
     """group.all_reduce(t) for a mixer / MoE output partial t; in a sequence-parallel prefill, the reduce-scatter of
     t's rows instead: this rank's T / TP rows of the sum."""
@@ -2429,11 +2438,12 @@ class Qwen3_5MoeExperts(nn.Module):
         is_decode: bool,
         rank: torch.Tensor,
         num_prefill_seqs: int = 1,
+        after_ag: list | None = None,
     ) -> torch.Tensor:
         if is_decode:
             return self.forward_decode(hidden_states, rank)
         else:
-            return self.forward_prefill(hidden_states, positions, rank, num_prefill_seqs=num_prefill_seqs)
+            return self.forward_prefill(hidden_states, positions, rank, num_prefill_seqs=num_prefill_seqs, after_ag=after_ag)
 
     def _use_fused_moe_all_reduce(self) -> bool:
         """One all-reduce of (routed + gated shared) partials instead of a routed all-reduce plus a
@@ -2579,6 +2589,7 @@ class Qwen3_5MoeExperts(nn.Module):
         positions: torch.Tensor,
         rank: torch.Tensor,
         num_prefill_seqs: int = 1,
+        after_ag: list | None = None,
     ):
         # Pre-MLP RMSNorm (in a sequence-parallel prefill on this rank's T / TP rows, then the normed rows are gathered)
         hidden_states = prefill_rms_norm(self.post_attention_layernorm, hidden_states)
@@ -2597,6 +2608,10 @@ class Qwen3_5MoeExperts(nn.Module):
                 # during the MoE all-gather. x - |nan_to_num(a[0] * 0)| is x bit for bit (also -0, and a NaN or inf a).
                 ag_in = ag_in - torch.nan_to_num(pre_ag_affinities.reshape(-1)[:1] * 0).abs().to(ag_in.dtype)
             hidden_states = self.tp_group.all_gather(ag_in, dim=0)
+            # PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: start the layer's DeltaNet state handoff here. Its exchange waits
+            # for this all-gather, so it can run during the expert kernel below.
+            while after_ag:
+                after_ag.pop(0)(hidden_states)
 
         # Shared expert: this rank's gated partial when the routed and shared all-reduces are fused
         fused_ar = self._use_fused_moe_all_reduce() and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL)
@@ -2831,11 +2846,12 @@ class Qwen3_5MoeMLP(nn.Module):
         is_decode: bool,
         rank: torch.Tensor,
         num_prefill_seqs: int = 1,
+        after_ag: list | None = None,
     ) -> torch.Tensor:
         hidden_states = hidden_states.to(self.dtype)
         return self.experts(
             hidden_states, positions=positions, is_decode=is_decode, rank=rank,
-            num_prefill_seqs=num_prefill_seqs,
+            num_prefill_seqs=num_prefill_seqs, after_ag=after_ag,
         )
 
 
@@ -2895,6 +2911,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = prefill_rms_norm(self.input_layernorm, hidden_states)
         rg_dn = self._dn_row_groups(hidden_states, is_decode, attn_metadata, rank)
+        # PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: the MoE starts the row-group state handoff after its all-gather
+        after_ag = [] if rg_dn and envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG else None
         if _PREFILL_SP and not is_decode and not rg_dn:
             hidden_states = self.tp_group.all_gather(hidden_states, dim=0)
 
@@ -2920,7 +2938,8 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             if self._use_dn_layer_kernel(residual, is_decode, state_slots):
                 return self._dn_layer_kernel_decode(residual, state_slots, rank, gk)
             if rg_dn:
-                hidden_states = self._dn_row_group_prefill(hidden_states, attn_metadata, rank, attention_mask)
+                hidden_states = self._dn_row_group_prefill(hidden_states, attn_metadata, rank, attention_mask,
+                                                           after_ag=after_ag)
             else:
                 hidden_states = self.linear_attn(
                     hidden_states, is_decode=is_decode,
@@ -2944,8 +2963,10 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = self.mlp(
             hidden_states, positions=positions, is_decode=is_decode, rank=rank,
-            num_prefill_seqs=num_prefill_seqs,
+            num_prefill_seqs=num_prefill_seqs, after_ag=after_ag,
         )
+        while after_ag:  # the MoE has no all-gather (its handoff site): start the handoff here, still in this layer
+            after_ag.pop(0)(None)
         hidden_states = residual + hidden_states
 
         return hidden_states
@@ -2969,13 +2990,14 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         n = self._num_prefill_seqs(attn_metadata)
         return n % G == 0 and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS
 
-    def _dn_row_group_prefill(self, normed: torch.Tensor, attn_metadata, rank, attention_mask):
+    def _dn_row_group_prefill(self, normed: torch.Tensor, attn_metadata, rank, attention_mask, after_ag=None):
         """The DeltaNet mixer of a row-group prefill. normed: this rank's T / TP rows (the sequence-parallel layout,
         group-major: they lie in block rank // group of the step). The row group all-gathers its T / G rows (its B / G
         sequences), runs linear_attn_rg over them, and its out_proj partial is reduce-scattered over the group
         (prefill_all_reduce on the group): this rank's T / TP rows of the mixer output, as the TP-world path gives them.
         linear_attn_rg writes no cache; its final states go to linear_attn's TP128 decode caches through
-        _dn_row_group_handoff, right here in the layer."""
+        _dn_row_group_handoff, right here in the layer. With after_ag (a list, PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG), the
+        handoff goes into the list instead: the MoE of this layer starts it after its all-gather."""
         rg = self.linear_attn_rg
         G = self.tp_group.world_size // rg.world_size
         x = rg.tp_group.all_gather(normed, dim=0)
@@ -2985,18 +3007,22 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             g = rank.reshape(-1)[:1].to(torch.int64) // rg.world_size
             mask = _row_group_rows(mask, g, G)
         out, rec, conv = rg(x, is_decode=False, attention_mask=mask, state_slots=None, num_prefill_seqs=n, return_states=True)
-        self._dn_row_group_handoff(attn_metadata, rec, conv, rank)
+        if after_ag is None:
+            self._dn_row_group_handoff(attn_metadata, rec, conv, rank)
+        else:
+            after_ag.append(lambda dep: self._dn_row_group_handoff(attn_metadata, rec, conv, rank, order_after=dep))
         return out
 
     def _dn_row_group_handoff(self, attn_metadata, final_state: torch.Tensor, conv_state: torch.Tensor,
-                              rank: torch.Tensor | None = None) -> None:
+                              rank: torch.Tensor | None = None, order_after: torch.Tensor | None = None) -> None:
         """This layer's row-group final states (on linear_attn_rg: HF layout, this rank's v heads {2j, 2j + 1}, the
         group's B / G sequences in step order) into the TP128 decode caches of linear_attn at the step's state slots,
         through dn_state_handoff (trn3 decode). Once per layer, right after its mixer, as the TP-world prefill writes its
         caches: with one handoff for all 45 layers after the layer loop, trn3 read back non-finite caches in ~20 of the
         45 layers after a 128 x 64 prefill (a different set each run; 2026-10-30), the in-layer writes are clean.
         VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_NO_HANDOFF=1 skips it for prefill-only checks (decode then
-        reads stale states)."""
+        reads stale states). order_after: the exchange starts after this tensor (the MoE's gathered rows, with
+        PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG); the caches get the same bytes."""
         if os.environ.get("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_NO_HANDOFF", "0") == "1":
             return
         from .dn_state_handoff import dn_state_handoff
@@ -3023,6 +3049,7 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             targets=[self.linear_attn],
             group_size=rg.world_size,
             a2a=a2a,
+            order_after=order_after,
         )
 
     def _use_dn_layer_kernel(self, hidden_states: torch.Tensor, is_decode: bool, state_slots) -> bool:

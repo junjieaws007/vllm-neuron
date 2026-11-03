@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS: int = 8192
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
@@ -747,6 +748,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # today's prefill graphs are unchanged.
     "VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE")) is True
+    ),
+    # With PREFILL_ROW_GROUPS_DN: start each DeltaNet layer's row-group state handoff (dn_state_handoff) after that layer's
+    # MoE all-gather instead of right after its mixer, so the exchange can overlap the expert compute window. The cache
+    # writes stay in the same layer and get the same bytes. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG")) is True
     ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS", "8192")

@@ -29,11 +29,13 @@ def handoff_payload_len(dk: int, dv_half: int, kc: int) -> int:
 
 
 def pack_dn_state_handoff(final_states: torch.Tensor, conv_states: torch.Tensor, state_vk: bool,
-                          final_states_vk: bool = False) -> torch.Tensor:
+                          final_states_vk: bool = False, order_after: torch.Tensor | None = None) -> torch.Tensor:
     """[4, L, B_g, P] fp32 send chunks of prefill rank (g, j); chunk t goes to decode rank 4 j + t (local v head t // 2,
     Dv half t % 2). With state_vk the state rows are S^T (Dv / 2 rows of Dk), the bytes the decode cache holds.
     final_states_vk: final_states hold the bytes of S^T in their declared [Dk, Dv] shape (the producer's DN_STATE_VK
-    layout, e.g. the GDN kernel's cache layout) instead of HF S."""
+    layout, e.g. the GDN kernel's cache layout) instead of HF S.
+    order_after: a tensor that the send chunks must wait for (the exchange then starts after it). The chunks keep the
+    same bytes. The edge goes on the conv part only (about 10% of the words), in the same pass as its fp32 cast."""
     L, Bg, nh, dk, dv = final_states.shape
     assert nh == 2 and dv % 2 == 0 and final_states.dtype == torch.float32
     if final_states_vk:  # S^T bytes -> HF S
@@ -49,6 +51,10 @@ def pack_dn_state_handoff(final_states: torch.Tensor, conv_states: torch.Tensor,
     v = conv_states[:, :, 2 * dk:].reshape(L, Bg, CHUNKS, dvh, kc)  # v columns: head 2j (halves 0, 1), head 2j+1
     conv = torch.cat([qk.unsqueeze(0).expand(CHUNKS, L, Bg, 2 * dk, kc), v.permute(2, 0, 1, 3, 4)], dim=3)
     conv = conv.to(torch.float32).reshape(CHUNKS, L, Bg, -1)  # bf16 values in fp32, exact
+    if order_after is not None:
+        from .model_bf16 import _after
+
+        conv = _after(conv, order_after)
     out = torch.cat([rec, conv], dim=-1)
     assert out.shape[-1] == handoff_payload_len(dk, dvh, kc)
     return out
@@ -152,16 +158,19 @@ def dn_state_a2a_kernel(x, cells=()):
     return out
 
 
-def dn_state_handoff(final_states, conv_states, state_slots, targets, group_size=32, final_states_vk=False, a2a=None):
+def dn_state_handoff(final_states, conv_states, state_slots, targets, group_size=32, final_states_vk=False, a2a=None,
+                     order_after=None):
     """The row-group prefill's end-of-step entry point (Qwen3_5MoeModel.forward, once after the layer loop): pack this
     TP32 rank's final states, exchange them, write the TP128 decode caches of `targets` (the layers' TP128 GatedDeltaNet
     modules) at state_slots (all B sequences of the step, step order; rank 32 g + j's are [g B_g, (g + 1) B_g)).
     final_states_vk: the layout of final_states (the producing module's state_vk); the targets' state_vk sets the
     caches' layout, so producer and consumer layouts are both explicit. a2a: dn_state_exchange's all_to_all (default the
-    NKI kernel; make_ag_a2a on trn2; tests: the CPU simulation)."""
+    NKI kernel; make_ag_a2a on trn2; tests: the CPU simulation).
+    order_after: the exchange starts after this tensor (pack_dn_state_handoff); the caches get the same bytes."""
     assert group_size == 32
     state_vk = bool(targets[0].state_vk)
     assert all(bool(t.state_vk) == state_vk for t in targets)
-    recv = dn_state_exchange(pack_dn_state_handoff(final_states, conv_states, state_vk, final_states_vk), a2a=a2a)
+    recv = dn_state_exchange(pack_dn_state_handoff(final_states, conv_states, state_vk, final_states_vk,
+                                                   order_after=order_after), a2a=a2a)
     unpack_dn_state_handoff(recv, state_slots, [t.recurrent_state_cache for t in targets],
                             [t.conv_state_cache for t in targets])
