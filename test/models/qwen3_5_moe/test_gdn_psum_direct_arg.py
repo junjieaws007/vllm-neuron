@@ -48,3 +48,54 @@ def test_selectors(monkeypatch):
     for val, want in (("1", True), ("0", False)):
         monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PSUM_DIRECT", val)
         assert gk.gdn_psum_direct() is want
+
+
+def _no_runtime_query(monkeypatch, answer=None):
+    """get_platform_target stub: raises (a trace must never reach it) or returns answer; records calls."""
+    import libtorch_neuronx_lite.compile.platform as plat
+
+    calls = []
+
+    def _gpt():
+        calls.append(1)
+        if answer is None:
+            raise AssertionError("the runtime was queried")
+        return answer
+
+    monkeypatch.setattr(plat, "get_platform_target", _gpt)
+    monkeypatch.setattr(gk, "_NRT_TARGET", [])
+    monkeypatch.delenv("NEURON_PLATFORM_TARGET_OVERRIDE", raising=False)
+    monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PSUM_DIRECT", raising=False)
+    return calls
+
+
+def test_psum_direct_selector_in_a_trace_does_not_query_the_runtime(monkeypatch):
+    """Inside a Dynamo trace (torch.compiler.is_compiling(), stubbed True here: torch.compile itself doesn't run in this
+    CPU venv) with no override and nothing cached, the selector doesn't query the runtime (Dynamo can't trace
+    torch.classes.neuron.Runtime()) and gives the kernel default (off)."""
+    pytest.importorskip("libtorch_neuronx_lite")
+    calls = _no_runtime_query(monkeypatch)
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert gk.gdn_platform_target() == "" and gk.gdn_psum_direct() is False and not calls
+
+
+def test_psum_direct_selector_uses_the_cached_runtime_answer_in_a_trace(monkeypatch):
+    """A call outside a trace asks the runtime once and caches it; a later call inside a trace uses the cached answer
+    (trn3 -> on) without asking again. The override still wins over the cache."""
+    pytest.importorskip("libtorch_neuronx_lite")
+    calls = _no_runtime_query(monkeypatch, answer="trn3")
+    assert gk.gdn_platform_target() == "trn3" and gk.gdn_psum_direct() is True and len(calls) == 1
+    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    assert gk.gdn_psum_direct() is True and len(calls) == 1
+    monkeypatch.setenv("NEURON_PLATFORM_TARGET_OVERRIDE", "trn2")
+    assert gk.gdn_psum_direct() is False
+
+
+def test_psum_direct_selector_without_a_runtime(monkeypatch):
+    """No runtime (CPU, query raises) outside a trace: "" and off, and nothing cached (a later call may still ask)."""
+    pytest.importorskip("libtorch_neuronx_lite")
+    import libtorch_neuronx_lite.compile.platform as plat
+
+    _no_runtime_query(monkeypatch)
+    monkeypatch.setattr(plat, "get_platform_target", lambda: (_ for _ in ()).throw(RuntimeError("no Neuron platform")))
+    assert gk.gdn_platform_target() == "" and gk.gdn_psum_direct() is False and gk._NRT_TARGET == []

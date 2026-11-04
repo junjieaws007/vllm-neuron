@@ -448,21 +448,47 @@ def gdn_copy_engine():
     return os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_COPY_ENGINE") or "scalar"
 
 
+_NRT_TARGET = []  # the Neuron runtime's platform target, once a call outside a trace has asked it (gdn_platform_target)
+
+
+def gdn_platform_target():
+    """The platform target for the GDN kernel selectors: NEURON_PLATFORM_TARGET_OVERRIDE if set, else the Neuron runtime's
+    answer (libtorch_neuronx_lite get_platform_target), asked once and cached. The selectors run inside the traced prefill,
+    and Dynamo can't trace the runtime query (torch.classes.neuron.Runtime(): "Unsupported ... ScriptClass"), so inside a
+    trace this returns the cached answer, or "" (the kernel defaults) if nothing outside a trace has cached one yet.
+    "" also when there's no runtime (CPU tests)."""
+    import os
+
+    t = os.environ.get("NEURON_PLATFORM_TARGET_OVERRIDE")
+    if t:
+        return t
+    if _NRT_TARGET:
+        return _NRT_TARGET[0]
+    import torch
+
+    if torch.compiler.is_compiling():
+        return ""
+    try:
+        from libtorch_neuronx_lite.compile.platform import get_platform_target
+
+        t = str(get_platform_target())
+    except Exception:  # no Neuron runtime (CPU tests)
+        return ""
+    _NRT_TARGET.append(t)
+    return t
+
+
 def gdn_psum_direct():
     """gdn_prefill_kernel's psum_direct for this host: VLLM_NEURON_BACKEND_QWEN35_GDN_PSUM_DIRECT ("1" / "0") if set, else on
     trn3 (1-core, with Scalar copies: H 4 x N 16 ~668 -> ~648 us, H 64 x N 1 ~697 -> ~683) and off elsewhere (trn2: pending
-    its 1-core bench of the merged file)."""
+    its 1-core bench of the merged file). The platform comes from gdn_platform_target(): inside a trace without
+    NEURON_PLATFORM_TARGET_OVERRIDE or a cached runtime answer it is off (the kernel default, correct on every chip)."""
     import os
 
     e = os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PSUM_DIRECT")
     if e:
         return e.strip().lower() in ("1", "true", "yes", "on")
-    try:
-        from libtorch_neuronx_lite.compile.platform import get_platform_target
-
-        return str(get_platform_target()).startswith("trn3")
-    except Exception:  # no Neuron runtime (CPU tests): the kernel's default
-        return False
+    return gdn_platform_target().startswith("trn3")
 
 
 def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128):
