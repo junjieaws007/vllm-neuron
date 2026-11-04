@@ -1028,6 +1028,15 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                     and getattr(self, "qkv_conv_debug", None) is None
                     and (attention_mask is None or attention_mask.shape[1] == T))
 
+
+    @staticmethod
+    def _conv_state_select(T: int) -> bool:
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT for sequences padded to fewer than
+        ..._PREFILL_CONV_STATE_SELECT_MAX_TPAD tokens (default 1024): the masked max holds B x T x conv_dim per state
+        position, which at 60L b128 x ~1.5k (T 2048) left too little HBM for the decode graph on trn2, where the gather
+        it replaces costs <= 0.1 ms per 12 layers anyway."""
+        return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT) and \
+            T < envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT_MAX_TPAD
     def _forward_prefill(self, hidden_states: torch.Tensor, attention_mask: torch.Tensor | None = None, state_slots: torch.Tensor | None = None, return_states: bool = False, has_prior: torch.Tensor | None = None):
         """Multi-token forward (prefill). Updates conv_state and recurrent_state (the bound caches at state_slots; the
         module attributes only outside a compiled graph, without caches, or on the TP-world instance with
@@ -1117,7 +1126,15 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             offs = torch.arange(state_len, device=mixed_qkv_raw.device)  # [state_len]
             # indices of the last `state_len` real positions per batch, clamped to >= 0
             idx = (real_len[:, None] - state_len + offs[None, :]).clamp(min=0)  # [B, state_len]
-            if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS:
+            if self._conv_state_select(T):
+                # each conv state position as a masked max over the token rows (the selected row, -inf elsewhere) instead
+                # of a row gather (~1.24 ms of GpSimd indirect DMAs per DeltaNet layer at b128S's 4096 rows on trn2); the
+                # same values bit for bit (max(-inf, x) = x, -0.0 too), and padding rows never enter
+                pos = torch.arange(T, device=mixed_qkv.device)  # [T]
+                conv_state_new = torch.stack([
+                    torch.where((pos[None, :] == idx[:, j:j + 1])[:, :, None], mixed_qkv, float("-inf")).amax(dim=1)
+                    for j in range(state_len)], dim=2)  # [B, conv_dim, state_len]
+            elif envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS:
                 # whole token rows of the token-major in_proj output (B * state_len rows of conv_dim) instead of an
                 # element gather on the channel-major view (~1.25 ms of GpSimd indirect DMAs per DeltaNet layer at
                 # b128S's 128 x 64 rows on trn2); the same elements

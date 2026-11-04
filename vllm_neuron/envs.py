@@ -108,6 +108,8 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE_ANY_T: bool = False
     VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT_MAX_TPAD: int = 1024
     VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_SPLIT: bool = False
     VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK: bool | None = None
@@ -711,6 +713,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # DMAs: ~1.25 ms per DeltaNet layer at b128S on trn2). The same elements. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_ROWS")) is True
+    ),
+    # Qwen3.5 DeltaNet prefill: each conv state position as a max over the token rows of the token-major in_proj output with
+    # every row but the selected one masked to -inf, instead of a gather (the row gather above still costs ~1.24 ms of GpSimd
+    # indirect DMAs per DeltaNet layer at b128S on trn2: 1128 descriptors for 32 x 3 rows). The same values bit for bit;
+    # takes precedence over ..._PREFILL_CONV_STATE_ROWS. Only for sequences padded to fewer than
+    # ..._PREFILL_CONV_STATE_SELECT_MAX_TPAD tokens (default 1024): it holds B x T x conv_dim per state position, which at
+    # 60L b128 x ~1.5k (T 2048) left too little HBM for the decode graph on trn2. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT")) is True
+    ),
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT_MAX_TPAD": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_CONV_STATE_SELECT_MAX_TPAD", "1024")
     ),
     "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_C64")) is True
