@@ -689,8 +689,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # S^T k and S^T q, and a Vector-engine reduce over a strided k runs at half rate (13.8 vs 7.0 us per pass on trn3),
     # while with k innermost every pass of the recurrence is contiguous; the decode kernel also folds the exp(g) decay
     # into its first product and the state update (same fp32 roundings). Prefill writes the final state transposed and
-    # every decode path reads it so: the values are unchanged. Unset: on for the bf16 checkpoint (model_bf16.bf16_switch;
-    # trn2 60L b128 decode TPOT -0.60 ms, tokens identical), off for MXFP4 W4A4; "0" / "1" force it for both.
+    # every decode path reads it so: the values are unchanged. Unset: on for the bf16 checkpoint where decode reads S^T
+    # natively, i.e. the DeltaNet decode layer kernel at LNC 1 with one key and one value head per rank
+    # (model_bf16.dn_state_vk_switch; trn2 60L b128 decode TPOT -0.60 ms, tokens identical); off elsewhere (LNC 2: the
+    # v1 / v2 / per-op decode transposes the state every step, +16 ms per step on Qwen3.6-35B TP32) and for MXFP4 W4A4;
+    # "0" / "1" force it for both.
     "VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK")
     ),

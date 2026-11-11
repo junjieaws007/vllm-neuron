@@ -328,6 +328,21 @@ def unloaded_parameters(module: nn.Module) -> list[str]:
 DN_HANDOFF_AG_MAX_BG = 8
 
 
+def dn_state_vk_switch(num_k_heads_per_rank: int, num_v_heads_per_rank: int) -> bool:
+    """VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK (the S^T recurrent-state cache layout): an explicit value wins; unset, on for
+    the bf16 checkpoint only where decode reads S^T natively: the DeltaNet decode layer kernel (the v4 body, also inside
+    the giga kernel), which needs LNC 1, its switch (VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL) on and one key and one
+    value head per rank. Elsewhere decode runs the v1 / v2 kernels or the per-op path, which transpose the fp32 state in
+    XLA every step, and the v3 kernel is off under the flag: Qwen3.6-35B-A3B at TP32 LNC2, b128 decode 19.9 -> 35.6 ms per
+    step with the flag on (Sriram's same-session bisect on trn3, 11-11). The 397B at LNC1 TP128 keeps it (-0.6 ms)."""
+    value = envs.VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK
+    if value is not None:
+        return bool(value)
+    return bool(_BF16_CHECKPOINT and get_logical_nc_config() == 1
+                and layer_kernel_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_LAYER_KERNEL, False)
+                and num_k_heads_per_rank == 1 and num_v_heads_per_rank == 1)
+
+
 def bf16_switch(value: bool | None) -> bool:
     """A switch of the trn2 bf16 stack (decode: the giga kernel, its sequence-parallel residual, bf16 layer all-reduces;
     prefill: the GDN kernel, bf16 all-reduces and matmuls, the norm kernel, router sharding, the fused MoE all-reduce,
@@ -820,8 +835,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
         # kernel's sums over k are then contiguous (see envs.py). The layer's recurrent_state after a kernel prefill is
         # in the cache layout too; decode reads the cache (asserted in _forward_decode).
         # A row-group instance keeps its final states in the HF layout: dn_state_handoff moves them into the TP128 decode
-        # caches (and their layout). Unset: on for the bf16 checkpoint.
-        self.state_vk = bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK) and not self.row_group_instance
+        # caches (and their layout). Unset: on for the bf16 checkpoint where decode reads S^T natively (dn_state_vk_switch).
+        self.state_vk = dn_state_vk_switch(self.num_k_heads_per_rank, self.num_v_heads_per_rank) and not self.row_group_instance
         self._setup_weight_loaders()
         if self.row_group_instance:
             # load_weights passes the TP world rank: the row group's rank j = rank % group size loads shard j
