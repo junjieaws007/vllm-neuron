@@ -4112,6 +4112,9 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         self.model.gk_stacks_loaded = bool(gk_specs)
         if gk_specs and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS):
             self.share_layer_params_with_gk_stacks()
+        if envs.VLLM_NEURON_BACKEND_QWEN35_LOG_PARAM_BYTES and tp_rank in (0, tp_size // 2):
+            for line in param_bytes_report(self):
+                logger.info("TP%d param bytes: %s", tp_rank, line)
 
     # Decode giga-kernel stacks (step D): key -> (layer type, or None for every layer; parameter path in the layer[;
     # stack dtype, default the parameter's]). The decode layer kernels read stacks[i]; the per-layer parameters stay for
@@ -4223,6 +4226,33 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             specs.append((f"gk_{key}", [k for keys in per_layer for k in keys],
                           SafetensorsWeightLoader(transform=transform), (len(idx), *param0.shape), dtype))
         return specs
+
+
+def param_bytes_report(model: nn.Module, top: int = 40) -> list[str]:
+    """VLLM_NEURON_BACKEND_QWEN35_LOG_PARAM_BYTES: this rank's parameter and buffer bytes by name with the layer index
+    folded (model.layers.*.mlp...), each storage counted once (views such as bind_eplb_views' share their base), largest
+    first: the HBM accounting of the weights (the runtime's 'model weights' line counts views twice)."""
+    import collections
+    import re
+
+    seen, groups, total = set(), collections.Counter(), 0
+    tensors = list(model.named_parameters(remove_duplicate=False)) + list(model.named_buffers(remove_duplicate=False))
+    for name, t in tensors:
+        if t.device.type == "meta":
+            continue
+        try:
+            st = t.untyped_storage()
+            key, n = (st.data_ptr(), st.nbytes()), st.nbytes()
+        except (RuntimeError, NotImplementedError):  # no storage on this device: count the tensor
+            key, n = ("t", id(t)), t.numel() * t.element_size()
+        if key in seen:
+            continue
+        seen.add(key)
+        groups[re.sub(r"\.\d+\.", ".*.", name)] += n
+        total += n
+    out = [f"total {total / 2**30:.3f} GiB in {len(seen)} storages"]
+    out += [f"{n / 2**20:9.1f} MiB  {g}" for g, n in groups.most_common(top)]
+    return out
 
 
 # =============================================================================
