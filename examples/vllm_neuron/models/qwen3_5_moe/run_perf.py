@@ -164,7 +164,7 @@ def _hg_install(llm):
             fin = len(getattr(so, "finished_req_ids", None) or [])
             return [new, ntok, nreq, nblk, fin]
         wrap(mr, "execute_model", so_info)
-        for nm in ("_prepare_model_input", "_run_forward_adapter", "sample_tokens"):
+        for nm in ("_prepare_model_input", "_run_forward_adapter", "sample_tokens", "_dn_flush_deferred_handoff"):
             if hasattr(mr, nm):
                 wrap(mr, nm)
         import vllm_neuron.vllm.worker.neuron_model_runner_v2 as m
@@ -210,6 +210,11 @@ def _hg_report(llm, last_tag):
             return None
         return [dist.get_rank(), [list(e[:3]) + [e[3]] for e in ev]]
     res = [x for x in llm.collective_rpc(_c) if x is not None]
+    raw = os.environ.get("QWEN35_DEBUG_HOSTGAP_RAW")  # every wrapped call of every pass, for offline pass-to-pass diffs
+    if raw:
+        for rank, ev in res:
+            with open(f"{raw}.rank{rank}.json", "w") as fh:
+                json.dump(ev, fh, default=str)
     import statistics as stt
     ttag = last_tag.replace("full", "ttft")
     for rank, ev in res:  # the TTFT pass (max_tokens=1): every wrapped call, ms from the pass's start mark
