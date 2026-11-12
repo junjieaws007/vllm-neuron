@@ -424,15 +424,30 @@ def prefill_ar_input(t: torch.Tensor) -> torch.Tensor:
 _PREFILL_SP = False
 
 
+def prefill_sp_num_rows(rows: int, world_size: int) -> bool:
+    """prefill_sp_rows for a prefill of `rows` rows (an int: the runner decides with it before the step)."""
+    return (bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP) and world_size > 1
+            and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL)
+            and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS and rows % world_size == 0)
+
+
+def dn_row_group_prefill_step(rows: int, num_seqs: int, world_size: int, group_size: int) -> bool:
+    """Whether a prefill step of `rows` (padded) rows and `num_seqs` sequences runs the row-group DeltaNet
+    (Qwen3_5MoeDecoderLayer._dn_row_groups, for a model that has linear_attn_rg): the same conditions, as plain ints, so
+    the runner knows before the step (VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF's staging)."""
+    if envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE or group_size <= 0 or world_size <= group_size:
+        return False
+    G = world_size // group_size
+    return (prefill_sp_num_rows(rows, world_size) and num_seqs % G == 0
+            and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS)
+
+
 def prefill_sp_rows(t: torch.Tensor, world_size: int) -> bool:
     """VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP for a prefill of t's rows over world_size TP ranks: at least
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS rows, a multiple of world_size, with the fused MoE all-reduce in prefill
     (VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and ..._MOE_FUSED_AR_PREFILL: the unfused MoE's separate routed and shared
     all-reduces would stay full-T)."""
-    rows = t.numel() // t.shape[-1]
-    return (bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP) and world_size > 1
-            and envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_MOE_FUSED_AR_PREFILL)
-            and rows >= envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_SP_MIN_ROWS and rows % world_size == 0)
+    return prefill_sp_num_rows(t.numel() // t.shape[-1], world_size)
 
 
 def _after(x: torch.Tensor, dep: torch.Tensor) -> torch.Tensor:
@@ -2926,6 +2941,13 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         residual = hidden_states
         hidden_states = prefill_rms_norm(self.input_layernorm, hidden_states)
         rg_dn = self._dn_row_groups(hidden_states, is_decode, attn_metadata, rank)
+        if (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF and not is_decode
+                and getattr(self, "linear_attn_rg", None) is not None and attn_metadata is not None):
+            _m = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn")
+            if _m is not None and ("dn_stage_idx" in _m) != bool(rg_dn):
+                # the runner stages exactly the row-group steps (dn_row_group_prefill_step); a mismatch would lose states
+                raise RuntimeError(f"DEFER_HANDOFF: runner row-group decision {'dn_stage_idx' in _m} != model {bool(rg_dn)} "
+                                   f"(layer {self.layer_idx})")
         # PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: the MoE starts the row-group state handoff after its all-gather
         after_ag = [] if rg_dn and envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG else None
         if _PREFILL_SP and not is_decode and not rg_dn:
@@ -3022,11 +3044,28 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             g = rank.reshape(-1)[:1].to(torch.int64) // rg.world_size
             mask = _row_group_rows(mask, g, G)
         out, rec, conv = rg(x, is_decode=False, attention_mask=mask, state_slots=None, num_prefill_seqs=n, return_states=True)
-        if after_ag is None:
+        if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF:
+            self._dn_row_group_stage(attn_metadata, rec, conv, rank)
+        elif after_ag is None:
             self._dn_row_group_handoff(attn_metadata, rec, conv, rank)
         else:
             after_ag.append(lambda dep: self._dn_row_group_handoff(attn_metadata, rec, conv, rank, order_after=dep))
         return out
+
+    def _dn_row_group_stage(self, attn_metadata, final_state: torch.Tensor, conv_state: torch.Tensor,
+                            rank: torch.Tensor) -> None:
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: this layer's row-group final states (on
+        linear_attn_rg: HF layout, this rank's v heads, its group's B / G sequences in step order) into the layer's stage
+        buffers at their group-local stage indices (dn_stage_idx: [B] in step order, the runner's
+        DeferredDNHandoffStage), for the runner's separate handoff graph (Qwen3_5MoeModel.deferred_dn_handoff). In-place
+        writes into bound buffers, so they survive the graph boundary (as the state caches)."""
+        rg = self.linear_attn_rg
+        G = self.tp_group.world_size // rg.world_size
+        meta = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn")
+        g = rank.reshape(-1)[:1].to(torch.int64) // rg.world_size
+        idx = _row_group_rows(meta["dn_stage_idx"].reshape(-1).to(torch.int64), g, G)  # [B / G]
+        rg.dn_stage_rec.index_copy_(0, idx, final_state.to(rg.dn_stage_rec.dtype))
+        rg.dn_stage_conv.index_copy_(0, idx, conv_state.to(rg.dn_stage_conv.dtype))
 
     def _dn_row_group_handoff(self, attn_metadata, final_state: torch.Tensor, conv_state: torch.Tensor,
                               rank: torch.Tensor | None = None, order_after: torch.Tensor | None = None) -> None:
@@ -3583,6 +3622,30 @@ class Qwen3_5MoeModel(nn.Module):
 
         # No all_gather needed: all ranks already have full T tokens
         return hidden_states
+
+    def deferred_dn_handoff(self, slots: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: the handoff of every staged row-group prefill
+        state (the layers' dn_stage_rec / dn_stage_conv rows 0..S-1, written by _dn_row_group_stage) into the TP128 decode
+        caches, one dn_state_handoff per DeltaNet layer (the same pack / exchange / unpack as the in-prefill handoff, so the
+        caches get the same bytes). Its own small graph, run by the runner before the first step that reads the
+        caches. slots [G * S] int32: group g's staged sequences' state slots at [g S, (g + 1) S) in stage order, the
+        runner's scratch slot for unused rows. Returns a [1] tensor (the graph's output; the work is the cache writes)."""
+        from .dn_state_handoff import dn_state_handoff, make_ag_a2a
+
+        dn = [layer for layer in self.layers if getattr(layer, "linear_attn_rg", None) is not None]
+        rg = dn[0].linear_attn_rg
+        S = rg.dn_stage_rec.shape[0] - 1  # the last row is scratch
+        a2a = None
+        if envs.VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG and S <= DN_HANDOFF_AG_MAX_BG:
+            a2a = make_ag_a2a(rg.tp_group, dn[0].tp_group, rank)
+        # One dn_state_handoff per layer (the in-prefill handoff's shape): the graph's live set stays one layer's buffers. All
+        # 45 layers in one exchange held ~600 MB of intermediates at 60L b128S (stage stack + packed send + received) and
+        # its NEFF failed to load on trn2 (a second 512 MB shared-scratchpad page: Allocation Failure); the same bytes land.
+        for layer in dn:
+            st = layer.linear_attn_rg
+            dn_state_handoff(final_states=st.dn_stage_rec[:S].unsqueeze(0), conv_states=st.dn_stage_conv[:S].unsqueeze(0),
+                             state_slots=slots, targets=[layer.linear_attn], group_size=rg.world_size, a2a=a2a)
+        return slots.reshape(-1)[:1]
 
 
 # =============================================================================

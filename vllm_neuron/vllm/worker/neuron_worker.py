@@ -2126,6 +2126,9 @@ class NeuronWorker(WorkerBase):
             finally:
                 if _profile_warmup:
                     self.profile(is_start=False)
+            # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: the separate handoff graph (no-op otherwise)
+            if hasattr(self.model_runner, "warmup_dn_handoff"):
+                self.model_runner.warmup_dn_handoff()
 
         # === Encoder warmup ===
         if skip_encoder_warmup:

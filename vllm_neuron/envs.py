@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS: int = 8192
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS: bool | None = None
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
@@ -765,6 +766,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # -0.53 GiB per core on trn2 at 60L. Same bytes, so tokens do not change. Unset: on for the bf16 checkpoint.
     "VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS": lambda: maybe_convert_bool(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS")
+    ),
+    # With PREFILL_ROW_GROUPS_DN: the row-group prefill writes each DeltaNet layer's TP32 final states into per-layer stage
+    # buffers (linear_attn_rg.dn_stage_rec / dn_stage_conv, at the sequence's group-local stage index, dn_stage_idx in the
+    # DeltaNet metadata) instead of handing them off in the prefill graph; the runner runs one separate handoff graph
+    # (Qwen3_5MoeModel.deferred_dn_handoff: all 45 layers in one batched exchange, the same bytes as the per-layer handoff)
+    # before the first step that is not a row-group prefill. Moves the exchange off the prefill step (TTFT) into the first
+    # decode step. +~190 MiB per rank of stage buffers at 128 sequences. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF")) is True
     ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS", "8192")

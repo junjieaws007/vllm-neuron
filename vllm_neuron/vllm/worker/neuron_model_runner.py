@@ -755,6 +755,18 @@ def _kv_buffer_identity(kv_cache_tensor, tensor_index: int, layer_index: int) ->
     return ("tensor", tensor_index)
 
 
+
+class _DeferredDNHandoff(torch.nn.Module):
+    """The deferred DeltaNet handoff (VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF) as a module, so it
+    compiles as its own graph: forward(slots [G * S] int32, rank) -> Qwen3_5MoeModel.deferred_dn_handoff."""
+
+    def __init__(self, lm):
+        super().__init__()
+        self.lm = lm
+
+    def forward(self, slots: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
+        return self.lm.model.deferred_dn_handoff(slots, rank)
+
 class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunnerMixin):
     """
     Model runner that executes the NeuronModel with proper state management.
@@ -2154,6 +2166,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
 
         self._fullgraph_enabled = fullgraph_enabled
         self.model = self._compile_model(self.model)
+        self._dn_handoff_fn = None
+        _inner = getattr(self.model, "_orig_mod", self.model)
+        if (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF
+                and hasattr(getattr(_inner, "model", None), "deferred_dn_handoff")):
+            # its own small graph (one batched handoff of the staged row-group states, before the first decode step)
+            self._dn_handoff_fn = self._compile_model(_DeferredDNHandoff(_inner))
 
         # Compile the multimodal encoder separately. It runs from
         # embed_multimodal, not from the main text model forward graph, so the
@@ -5816,6 +5834,19 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                 dn_meta["state_has_prior"] = torch.tensor(
                     prior + [0.0] * (padded_num_reqs - num_reqs), dtype=torch.float32, device=self.device
                 )
+            stage = getattr(mgr, "dn_stage", None)
+            if stage is not None:  # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF
+                first_kv = next(iter(attn_metadata.values()), None)
+                rows = first_kv["slot_mapping"].shape[0] if first_kv is not None else 0
+                if not is_decode and self._dn_row_group_step(rows, prefill_num_seqs):
+                    step_reqs = list(req_ids[:prefill_num_seqs])
+                    if stage.needs_flush_for(prefill_num_seqs, step_reqs):  # False for a re-prep of a staged step
+                        self._dn_flush_deferred_handoff()
+                    idx = stage.assign(step_reqs, slot_list[:prefill_num_seqs])
+                    dn_meta["dn_stage_idx"] = torch.tensor(idx, dtype=torch.int32, device=self.device)
+                elif stage.has_pending():
+                    # this step reads (or writes) the TP128 caches: hand the staged states off first
+                    self._dn_flush_deferred_handoff()
             for dn_layer in mgr.spec.layers:
                 attn_metadata[dn_layer.name] = dict(dn_meta)
 
@@ -6062,6 +6093,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             dn_meta = {"state_slots": state_slots, "prefill_num_seqs": num_reqs if is_prefill else 1}
             if envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE and is_prefill:  # runtime: per-request 0 / 1
                 dn_meta["state_has_prior"] = torch.zeros(num_reqs, dtype=torch.float32, device=device)
+            stage = getattr(mgr, "dn_stage", None)
+            if stage is not None and is_prefill and self._dn_row_group_step(num_tokens, num_reqs):
+                # runtime: the stage rows (values irrelevant; in range, so the warmup's writes stay in the stage)
+                dn_meta["dn_stage_idx"] = (torch.arange(num_reqs, dtype=torch.int32, device=device)
+                                           % max(1, num_reqs // stage.G))
             for dn_layer in mgr.spec.layers:
                 attn_metadata[dn_layer.name] = dict(dn_meta)
 
@@ -6295,6 +6331,41 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
                     _to_cpu(item)
 
         _to_cpu(model_output)
+
+    def _dn_row_group_step(self, rows: int, num_seqs: int) -> bool:
+        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: whether this prefill step runs the row-group
+        DeltaNet (and so stages its states): model_bf16.dn_row_group_prefill_step, the model's own decision as ints."""
+        from vllm_neuron.model.qwen3_5_moe.model_bf16 import dn_row_group_prefill_step
+
+        inner = getattr(self.model, "_orig_mod", self.model)
+        rg = next((layer.linear_attn_rg for layer in inner.model.layers
+                   if getattr(layer, "linear_attn_rg", None) is not None), None)
+        if rg is None:
+            return False
+        return dn_row_group_prefill_step(rows, num_seqs, inner.model.layers[0].tp_group.world_size, rg.world_size)
+
+    def _dn_flush_deferred_handoff(self, warmup: bool = False) -> None:
+        """Run the deferred DeltaNet handoff graph (Qwen3_5MoeModel.deferred_dn_handoff) over the staged states: every
+        rank runs it at the same step (the same scheduler output), before the step that reads the TP128 caches. The
+        warmup call compiles it, so it runs outside model_forward_context's fail_on_recompile stance (as the prefill and
+        decode warmups do); serving calls then reuse the graph inside it."""
+        mgr = self._deltanet_state_mgr
+        slots = mgr.dn_stage.flush_slots(lambda r: mgr._req_slot.get(r))
+        t = torch.tensor(slots, dtype=torch.int32, device=self.device)
+        if warmup:
+            self._dn_handoff_fn(t, self.rank_tensor)
+            return
+        with model_forward_context(self.vllm_config):
+            self._dn_handoff_fn(t, self.rank_tensor)
+
+    def warmup_dn_handoff(self) -> None:
+        """Compile and run the deferred handoff graph once (every staged row empty: all writes go to the scratch slot)."""
+        mgr = getattr(self, "_deltanet_state_mgr", None)
+        if mgr is None or getattr(mgr, "dn_stage", None) is None or getattr(self, "_dn_handoff_fn", None) is None:
+            return
+        mgr.dn_stage.pending = [[] for _ in range(mgr.dn_stage.G)]
+        self._dn_flush_deferred_handoff(warmup=True)
+        logger.info("Deferred DeltaNet handoff graph warmed up (%d rows per row group)", mgr.dn_stage.S)
 
     def warmup_prefill(
         self, bucket_size: int, kv_segment_size: int, num_reqs: int = 1

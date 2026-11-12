@@ -110,7 +110,9 @@ class DeltaNetStateCacheManager:
         self._free_slots: list[int] = list(range(num_slots - 1))
 
     def bind(self, model) -> None:
-        """Attach each layer's (conv_state, recurrent_state) cache to the linear_attn module."""
+        """Attach each layer's (conv_state, recurrent_state) cache to the linear_attn module. With
+        VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF also allocate the row-group stage buffers
+        (alloc_dn_stage) and the host bookkeeping (self.dn_stage)."""
         for i, layer in enumerate(model.model.layers):
             la = getattr(layer, "linear_attn", None)
             if la is None:
@@ -118,6 +120,11 @@ class DeltaNetStateCacheManager:
             name = f"layers.{i}.linear_attn"
             la.conv_state_cache = self.conv_states[name]
             la.recurrent_state_cache = self.recurrent_states[name]
+        self.dn_stage = None
+        if dn_defer_handoff_on():
+            G, S = alloc_dn_stage(model, self.num_slots, self.device)
+            if G:
+                self.dn_stage = DeferredDNHandoffStage(G, S, pad_slot=self.num_slots - 1)
 
     def reset_slots(self, slots: torch.Tensor) -> None:
         """Zero the state at the given slot indices (called for fresh sequences at prefill)."""
@@ -149,3 +156,105 @@ class DeltaNetStateCacheManager:
             bisect.insort(self._free_slots, s)
 
 
+def dn_defer_handoff_on() -> bool:
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF, which is off under DN_PRIOR_STATE (the per-group
+    chunked fill: a sequence's row-group state carries across its chunks, so each chunk keeps today's per-layer handoff)."""
+    from vllm_neuron import envs
+
+    return bool(envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF
+                and envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN
+                and not envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE)
+
+
+def alloc_dn_stage(model, num_slots: int, device) -> tuple[int, int]:
+    """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: per DeltaNet layer with a row-group mixer, the stage
+    buffers its prefill writes (Qwen3_5MoeDecoderLayer._dn_row_group_stage) and the handoff graph reads
+    (Qwen3_5MoeModel.deferred_dn_handoff): dn_stage_rec [S + 1, v heads per rank, Dk, Dv] fp32 (HF layout) and dn_stage_conv
+    [S + 1, conv channels per rank, K - 1] (the conv cache dtype), S = the real slots per row group, the last row scratch.
+    ~4.3 MB per layer per rank at S = 32 (Qwen3.5-397B, TP32 row groups). Returns (row groups G, S), or (0, 0) when the
+    model has no row-group mixer."""
+    G = S = 0
+    for layer in model.model.layers:
+        rg = getattr(layer, "linear_attn_rg", None)
+        if rg is None:
+            continue
+        G = layer.tp_group.world_size // rg.world_size
+        S = -(-(num_slots - 1) // G)
+        conv_dtype = layer.linear_attn.conv_state_cache.dtype
+        rg.dn_stage_rec = torch.zeros(S + 1, rg.num_v_heads_per_rank, rg.head_k_dim, rg.head_v_dim, dtype=torch.float32,
+                                      device=device)
+        rg.dn_stage_conv = torch.zeros(S + 1, rg.conv_dim_per_rank, rg.conv_kernel_size - 1, dtype=conv_dtype, device=device)
+    return G, S
+
+
+class DeferredDNHandoffStage:
+    """Host bookkeeping of VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF. A row-group prefill step's n
+    sequences (step order; row group g's are [g n / G, (g + 1) n / G)) take the next free stage rows of their group
+    (assign: the dn_stage_idx the step passes to the model); before the first step that reads the caches (a decode step, or
+    any step that is not a row-group prefill), or when a group's S rows would overflow, the runner runs the handoff graph
+    with flush_slots(). A staged request that no longer holds its slot when the flush runs (finished after its first
+    token, its slot released and maybe reused) goes to the scratch slot, so its stale state can't land on a reused slot.
+    assign is idempotent for a step whose requests are all staged already (async scheduling can prepare one step twice:
+    PerfPrime vllm-neuron-async-reprep-runs-prepare-twice)."""
+
+    def __init__(self, groups: int, per_group: int, pad_slot: int):
+        self.G, self.S, self.pad = groups, per_group, pad_slot
+        self.pending: list[list[tuple[str, int]]] = [[] for _ in range(groups)]
+
+    def has_pending(self) -> bool:
+        return any(self.pending)
+
+    def _rows_of(self, req_ids) -> list[int] | None:
+        """The stage rows of a step already staged with exactly these requests in step order (a re-prep), else None."""
+        n = len(req_ids)
+        if n == 0 or n % self.G:
+            return None
+        bg = n // self.G
+        out = []
+        for g in range(self.G):
+            rows = {r: i for i, (r, _) in enumerate(self.pending[g])}
+            for i in range(g * bg, (g + 1) * bg):
+                if req_ids[i] not in rows:
+                    return None
+                out.append(rows[req_ids[i]])
+        return out
+
+    def needs_flush_for(self, num_seqs: int, req_ids=None) -> bool:
+        """True if a row-group step of num_seqs sequences would overflow a group's stage rows (False for a re-prep of a
+        step whose requests are staged already)."""
+        if req_ids is not None and self._rows_of(req_ids) is not None:
+            return False
+        bg = num_seqs // self.G
+        return any(len(p) + bg > self.S for p in self.pending)
+
+    def assign(self, req_ids, slots) -> list[int]:
+        """The stage row of each of the step's n sequences, step order (the caller flushes first if needs_flush_for)."""
+        n = len(req_ids)
+        again = self._rows_of(req_ids)
+        if again is not None:
+            for g in range(self.G):
+                bg = n // self.G
+                for i, r in zip(range(g * bg, (g + 1) * bg), again[g * bg:(g + 1) * bg]):
+                    assert self.pending[g][r] == (req_ids[i], int(slots[i])), "re-prep with different slots"
+            return again
+        assert n % self.G == 0 and len(slots) >= n and not self.needs_flush_for(n)
+        staged = {r for p in self.pending for r, _ in p}
+        assert not staged.intersection(req_ids[:n]), "a request staged twice"
+        bg = n // self.G
+        out = []
+        for g in range(self.G):
+            p = self.pending[g]
+            for i in range(g * bg, (g + 1) * bg):
+                out.append(len(p))
+                p.append((req_ids[i], int(slots[i])))
+        return out
+
+    def flush_slots(self, live_slot) -> list[int]:
+        """[G * S] state slots for the handoff graph (group g's at [g S, (g + 1) S), stage order); a staged request whose
+        live_slot(req_id) is no longer its staged slot, and every unused row, get the scratch slot. Clears the stage."""
+        out = []
+        for p in self.pending:
+            row = [s if live_slot(r) == s else self.pad for r, s in p]
+            out += row + [self.pad] * (self.S - len(row))
+        self.pending = [[] for _ in range(self.G)]
+        return out
