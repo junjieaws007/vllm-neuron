@@ -170,16 +170,21 @@ def alloc_dn_stage(model, num_slots: int, device) -> tuple[int, int]:
     """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: per DeltaNet layer with a row-group mixer, the stage
     buffers its prefill writes (Qwen3_5MoeDecoderLayer._dn_row_group_stage) and the handoff graph reads
     (Qwen3_5MoeModel.deferred_dn_handoff): dn_stage_rec [S + 1, v heads per rank, Dk, Dv] fp32 (HF layout) and dn_stage_conv
-    [S + 1, conv channels per rank, K - 1] (the conv cache dtype), S = the real slots per row group, the last row scratch.
-    ~4.3 MB per layer per rank at S = 32 (Qwen3.5-397B, TP32 row groups). Returns (row groups G, S), or (0, 0) when the
-    model has no row-group mixer."""
+    [S + 1, conv channels per rank, K - 1] (the conv cache dtype), S = the real slots per row group (or
+    PREFILL_ROW_GROUPS_DN_DEFER_ROWS if smaller), the last row scratch. ~4.3 MB per layer per rank at S = 32
+    (Qwen3.5-397B, TP32 row groups). Returns (row groups G, S), or (0, 0) when the model has no row-group mixer."""
+    from vllm_neuron import envs
+
     G = S = 0
+    rows = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_ROWS
     for layer in model.model.layers:
         rg = getattr(layer, "linear_attn_rg", None)
         if rg is None:
             continue
         G = layer.tp_group.world_size // rg.world_size
         S = -(-(num_slots - 1) // G)
+        if rows > 0:
+            S = min(S, rows)
         conv_dtype = layer.linear_attn.conv_state_cache.dtype
         rg.dn_stage_rec = torch.zeros(S + 1, rg.num_v_heads_per_rank, rg.head_k_dim, rg.head_v_dim, dtype=torch.float32,
                                       device=device)
@@ -203,6 +208,10 @@ class DeferredDNHandoffStage:
 
     def has_pending(self) -> bool:
         return any(self.pending)
+
+    def fits(self, num_seqs: int) -> bool:
+        """Whether a row-group step of num_seqs sequences can be staged (else it keeps the in-prefill handoff)."""
+        return num_seqs > 0 and num_seqs % self.G == 0 and num_seqs // self.G <= self.S
 
     def _rows_of(self, req_ids) -> list[int] | None:
         """The stage rows of a step already staged with exactly these requests in step order (a re-prep), else None."""

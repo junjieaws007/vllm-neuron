@@ -2944,9 +2944,11 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
         if (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF and not is_decode
                 and getattr(self, "linear_attn_rg", None) is not None and attn_metadata is not None):
             _m = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn")
-            if _m is not None and ("dn_stage_idx" in _m) != bool(rg_dn):
-                # the runner stages exactly the row-group steps (dn_row_group_prefill_step); a mismatch would lose states
-                raise RuntimeError(f"DEFER_HANDOFF: runner row-group decision {'dn_stage_idx' in _m} != model {bool(rg_dn)} "
+            if _m is not None and "dn_stage_idx" in _m and not rg_dn:
+                # the runner stages only row-group steps (dn_row_group_prefill_step): stage rows on another step would
+                # hand stale stage rows off to live slots. A row-group step without stage rows (more sequences per group
+                # than the stage holds) keeps the in-prefill handoff.
+                raise RuntimeError(f"DEFER_HANDOFF: the runner staged a step the model runs without row groups "
                                    f"(layer {self.layer_idx})")
         # PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: the MoE starts the row-group state handoff after its all-gather
         after_ag = [] if rg_dn and envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG else None
@@ -3044,7 +3046,9 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
             g = rank.reshape(-1)[:1].to(torch.int64) // rg.world_size
             mask = _row_group_rows(mask, g, G)
         out, rec, conv = rg(x, is_decode=False, attention_mask=mask, state_slots=None, num_prefill_seqs=n, return_states=True)
-        if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF:
+        meta = attn_metadata.get(f"layers.{self.layer_idx}.linear_attn") if attn_metadata is not None else None
+        staged = meta is not None and "dn_stage_idx" in meta  # the runner stages only with DEFER_HANDOFF
+        if envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF and staged:
             self._dn_row_group_stage(attn_metadata, rec, conv, rank)
         elif after_ag is None:
             self._dn_row_group_handoff(attn_metadata, rec, conv, rank)

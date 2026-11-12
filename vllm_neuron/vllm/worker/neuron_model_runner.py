@@ -5838,14 +5838,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if stage is not None:  # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF
                 first_kv = next(iter(attn_metadata.values()), None)
                 rows = first_kv["slot_mapping"].shape[0] if first_kv is not None else 0
-                if not is_decode and self._dn_row_group_step(rows, prefill_num_seqs):
+                if not is_decode and stage.fits(prefill_num_seqs) and self._dn_row_group_step(rows, prefill_num_seqs):
                     step_reqs = list(req_ids[:prefill_num_seqs])
                     if stage.needs_flush_for(prefill_num_seqs, step_reqs):  # False for a re-prep of a staged step
                         self._dn_flush_deferred_handoff()
                     idx = stage.assign(step_reqs, slot_list[:prefill_num_seqs])
                     dn_meta["dn_stage_idx"] = torch.tensor(idx, dtype=torch.int32, device=self.device)
                 elif stage.has_pending():
-                    # this step reads (or writes) the TP128 caches: hand the staged states off first
+                    # this step reads (or writes) the TP128 caches (a decode step, or a row-group step too large for the
+                    # stage, which keeps the in-prefill handoff): hand the staged states off first
                     self._dn_flush_deferred_handoff()
             for dn_layer in mgr.spec.layers:
                 attn_metadata[dn_layer.name] = dict(dn_meta)
@@ -6094,7 +6095,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             if envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE and is_prefill:  # runtime: per-request 0 / 1
                 dn_meta["state_has_prior"] = torch.zeros(num_reqs, dtype=torch.float32, device=device)
             stage = getattr(mgr, "dn_stage", None)
-            if stage is not None and is_prefill and self._dn_row_group_step(num_tokens, num_reqs):
+            if (stage is not None and is_prefill and stage.fits(num_reqs)
+                    and self._dn_row_group_step(num_tokens, num_reqs)):
                 # runtime: the stage rows (values irrelevant; in range, so the warmup's writes stay in the stage)
                 dn_meta["dn_stage_idx"] = (torch.arange(num_reqs, dtype=torch.int32, device=device)
                                            % max(1, num_reqs // stage.G))

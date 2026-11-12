@@ -122,6 +122,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS: int = 0
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_ROWS: int = 0
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
@@ -783,6 +784,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # set (all 45 layers: ~600 MB at 128 sequences, which failed to load on trn2). The caches get the same bytes.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS", "0")
+    ),
+    # With PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: stage rows per row group (0, the default: every state slot, ceil(slots
+    # / 4); larger values are capped there). Fewer rows hold less HBM (~4.3 MB per DeltaNet layer per rank at 32 rows,
+    # 194 MB for 45 layers, which did not fit next to trn2's 60L b128 x ~1.5k KV), at the cost of a handoff whenever a
+    # group's rows fill up mid-prefill. A row-group step with more sequences per group than this keeps the in-prefill
+    # handoff.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_ROWS": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_ROWS", "0")
     ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS", "8192")

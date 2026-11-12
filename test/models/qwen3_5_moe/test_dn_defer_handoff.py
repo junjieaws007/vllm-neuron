@@ -71,8 +71,10 @@ def _run_ranks(fn):
 sim = None
 
 
-@pytest.mark.parametrize("state_vk, chunks", [(False, 0), (True, 0), (True, 1), (False, 2)])
-def test_deferred_handoff_matches_per_layer_handoff(state_vk, chunks, monkeypatch):
+# per_group 4: both steps staged, one flush; per_group 2 (DEFER_ROWS): a flush before step 1 (a group's rows are full)
+@pytest.mark.parametrize("state_vk, chunks, per_group", [(False, 0, 4), (True, 0, 4), (True, 1, 4), (False, 2, 4),
+                                                         (True, 0, 2), (False, 2, 2)])
+def test_deferred_handoff_matches_per_layer_handoff(state_vk, chunks, per_group, monkeypatch):
     global sim
     g_ = torch.Generator().manual_seed(5)
     B = 8                      # sequences per prefill step (2 per row group)
@@ -99,19 +101,24 @@ def test_deferred_handoff_matches_per_layer_handoff(state_vk, chunks, monkeypatc
 
     _run_ranks(ref_rank)
 
-    # deferred: stage both steps, then one flush (step 0's requests on reused slots finished before the flush)
-    stage = DeferredDNHandoffStage(G, per_group=4, pad_slot=PAD)
+    # deferred: stage both steps and flush once (step 0's requests on reused slots finished before the flush), or with
+    # 2 rows per group flush before step 1 (step 0's requests all live then), as the runner does (needs_flush_for)
+    stage = DeferredDNHandoffStage(G, per_group=per_group, pad_slot=PAD)
     live = {}
     idx_by_step = []
+    flush_after = {}  # step -> the flush's slots, run after staging that step
     for t, slots in enumerate(steps):
-        assert not stage.needs_flush_for(B)
+        assert stage.fits(B)
+        if stage.needs_flush_for(B, req[t]):
+            flush_after[t - 1] = torch.tensor(stage.flush_slots(lambda r: live.get(r)), dtype=torch.int32)
         idx_by_step.append(torch.tensor(stage.assign(req[t], slots.tolist()), dtype=torch.int32))
         for b in range(B):
             live[req[t][b]] = int(slots[b])
+    assert len(flush_after) == {4: 0, 2: 1}[per_group]
     for b in range(B):  # step 0's requests on the reused slots finished (their slot now belongs to step 1's request)
         if int(steps[0][b]) in reused:
             live[req[0][b]] = None
-    flush = torch.tensor(stage.flush_slots(lambda r: live.get(r)), dtype=torch.int32)
+    flush_after[len(steps) - 1] = torch.tensor(stage.flush_slots(lambda r: live.get(r)), dtype=torch.int32)
     assert not stage.has_pending()
 
     sim = _SimA2A()
@@ -127,8 +134,9 @@ def test_deferred_handoff_matches_per_layer_handoff(state_vk, chunks, monkeypatc
         layers = []
         for layer in range(L):
             rg = types.SimpleNamespace(world_size=GS, tp_group=types.SimpleNamespace(world_size=GS),
-                                       dn_stage_rec=torch.zeros(5, 2, DK, DV),
-                                       dn_stage_conv=torch.zeros(5, 2 * DK + 2 * DV, KC, dtype=torch.bfloat16))
+                                       dn_stage_rec=torch.zeros(per_group + 1, 2, DK, DV),
+                                       dn_stage_conv=torch.zeros(per_group + 1, 2 * DK + 2 * DV, KC,
+                                                                 dtype=torch.bfloat16))
             layers.append(types.SimpleNamespace(linear_attn_rg=rg, linear_attn=got[r][layer], layer_idx=layer,
                                                 tp_group=types.SimpleNamespace(world_size=WORLD)))
         g = r // GS
@@ -138,12 +146,14 @@ def test_deferred_handoff_matches_per_layer_handoff(state_vk, chunks, monkeypatc
             meta = {f"layers.{layer}.linear_attn": {"dn_stage_idx": idx_by_step[t]} for layer in range(L)}
             for layer in range(L):
                 model_bf16.Qwen3_5MoeDecoderLayer._dn_row_group_stage(layers[layer], meta, fs[layer], cs[layer], rank)
-        model_bf16.Qwen3_5MoeModel.deferred_dn_handoff(types.SimpleNamespace(layers=layers), flush, rank)
+            if t in flush_after:
+                model_bf16.Qwen3_5MoeModel.deferred_dn_handoff(types.SimpleNamespace(layers=layers), flush_after[t], rank)
         n_a2a[r] = sim.local.step + 1
 
     n_a2a = {}
     _run_ranks(defer_rank)
-    assert set(n_a2a.values()) == {2 * {0: L, 1: 1, 2: 2}[chunks]}  # two all_to_alls per exchange (one piece each)
+    # two all_to_alls per exchange (one piece each), per flush
+    assert set(n_a2a.values()) == {2 * {0: L, 1: 1, 2: 2}[chunks] * len(flush_after)}
 
     finished = {int(s) for s in steps[0] if int(s) in reused}
     for r in range(WORLD):
@@ -159,6 +169,7 @@ def test_deferred_handoff_matches_per_layer_handoff(state_vk, chunks, monkeypatc
 def test_stage_bookkeeping():
     st = DeferredDNHandoffStage(groups=4, per_group=4, pad_slot=99)
     assert not st.has_pending() and not st.needs_flush_for(8)
+    assert st.fits(16) and st.fits(4) and not st.fits(20) and not st.fits(6) and not st.fits(0)
     idx = st.assign([f"r{i}" for i in range(8)], list(range(8)))
     assert idx == [0, 1, 0, 1, 0, 1, 0, 1]  # group-major: 2 per group
     idx = st.assign([f"q{i}" for i in range(8)], list(range(10, 18)))
@@ -200,3 +211,21 @@ def test_stage_reprep_is_idempotent():
     assert sum(len(p) for p in st.pending) == 8
     with pytest.raises(AssertionError):
         st.assign(reqs[:4] + [f"n{i}" for i in range(4)], slots)
+
+
+@pytest.mark.parametrize("rows, want", [(None, 32), ("0", 32), ("8", 8), ("100", 32)])
+def test_stage_rows_flag(monkeypatch, rows, want):
+    """PREFILL_ROW_GROUPS_DN_DEFER_ROWS caps the stage rows per row group (default: every slot, ceil(128 / 4))."""
+    from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import alloc_dn_stage
+
+    if rows is None:
+        monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_ROWS", rows)
+    rg = types.SimpleNamespace(world_size=GS, num_v_heads_per_rank=2, head_k_dim=DK, head_v_dim=DV,
+                               conv_dim_per_rank=2 * DK + 2 * DV, conv_kernel_size=KC + 1)
+    la = types.SimpleNamespace(conv_state_cache=torch.zeros(1, dtype=torch.bfloat16))
+    layer = types.SimpleNamespace(linear_attn_rg=rg, linear_attn=la, tp_group=types.SimpleNamespace(world_size=WORLD))
+    model = types.SimpleNamespace(model=types.SimpleNamespace(layers=[layer, types.SimpleNamespace()]))
+    assert alloc_dn_stage(model, 129, "cpu") == (G, want)
+    assert rg.dn_stage_rec.shape == (want + 1, 2, DK, DV) and rg.dn_stage_conv.shape == (want + 1, 2 * DK + 2 * DV, KC)
