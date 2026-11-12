@@ -4033,6 +4033,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             delattr(self.model, attr)
             self.model.register_buffer(attr, loaded, persistent=False)
         self.model.gk_stacks_loaded = bool(gk_specs)
+        if gk_specs and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS):
+            self.share_layer_params_with_gk_stacks()
 
     # Decode giga-kernel stacks (step D): key -> (layer type, or None for every layer; parameter path in the layer[;
     # stack dtype, default the parameter's]). The decode layer kernels read stacks[i]; the per-layer parameters stay for
@@ -4061,6 +4063,37 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         "at_qn": ("full_attention", "self_attn.q_layernorm.weight"),
         "at_kn": ("full_attention", "self_attn.k_layernorm.weight"),
     }
+
+    def share_layer_params_with_gk_stacks(self) -> int:
+        """VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS (unset: on for the bf16 checkpoint): the per-layer
+        parameters that prefill reads become views of the decode GK stacks (layer i = stack[i], the same storage) and
+        the per-layer copies are freed, for every loaded stack (gk_stack_keys(); on the bf16 checkpoint the non-expert
+        weights: norms, router, shared expert, DeltaNet and attention projections). A stack is loaded by its parameter's
+        own weight loader on the same checkpoint slices, so the values do not change. A stack held in another dtype or
+        shape than its parameter (dn_w_out: a bf16 stack of the fp32 parameter) stays a copy. Returns the bytes freed
+        per rank."""
+        freed, kept = 0, []
+        for key in self.gk_stack_keys():
+            stack = getattr(self.model, f"gk_{key}", None)
+            if stack is None:
+                continue
+            ltype, path, *_ = self.GK_STACKS[key]
+            idx = [i for i, layer in enumerate(self.model.layers) if ltype is None or layer.layer_type == ltype]
+            assert stack.shape[0] == len(idx), f"GK stack {key}: {stack.shape[0]} layers, expected {len(idx)}"
+            mod_path, name = path.rsplit(".", 1)
+            mods = [self.model.layers[i].get_submodule(mod_path) for i in idx]
+            olds = [getattr(mod, name) for mod in mods]
+            if any(old.shape != stack.shape[1:] or old.dtype != stack.dtype for old in olds):
+                kept.append(key)
+                continue
+            for j, (mod, old) in enumerate(zip(mods, olds)):
+                view = stack[j]
+                if old.data_ptr() != view.data_ptr():
+                    freed += old.numel() * old.element_size()
+                setattr(mod, name, nn.Parameter(view, requires_grad=False))
+        logger.info("LAYER_PARAMS_SHARE_GK_STACKS: per-layer parameters are views of the GK stacks (%.3f GiB per rank "
+                    "freed; kept as copies: %s)", freed / 2 ** 30, ", ".join(kept) or "none")
+        return freed
 
     def _use_gk_stacks(self) -> bool:
         # VLLM_NEURON_BACKEND_QWEN35_GK_STACKS: load the GK stacks and feed the decode layer kernels from them. Needs

@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS: int = 8192
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
@@ -757,6 +758,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # writes stay in the same layer and get the same bytes. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG")) is True
+    ),
+    # With the GK stacks (VLLM_NEURON_BACKEND_QWEN35_GK_STACKS and the layer kernels): after the load, the per-layer
+    # parameters that prefill reads become views of the decode GK stacks for every stacked key with the same shape and
+    # dtype (on bf16 the non-expert weights; the routed experts are not stacked there), so each rank holds one copy:
+    # -0.53 GiB per core on trn2 at 60L. Same bytes, so tokens do not change. Unset: on for the bf16 checkpoint.
+    "VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS": lambda: maybe_convert_bool(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS")
     ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS", "8192")
