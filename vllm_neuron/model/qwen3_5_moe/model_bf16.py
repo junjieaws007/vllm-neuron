@@ -3626,10 +3626,11 @@ class Qwen3_5MoeModel(nn.Module):
     def deferred_dn_handoff(self, slots: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
         """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: the handoff of every staged row-group prefill
         state (the layers' dn_stage_rec / dn_stage_conv rows 0..S-1, written by _dn_row_group_stage) into the TP128 decode
-        caches, one dn_state_handoff per DeltaNet layer (the same pack / exchange / unpack as the in-prefill handoff, so the
-        caches get the same bytes). Its own small graph, run by the runner before the first step that reads the
-        caches. slots [G * S] int32: group g's staged sequences' state slots at [g S, (g + 1) S) in stage order, the
-        runner's scratch slot for unused rows. Returns a [1] tensor (the graph's output; the work is the cache writes)."""
+        caches: dn_state_handoff over consecutive DeltaNet layers, in PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS exchanges (default
+        one per layer). The same pack / exchange / unpack as the in-prefill handoff, so the caches get the same bytes. Its
+        own small graph, run by the runner before the first step that reads the caches. slots [G * S] int32: group g's
+        staged sequences' state slots at [g S, (g + 1) S) in stage order, the runner's scratch slot for unused rows.
+        Returns a [1] tensor (the graph's output; the work is the cache writes)."""
         from .dn_state_handoff import dn_state_handoff, make_ag_a2a
 
         dn = [layer for layer in self.layers if getattr(layer, "linear_attn_rg", None) is not None]
@@ -3638,13 +3639,22 @@ class Qwen3_5MoeModel(nn.Module):
         a2a = None
         if envs.VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG and S <= DN_HANDOFF_AG_MAX_BG:
             a2a = make_ag_a2a(rg.tp_group, dn[0].tp_group, rank)
-        # One dn_state_handoff per layer (the in-prefill handoff's shape): the graph's live set stays one layer's buffers. All
-        # 45 layers in one exchange held ~600 MB of intermediates at 60L b128S (stage stack + packed send + received) and
-        # its NEFF failed to load on trn2 (a second 512 MB shared-scratchpad page: Allocation Failure); the same bytes land.
-        for layer in dn:
-            st = layer.linear_attn_rg
-            dn_state_handoff(final_states=st.dn_stage_rec[:S].unsqueeze(0), conv_states=st.dn_stage_conv[:S].unsqueeze(0),
-                             state_slots=slots, targets=[layer.linear_attn], group_size=rg.world_size, a2a=a2a)
+        # One exchange per layer by default (the in-prefill handoff's shape): the graph's live set stays one layer's
+        # buffers. All 45 layers in one exchange held ~600 MB of intermediates at 60L b128S (stage stack + packed send +
+        # received) and its NEFF failed to load on trn2 (a second 512 MB shared-scratchpad page: Allocation Failure).
+        n = len(dn)
+        k = envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS
+        k = n if k <= 0 else min(k, n)
+        for c in range(k):
+            chunk = dn[c * n // k:(c + 1) * n // k]
+            if len(chunk) == 1:
+                st = chunk[0].linear_attn_rg
+                rec, conv = st.dn_stage_rec[:S].unsqueeze(0), st.dn_stage_conv[:S].unsqueeze(0)
+            else:
+                rec = torch.stack([layer.linear_attn_rg.dn_stage_rec[:S] for layer in chunk])
+                conv = torch.stack([layer.linear_attn_rg.dn_stage_conv[:S] for layer in chunk])
+            dn_state_handoff(final_states=rec, conv_states=conv, state_slots=slots,
+                             targets=[layer.linear_attn for layer in chunk], group_size=rg.world_size, a2a=a2a)
         return slots.reshape(-1)[:1]
 
 

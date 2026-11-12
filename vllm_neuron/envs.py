@@ -121,6 +121,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS: int = 0
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_MIN_TPAD: int = 2048
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ATTN_D256_KERNEL: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_ATTN_KVDP: bool | None = None
@@ -770,11 +771,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With PREFILL_ROW_GROUPS_DN: the row-group prefill writes each DeltaNet layer's TP32 final states into per-layer stage
     # buffers (linear_attn_rg.dn_stage_rec / dn_stage_conv, at the sequence's group-local stage index, dn_stage_idx in the
     # DeltaNet metadata) instead of handing them off in the prefill graph; the runner runs one separate handoff graph
-    # (Qwen3_5MoeModel.deferred_dn_handoff: all 45 layers in one batched exchange, the same bytes as the per-layer handoff)
-    # before the first step that is not a row-group prefill. Moves the exchange off the prefill step (TTFT) into the first
-    # decode step. +~190 MiB per rank of stage buffers at 128 sequences. Off by default.
+    # (Qwen3_5MoeModel.deferred_dn_handoff: the in-prefill handoff's pack / exchange / unpack, the same bytes) before the
+    # first step that is not a row-group prefill. Moves the exchange off the prefill step (TTFT) into the first decode
+    # step. +~190 MiB per rank of stage buffers at 128 sequences. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF")) is True
+    ),
+    # With PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: the deferred handoff runs the DeltaNet layers in this many exchanges of
+    # consecutive layers (sizes differ by at most one; 1 = all layers in one exchange). 0 (default) or at least the
+    # number of DeltaNet layers: one exchange per layer. Fewer exchanges mean fewer, larger all_to_alls and a larger live
+    # set (all 45 layers: ~600 MB at 128 sequences, which failed to load on trn2). The caches get the same bytes.
+    "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS": lambda: int(
+        os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS", "0")
     ),
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS": lambda: int(
         os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS", "8192")

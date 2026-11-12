@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF (CPU): the row-group prefill stages its TP32 final
 states (Qwen3_5MoeDecoderLayer._dn_row_group_stage, at the runner's stage rows) and one deferred handoff
-(Qwen3_5MoeModel.deferred_dn_handoff, all layers in one dn_state_handoff) writes the TP128 decode caches. Over two
+(Qwen3_5MoeModel.deferred_dn_handoff, PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS exchanges of consecutive layers) writes the TP128
+decode caches. Over two
 prefill steps on 128 simulated ranks (one thread per rank, test_dn_state_handoff's simulated all_to_all):
-  - the decode caches equal, bit for bit, those of today's handoff (per step and layer, inside the prefill), both layouts;
+  - the decode caches equal, bit for bit, those of today's handoff (per step and layer, inside the prefill), both layouts,
+    with one exchange per layer, one for all layers, and uneven chunks;
   - unused stage rows and a request that released its slot before the flush write only the scratch slot;
   - DeferredDNHandoffStage assigns group-major stage rows, asks for a flush before an overflow, and clears on a flush;
   - dn_row_group_prefill_step is the model's row-group decision.
@@ -69,8 +71,8 @@ def _run_ranks(fn):
 sim = None
 
 
-@pytest.mark.parametrize("state_vk", [False, True])
-def test_deferred_handoff_matches_per_layer_handoff(state_vk, monkeypatch):
+@pytest.mark.parametrize("state_vk, chunks", [(False, 0), (True, 0), (True, 1), (False, 2)])
+def test_deferred_handoff_matches_per_layer_handoff(state_vk, chunks, monkeypatch):
     global sim
     g_ = torch.Generator().manual_seed(5)
     B = 8                      # sequences per prefill step (2 per row group)
@@ -115,6 +117,8 @@ def test_deferred_handoff_matches_per_layer_handoff(state_vk, monkeypatch):
     sim = _SimA2A()
     monkeypatch.setattr(hd, "_a2a_nki", sim)
     monkeypatch.delenv("VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG", raising=False)
+    # 0: one exchange per layer; 1: all L layers in one; 2: layers [0] and [1, 2]
+    monkeypatch.setenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS", str(chunks))
     got = {r: _caches(state_vk) for r in range(WORLD)}
 
     def defer_rank(r):
@@ -135,8 +139,11 @@ def test_deferred_handoff_matches_per_layer_handoff(state_vk, monkeypatch):
             for layer in range(L):
                 model_bf16.Qwen3_5MoeDecoderLayer._dn_row_group_stage(layers[layer], meta, fs[layer], cs[layer], rank)
         model_bf16.Qwen3_5MoeModel.deferred_dn_handoff(types.SimpleNamespace(layers=layers), flush, rank)
+        n_a2a[r] = sim.local.step + 1
 
+    n_a2a = {}
     _run_ranks(defer_rank)
+    assert set(n_a2a.values()) == {2 * {0: L, 1: 1, 2: 2}[chunks]}  # two all_to_alls per exchange (one piece each)
 
     finished = {int(s) for s in steps[0] if int(s) in reused}
     for r in range(WORLD):
