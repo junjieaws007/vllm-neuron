@@ -1913,13 +1913,17 @@ class NeuronWorker(WorkerBase):
     @in_lane_grad_mode
     def compile_or_warm_up_model(self) -> CompilationTimes:
         """Compile and warm up the model (``_compile_or_warm_up_model``), then make
-        the CPU KV offloading host tier resident.
+        the CPU KV offloading host tier resident. The worker GC policy (``worker_gc``,
+        off by default) runs after the warm-up.
 
         The tier takes no host memory until then, in both copy modes. So the
         compile's peak host memory and the tier are never needed at once. A host
         that cannot back the tier fails here, before the engine serves.
         """
+        from vllm_neuron.vllm.worker import worker_gc
+
         compilation_times = self._compile_or_warm_up_model()
+        worker_gc.get(getattr(self, "rank", 0)).after_warmup()
         if has_kv_transfer_group():
             from vllm_neuron.vllm.kv_connector.neuron_offloading_connector import (
                 populate_host_tiers,
@@ -3390,8 +3394,22 @@ class NeuronWorker(WorkerBase):
 
         logger.debug("Executing model on NeuronWorker")
         output = self.model_runner.execute_model(scheduler_output)
-
+        # After the step is submitted: a synchronized collection overlaps its device work (`worker_gc`).
+        gc_policy = self._worker_gc
+        if gc_policy is not None:
+            gc_policy.on_step()
         return output
+
+    @property
+    def _worker_gc(self):
+        """This worker's `worker_gc.WorkerGc` when a GC policy or its log is on, else None (built once)."""
+        policy = self.__dict__.get("_worker_gc_obj", False)
+        if policy is False:
+            from vllm_neuron.vllm.worker import worker_gc
+
+            policy = worker_gc.get(getattr(self, "rank", 0))
+            policy = self.__dict__["_worker_gc_obj"] = policy if policy.active else None
+        return policy
 
     def _make_torch_profiler(self, on_trace_ready=None) -> WorkerProfiler:
         """Build the CPU-side torch profiler for this worker.
