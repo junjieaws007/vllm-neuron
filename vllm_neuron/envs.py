@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_DN_HANDOFF_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS: int = 8192
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK: bool = False
     VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS: int = 0
@@ -762,6 +763,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # writes stay in the same layer and get the same bytes. Off by default.
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG")) is True
+    ),
+    # The GDN prefill kernel (the torch-prologue path, chunk_gated_delta_rule_nki) with several short sequences per chunk: for
+    # sequences of at most half a chunk (b128S's 32- and 64-token buckets) from zero states, the (batch, head) chains are packed
+    # C / S to a chunk (S = the sequence length rounded up to a power of two, >= 16) with block-diagonal masks, instead of
+    # each padded to a whole chunk (75% padding at T 32). Each segment's math and fp32 order are unchanged; from a zero state
+    # the kernel skips w, P, G and the scan. 1-core trn3: 64 one-chunk chains 759 us vs the same rows as 16 full chunks
+    # 198 us. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK")) is True
     ),
     # With the GK stacks (VLLM_NEURON_BACKEND_QWEN35_GK_STACKS and the layer kernels): after the load, the per-layer
     # parameters that prefill reads become views of the decode GK stacks for every stacked key with the same shape and

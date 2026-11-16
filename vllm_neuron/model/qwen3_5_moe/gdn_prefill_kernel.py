@@ -155,7 +155,8 @@ def _interleave(bodies, width):
 @nki.jit
 def gdn_prefill_kernel(
     q_h, k_h, kb_h, vb_h, g_h, eye, tril_incl, strict_lower, eye_d, inv_bd8, inv_bd32, inv_r8T, inv_r32T, s0_h=None,
-    H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1, interleave=1, state_vk=False, copy_engine="vector", psum_direct=False,
+    seg_sel=None, H=1, N=1, C=1, D=1, Dv=1, inv_ndb=3, gbatch=1, interleave=1, state_vk=False, copy_engine="vector",
+    psum_direct=False, pack=1,
 ):
     """Per-chunk GDN math + cross-chunk scan for H heads x N chunks. Compile-time ints: H, N, C (128), D, Dv (<= 128),
     inv_ndb = 3 (doubling steps of the stable inverse's 8 x 8 blocks). inv_bd8, inv_bd32 [C, C], inv_r8T, inv_r32T
@@ -168,7 +169,16 @@ def gdn_prefill_kernel(
     either way; gdn_copy_engine() picks Scalar).
     psum_direct: the Vector / Scalar consumers right after 9 of the matmuls read the result from PSUM instead of a PSUM -> SBUF
     copy (bit-identical; gdn_psum_direct() picks it on trn3). 1-core trn3 (H 4 x N 16 / H 64 x N 1), Vector copies ~708 / ~748 us,
-    Scalar ~668 / ~697, psum_direct ~684 / ~724, both ~648 / ~683."""
+    Scalar ~668 / ~697, psum_direct ~684 / ~724, both ~648 / ~683.
+    pack (VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK, gdn_prefill_inputs(pack=True)): every chunk holds `pack` independent
+    sequences of C / pack tokens each (segment s = rows s C / pack ..), each starting from a zero state, instead of one
+    sequence padded to C (b128S: 32-token sequences, 75% of every chunk was padding). The host passes block-diagonal
+    tril_incl / strict_lower (one block per segment; gdn_prefill_consts(seg=)) and seg_sel [pack, C] (seg_sel[s, c] = 1 iff
+    row c is in segment s). Then decay, M, the inverse and A are block diagonal, so the segments do not mix; g_last is each
+    segment's own sum (the same tensor_reduce over its C / pack values). With a zero initial state a chunk's output is Y
+    (P @ S = 0) and its final state KU = k_decay^T @ u (G @ S = 0), so w, P, G and the scan are skipped. Outputs: out
+    [H, N C, Dv] packed as the inputs; state [H N pack, D, Dv] ([.., Dv, D] with state_vk), segment (h N + i) pack + s.
+    Needs s0_h None and gbatch."""
     kernel_assert(copy_engine in ("vector", "scalar"), "copy_engine must be 'vector' or 'scalar'")
     _COPY_ENGINE["engine"] = copy_engine
     _PSUM_DIRECT["on"] = bool(psum_direct)
@@ -182,8 +192,12 @@ def gdn_prefill_kernel(
     # (not sliced from eye[C,C]) and g_last is broadcast to [D,1] independently, so any chunk
     # size C (incl. C<D, e.g. C=32/64 with head_dim 128) is supported.
 
+    kernel_assert(pack >= 1 and C % pack == 0, "pack must divide C")
+    kernel_assert(pack == 1 or (s0_h is None and gbatch and seg_sel is not None), "pack needs s0_h None, gbatch and seg_sel")
+    NS = H * N * pack if pack > 1 else H  # final states: one per segment when packed
+
     out_hbm = nl.ndarray((H, Tp, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
-    state_hbm = nl.ndarray((H, Dv, D) if state_vk else (H, D, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
+    state_hbm = nl.ndarray((NS, Dv, D) if state_vk else (NS, D, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
 
     # ---- constant tiles (once) ----
     eye_sb = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
@@ -216,6 +230,11 @@ def gdn_prefill_kernel(
     # ones row [1,D] for the [D,1] g_last broadcast in Stage 10 (decoupled from C so C<D is legal).
     ones_1D = nl.ndarray((1, D), dtype=nl.float32, buffer=nl.sbuf)
     nisa.memset(dst=ones_1D, value=1.0)
+    if pack > 1:
+        TS = C // pack                                      # segment length
+        sel_sb = nl.ndarray((pack, C), dtype=nl.float32, buffer=nl.sbuf)  # [pack, C]: row c in segment s
+        nisa.dma_copy(dst=sel_sb, src=seg_sel[0:pack, 0:C])
+        segmask = _transpose(sel_sb, pack, C)               # [C, pack] (exact 0 / 1)
 
     # ===== gbatch: hoisted per-head g-chain (Stages 1-2 for ALL chunks at once) =====
     # Stages 1/2 issue three matmuls per (head, chunk) whose moving free-dim is 1: gcum
@@ -241,7 +260,16 @@ def gdn_prefill_kernel(
             gmatT = nl.ndarray((N, C), dtype=nl.float32, buffer=nl.sbuf)  # [N,C] chunk i on partition i
             nisa.dma_copy(dst=gmatT, src=g_h[h, 0:Tp].reshape((N, C)))
             gmat = _transpose(gmatT, N, C)                       # [C,N] chunk i in column i
-            gcum_all[h] = _mm(triu_sb, gmat, C, N)              # triu^T @ gmat -> [C,N] all cumsums
+            gcum_all[h] = _mm(triu_sb, gmat, C, N)              # triu^T @ gmat -> [C,N] all cumsums (per segment if packed)
+            if pack > 1:
+                # each segment's g_last: the same sequential tensor_reduce over its TS values, then [N, pack] -> [pack, N]
+                # and seg_sel^T @ it broadcasts segment s's sum to its rows (one nonzero term per output: exact). gexp is
+                # only read by w and qg, which a zero initial state does not need.
+                gsum = nl.ndarray((N, pack), dtype=nl.float32, buffer=nl.sbuf)
+                for s in range(pack):
+                    nisa.tensor_reduce(dst=gsum[:, s:s + 1], op=nl.add, data=gmatT[:, s * TS:(s + 1) * TS], axis=(1,))
+                glast_all[h] = _mm(sel_sb, _transpose(gsum, N, pack), C, N)  # [C,N] row c = its segment's g_last
+                continue
             gexp_all[h] = nl.ndarray((C, N), dtype=nl.float32, buffer=nl.sbuf)
             nisa.activation(dst=gexp_all[h], op=nl.exp, data=gcum_all[h])
             # g_last per chunk. NOTE: must reproduce the per-chunk path's tensor_reduce EXACTLY,
@@ -433,7 +461,118 @@ def gdn_prefill_kernel(
             else:
                 nisa.dma_copy(dst=state_hbm[h, 0:D, 0:Dv], src=S_sb)
 
-    _interleave((_body(h, i) for h in range(H) for i in range(N)), interleave)
+    def _body_packed(h, i):
+        """pack > 1: chunk i of head h, `pack` independent segments from zero states. Stages 3-5 and 7 as _body (block
+        diagonal masks); u = attn @ vb; out = Y = A @ u; per-segment states KU_s = k_decay_s^T @ u (rows of other
+        segments masked to zero) in one matmul."""
+        c0 = i * C
+        q = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        k = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        vb = nl.ndarray((C, Dv), dtype=nl.float32, buffer=nl.sbuf)
+        kb = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.dma_copy(dst=q, src=q_h[h, c0:c0 + C, 0:D])
+        nisa.dma_copy(dst=k, src=k_h[h, c0:c0 + C, 0:D])
+        nisa.dma_copy(dst=vb, src=vb_h[h, c0:c0 + C, 0:Dv])
+        nisa.dma_copy(dst=kb, src=kb_h[h, c0:c0 + C, 0:D])
+        gcum = gcum_all[h][0:C, i:i + 1]                    # [C,1] per-segment cumsum
+        glast_col = glast_all[h][0:C, i:i + 1]              # [C,1] its segment's g_last
+
+        yield
+
+        # Stage 3: decay (block-diagonal tril: cross-segment entries exp(0) * 0 = 0)
+        gcum_row = _transpose(gcum, C, 1)
+        gcum_row_bc = _mm_ps(ones_1C, gcum_row, C, C)
+        diff = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_scalar(dst=diff, data=gcum_row_bc, op0=nl.subtract, operand0=gcum, reverse0=True)
+        nisa.tensor_tensor(dst=diff, data1=diff, data2=tril_sb, op=nl.multiply)
+        decay = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.activation(dst=decay, op=nl.exp, data=diff)
+        nisa.tensor_tensor(dst=decay, data1=decay, data2=tril_sb, op=nl.multiply)
+
+        yield
+
+        # Stage 4: M = -(kb@k^T) * decay * strict_lower (block diagonal)
+        kbT = _transpose(kb, C, D)
+        kT = _transpose(k, C, D)
+        if _PSUM_DIRECT["on"]:
+            M_ps = _mm_ps(kbT, kT, C, C)
+            M = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=M, data1=M_ps, data2=decay, op=nl.multiply)
+        else:
+            M = _mm(kbT, kT, C, C)
+            nisa.tensor_tensor(dst=M, data1=M, data2=decay, op=nl.multiply)
+        nisa.tensor_tensor(dst=M, data1=M, data2=slow_sb, op=nl.multiply)
+        nisa.tensor_scalar(dst=M, data=M, op0=nl.multiply, operand0=-1.0)
+
+        yield
+
+        # Stage 5: attn = (I - M)^-1 (block diagonal: the cross-block substitution terms are exact zeros)
+        attn = yield from _stable_inverse(M, eye_sb, bd8_sb, bd32_sb, r8T_sb, r32T_sb, C, inv_ndb)
+
+        yield
+
+        # Stage 6: u = attn @ vb (w = attn @ (kb gexp) only feeds P and G: not needed from a zero state)
+        attnT = _transpose(attn, C, C)
+        u = _mm(attnT, vb, C, Dv)
+
+        yield
+
+        # Stage 7: A = (q@k^T) * decay
+        qT = _transpose(q, C, D)
+        if _PSUM_DIRECT["on"]:
+            A_ps = _mm_ps(qT, kT, C, C)
+            A = nl.ndarray((C, C), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_tensor(dst=A, data1=A_ps, data2=decay, op=nl.multiply)
+        else:
+            A = _mm(qT, kT, C, C)
+            nisa.tensor_tensor(dst=A, data1=A, data2=decay, op=nl.multiply)
+
+        yield
+
+        # Stage 8: k_decay = k * exp(g_last - gcum), per segment (other segments' rows zero) for the state matmul
+        kdec_scale = nl.ndarray((C, 1), dtype=nl.float32, buffer=nl.sbuf)
+        nisa.tensor_tensor(dst=kdec_scale, data1=glast_col, data2=gcum, op=nl.subtract)
+        nisa.activation(dst=kdec_scale, op=nl.exp, data=kdec_scale)
+        if state_vk:  # the state's moving operand: k_decay masked per segment, [C, pack D]
+            kdec_sel = nl.ndarray((C, pack), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=kdec_sel, data=segmask, op0=nl.multiply, operand0=kdec_scale)
+            kd_blk = nl.ndarray((C, pack * D), dtype=nl.float32, buffer=nl.sbuf)
+            for s in range(pack):
+                nisa.tensor_scalar(dst=kd_blk[:, s * D:(s + 1) * D], data=k, op0=nl.multiply, operand0=kdec_sel[:, s:s + 1])
+        else:  # the state's moving operand: u masked per segment, [C, pack Dv]
+            k_decay = nl.ndarray((C, D), dtype=nl.float32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=k_decay, data=k, op0=nl.multiply, operand0=kdec_scale)
+            u_blk = nl.ndarray((C, pack * Dv), dtype=nl.float32, buffer=nl.sbuf)
+            for s in range(pack):
+                nisa.tensor_scalar(dst=u_blk[:, s * Dv:(s + 1) * Dv], data=u, op0=nl.multiply, operand0=segmask[:, s:s + 1])
+
+        yield
+
+        # Stage 9: out = Y = A @ u (P @ S = 0)
+        AT = _transpose(A, C, C)
+        Y = _mm(AT, u, C, Dv)
+        nisa.dma_copy(dst=out_hbm[h, c0:c0 + C, 0:Dv], src=Y)
+
+        yield
+
+        # Stage 10: segment states KU_s (G @ S = 0), at most 512 fp32 moving columns (one PSUM bank) per matmul
+        base = (h * N + i) * pack
+        W = Dv if not state_vk else D
+        per = max(1, 512 // W)
+        for s0 in range(0, pack, per):
+            n = min(per, pack - s0)
+            if state_vk:  # u^T @ (k_decay * mask_s) = KU_s^T [Dv, D], the cache layout
+                blk = _mm(u, kd_blk[:, s0 * D:(s0 + n) * D], Dv, n * D)
+            else:  # k_decay^T @ (u * mask_s) = KU_s [D, Dv]
+                blk = _mm(k_decay, u_blk[:, s0 * Dv:(s0 + n) * Dv], D, n * Dv)
+            for s in range(n):
+                if state_vk:
+                    nisa.dma_copy(dst=state_hbm[base + s0 + s, 0:Dv, 0:D], src=blk[:, s * D:(s + 1) * D])
+                else:
+                    nisa.dma_copy(dst=state_hbm[base + s0 + s, 0:D, 0:Dv], src=blk[:, s * Dv:(s + 1) * Dv])
+
+    body = _body_packed if pack > 1 else _body
+    _interleave((body(h, i) for h in range(H) for i in range(N)), interleave)
 
     return out_hbm, state_hbm
 
@@ -491,11 +630,24 @@ def gdn_psum_direct():
     return gdn_platform_target().startswith("trn3")
 
 
-def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128):
+def gdn_pack_seg(T, chunk_size=128):
+    """The segment length a packed call uses for T-token sequences (gdn_prefill_kernel pack = chunk_size // it): the
+    smallest power of two >= max(T, 16) below chunk_size, or None (no packing: a sequence fills half a chunk or more)."""
+    seg = 16
+    while seg < T:
+        seg *= 2
+    return seg if seg < chunk_size else None
+
+
+def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128, pack=False):
     """The torch path's prologue (torch_chunk_gated_delta_rule_masked with use_qk_l2norm_in_kernel=True: l2norm in the
     input dtype, fp32, zero padding to a multiple of chunk_size, q / sqrt(D), k * beta, v * beta), then batch folded
     into heads. query, key [B, T, H, D], value [B, T, H, Dv], g, beta [B, T, H]. Returns the kernel's tensor inputs
-    and compile-time ints."""
+    and compile-time ints.
+    pack (VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK; zero initial states only): if gdn_pack_seg(T) gives a segment
+    length S, pad T to S instead of chunk_size and pack chunk_size // S (batch, head) chains per chunk: the [B H, S, D]
+    rows reshaped to [B H / pack, chunk_size, D] (a view; B H zero-padded to a multiple of pack), with block-diagonal
+    masks and consts["seg_sel"] (a tensor kwarg). gdn_prefill_unpack undoes it."""
     from .delta_rule_chunked import _l2norm
 
     query = _l2norm(query, dim=-1)
@@ -504,7 +656,8 @@ def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128):
     B, H, T, D = key.shape
     Dv = value.shape[-1]
     C = chunk_size
-    pad = (C - T % C) % C
+    seg = gdn_pack_seg(T, C) if pack else None
+    pad = ((seg or C) - T % (seg or C)) % (seg or C)
     query = F.pad(query, (0, 0, 0, pad))
     key = F.pad(key, (0, 0, 0, pad))
     value = F.pad(value, (0, 0, 0, pad))
@@ -515,18 +668,54 @@ def gdn_prefill_inputs(query, key, value, g, beta, chunk_size=128):
     kb = key * beta.unsqueeze(-1)
     vb = value * beta.unsqueeze(-1)
     tensors = (query.reshape(B * H, Tp, D), key.reshape(B * H, Tp, D), kb.reshape(B * H, Tp, D),
-               vb.reshape(B * H, Tp, Dv), g.reshape(B * H, Tp)) + gdn_prefill_consts(C, D, query.device)
+               vb.reshape(B * H, Tp, Dv), g.reshape(B * H, Tp))
     # interleave 8: trn3 LNC1 kernel time 1834 -> 697 us at 4 x 2048 (a b128 step), 508 -> 208 us at 1 x 2176 (b1);
     # 6 is 718 / 201 us, 4 is 771 / 236 us
-    consts = dict(H=B * H, N=Tp // C, C=C, D=D, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8)
-    return tensors, consts
+    if seg is None:
+        consts = dict(H=B * H, N=Tp // C, C=C, D=D, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8)
+        return tensors + gdn_prefill_consts(C, D, query.device), consts
+    P = C // seg
+    G = -(-(B * H) // P) * P  # chains, padded to whole chunks with zero chains (zero outputs and states, dropped)
+    tensors = tuple((F.pad(t, (0, 0) * (t.dim() - 1) + (0, G - B * H)) if G > B * H else t).reshape(G // P, C, *t.shape[2:])
+                    for t in tensors)
+    consts = dict(H=G // P, N=1, C=C, D=D, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8, pack=P,
+                  seg_sel=gdn_prefill_seg_sel(C, seg, query.device))
+    return tensors + gdn_prefill_consts(C, D, query.device, seg=seg), consts
 
 
-def gdn_prefill_consts(C, D, dev):
-    """The kernel's constant inputs: eye, tril_incl, strict_lower [C, C], eye_d [D, D] and the stable inverse's masks."""
+def gdn_prefill_unpack(out, state, B, H, T, consts, state_vk=False):
+    """gdn_prefill_kernel's outputs -> (out [B, T, H, Dv] fp32, final state [B, H, D, Dv] fp32, or [B, H, Dv, D] with
+    state_vk), packed (consts["pack"] > 1: segments of C / pack rows, chains (b, h) in order) or not."""
+    C, D, Dv, P = consts["C"], consts["D"], consts["Dv"], consts.get("pack", 1)
+    # slices only where there is padding (no no-op slices in the graph: they may change the layout the compiler gives the
+    # kernel's outputs and their consumers, e.g. the DeltaNet state handoff)
+    if P > 1:
+        out = out.reshape(-1, C // P, Dv)
+        if out.shape[0] != B * H:
+            out, state = out[:B * H], state[:B * H]
+        out = out.reshape(B, H, C // P, Dv)
+    else:
+        out = out.reshape(B, H, consts["N"] * C, Dv)
+    if out.shape[2] != T:
+        out = out[:, :, :T]
+    return out.transpose(1, 2), state.reshape((B, H, Dv, D) if state_vk else (B, H, D, Dv))
+
+
+def gdn_prefill_seg_sel(C, seg, dev):
+    """A packed call's seg_sel [C // seg, C]: seg_sel[s, c] = 1 iff row c is in segment s (rows s seg .. (s + 1) seg - 1)."""
+    return (torch.arange(C, device=dev)[None, :] // seg == torch.arange(C // seg, device=dev)[:, None]).to(torch.float32)
+
+
+def gdn_prefill_consts(C, D, dev, seg=None):
+    """The kernel's constant inputs: eye, tril_incl, strict_lower [C, C], eye_d [D, D] and the stable inverse's masks.
+    seg (a packed call): tril_incl and strict_lower block diagonal, one block per seg-row segment."""
     eye = torch.eye(C, dtype=torch.float32, device=dev)
     tril_incl = torch.tril(torch.ones(C, C, dtype=torch.float32, device=dev))
     strict_lower = torch.tril(torch.ones(C, C, dtype=torch.float32, device=dev), diagonal=-1)
+    if seg is not None:
+        r = torch.arange(C, device=dev) // seg
+        same = (r[:, None] == r[None, :]).to(torch.float32)
+        tril_incl, strict_lower = tril_incl * same, strict_lower * same
     eye_d = torch.eye(D, dtype=torch.float32, device=dev)
     # masks of the stable inverse: 8 x 8 and 32 x 32 block diagonals, and per substitution step R^T (rows of one block
     # row, columns of the earlier blocks): within each 32-block for its 4 sub-blocks of 8, then over the 4 blocks of 32
@@ -725,19 +914,20 @@ def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, c
     return out.to(p.dtype), state.reshape((B, HV, Dv, Dk) if state_vk else (B, HV, Dk, Dv))
 
 
-def chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128, state_vk=False, initial_state=None):
+def chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128, state_vk=False, initial_state=None, pack=False):
     """torch_chunk_gated_delta_rule_masked(query, key, value, g, beta, chunk_size, initial_state,
     output_final_state=True, use_qk_l2norm_in_kernel=True) with the chunk math and recurrence in gdn_prefill_kernel.
     initial_state: None (zero) or [B, H, D, Dv] fp32, [B, H, Dv, D] with state_vk (the cache layout).
+    pack (VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK): with a zero initial state and T below half a chunk, several
+    sequences per chunk (gdn_prefill_inputs(pack=True)).
     Returns (out [B, T, H, Dv] in query's dtype, final state [B, H, D, Dv] fp32, or [B, H, Dv, D] with state_vk)."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     B, T, H, _ = query.shape
-    tensors, c = gdn_prefill_inputs(query, key, value, g, beta, chunk_size)
+    tensors, c = gdn_prefill_inputs(query, key, value, g, beta, chunk_size, pack=pack and initial_state is None)
     if initial_state is not None:
         tensors = tensors + (initial_state.to(torch.float32).reshape(B * H, *initial_state.shape[2:]).contiguous(),)
     out, state = wrap_nki(gdn_prefill_kernel)[1](*tensors, **c, state_vk=state_vk, copy_engine=gdn_copy_engine(),
                                                  psum_direct=gdn_psum_direct())
-    Tp, Dv = c["N"] * c["C"], c["Dv"]
-    out = out.reshape(B, H, Tp, Dv)[:, :, :T].transpose(1, 2).contiguous().to(query.dtype)
-    return out, state.reshape((B, H, Dv, c["D"]) if state_vk else (B, H, c["D"], Dv))
+    out, state = gdn_prefill_unpack(out, state, B, H, T, c, state_vk=state_vk)
+    return out.contiguous().to(query.dtype), state

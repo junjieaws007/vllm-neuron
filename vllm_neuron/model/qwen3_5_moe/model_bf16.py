@@ -1283,7 +1283,8 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
 
             out, final_state = chunk_gated_delta_rule_nki(
                 query, key, value, g, beta, chunk_size=_gdn_prefill_chunk(T), state_vk=self.state_vk,
-                initial_state=(rec_state0_cache if self.state_vk else rec_state0) if seeded else None)
+                initial_state=(rec_state0_cache if self.state_vk else rec_state0) if seeded else None,
+                pack=envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK)
             state_in_cache_layout = self.state_vk
             if self.state_vk:  # S^T [B, H, Dv, Dk] as the bytes of the cache's declared [B, H, Dk, Dv] (a view)
                 final_state = final_state.reshape(B, final_state.shape[1], self.head_k_dim, self.head_v_dim)
