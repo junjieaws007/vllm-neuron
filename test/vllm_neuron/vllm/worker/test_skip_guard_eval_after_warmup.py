@@ -46,7 +46,7 @@ def test_stance(monkeypatch, flag, warmed, skip):
 def test_compiled_function_after_warmup(monkeypatch):
     """A function compiled during the warm-up gives the same results with the guard evaluation skipped."""
     monkeypatch.setattr(nu.envs, "VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP", True, raising=False)
-    f = torch.compile(lambda a: a * 2 + 1, backend="eager", dynamic=False)
+    f = torch.compile(lambda a: a * 2 + 1, backend="eager", dynamic=False, fullgraph=True)
     x = torch.arange(4.0)
     ref = f(x)  # warm-up: compile, outside the forward stance (as the worker's warm-up)
     nu.mark_warmup_done()
@@ -60,7 +60,7 @@ def test_unwarmed_shape_after_warmup_raises(monkeypatch):
     running one of the warmed graphs: the guards that tell the compiled graphs apart (here the input shapes) still
     run."""
     monkeypatch.setattr(nu.envs, "VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP", True, raising=False)
-    f = torch.compile(lambda a: a * 2 + 1, backend="eager", dynamic=False)
+    f = torch.compile(lambda a: a * 2 + 1, backend="eager", dynamic=False, fullgraph=True)
     a4, a8 = torch.arange(4.0), torch.arange(8.0)
     f(a4), f(a8)  # warm-up: two graphs, outside the forward stance (as the worker's warm-up)
     nu.mark_warmup_done()
