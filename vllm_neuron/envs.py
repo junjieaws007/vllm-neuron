@@ -764,7 +764,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG")) is True
     ),
-    # The GDN prefill kernel (the torch-prologue path, chunk_gated_delta_rule_nki) with several short sequences per chunk: for
+    # The GDN prefill kernel (the torch-prologue path, chunk_gated_delta_rule_nki, and the DN prologue kernel path,
+    # chunk_gated_delta_rule_nki_from_proj) with several short sequences per chunk: for
     # sequences of at most half a chunk (b128S's 32- and 64-token buckets) from zero states, the (batch, head) chains are packed
     # C / S to a chunk (S = the sequence length rounded up to a power of two, >= 16) with block-diagonal masks, instead of
     # each padded to a whole chunk (75% padding at T 32). Each segment's math and fp32 order are unchanged; from a zero state

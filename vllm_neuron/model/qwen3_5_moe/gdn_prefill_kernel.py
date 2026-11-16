@@ -880,13 +880,16 @@ def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, conv0=None, Dk=128
 
 
 def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, chunk_size=128, state_vk=False, HV=1,
-                                         conv_state=None, initial_state=None):
+                                         conv_state=None, initial_state=None, pack=False):
     """VLLM_NEURON_BACKEND_QWEN35_PREFILL_DN_PROLOGUE: from the in_proj output p [B, T, NC] (gdn_prefill_prologue_kernel,
     HV value heads per key head) through gdn_prefill_kernel. Returns (out [B, T, HV, Dv] bf16, final state [B, HV, Dk, Dv]
     fp32, or [B, HV, Dv, Dk] with state_vk), as chunk_gated_delta_rule_nki on the torch path's conv and gates.
     A continued prefill chunk (VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE) passes the sequence's states: conv_state
     [B, 2Dk + HV Dv, K - 1] (the conv cache layout) and initial_state [B, HV, Dk, Dv] fp32 ([B, HV, Dv, Dk] with
-    state_vk); both or neither."""
+    state_vk); both or neither.
+    pack (VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK; zero initial states, T below half a chunk): the prologue's
+    [B HV, Tp, .] rows cut to gdn_pack_seg(T) and C / seg (batch, head) chains packed per chunk, as gdn_prefill_inputs(pack=True)
+    lays out the torch path's tensors; gdn_prefill_unpack undoes it. The packed kernel equals the unpacked one bit for bit."""
     from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
 
     B, T, _ = p.shape
@@ -901,6 +904,24 @@ def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, c
         q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, conv0, Dk=Dk, Dv=Dv,
                                                                     HV=HV, C=C)
         s0 = (initial_state.to(torch.float32).reshape(B * HV, *initial_state.shape[2:]).contiguous(),)
+    seg = gdn_pack_seg(T, C) if pack and conv_state is None else None
+    if seg is not None:
+        P = C // seg
+        G = -(-(B * HV) // P) * P  # chains, padded to whole chunks with zero chains (zero outputs and states, dropped)
+
+        def packed(t):  # [B HV, Tp, ...] -> [G / P, C, ...]: each chain's first seg rows, P chains per chunk
+            t = t[:, :seg]
+            t = F.pad(t, (0, 0) * (t.dim() - 1) + (0, G - B * HV)) if G > B * HV else t
+            return t.reshape(G // P, C, *t.shape[2:])
+
+        c = dict(H=G // P, N=1, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8, pack=P,
+                 seg_sel=gdn_prefill_seg_sel(C, seg, p.device))
+        out, state = wrap_nki(gdn_prefill_kernel)[1](*(packed(t) for t in (q, k, kb, vb, g)),
+                                                     *gdn_prefill_consts(C, Dk, p.device, seg=seg), **c,
+                                                     state_vk=state_vk, copy_engine=gdn_copy_engine(),
+                                                     psum_direct=gdn_psum_direct())
+        out, state = gdn_prefill_unpack(out, state, B, HV, T, c, state_vk=state_vk)  # [B, T, HV, Dv], [B, HV, ..]
+        return out.contiguous().to(p.dtype), state
     out, state = wrap_nki(gdn_prefill_kernel)[1](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), *s0,
                                                  H=B * HV, N=Tp // C, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1,
                                                  interleave=8, state_vk=state_vk, copy_engine=gdn_copy_engine(),
