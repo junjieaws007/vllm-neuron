@@ -232,6 +232,7 @@ def _bf16_moe_block(x, wgu, wd, sh_gu, sh_d, sh_g, aff=None, gamma3=None, router
     sgate = nl.ndarray((T, 1), dtype=f32, buffer=nl.sbuf)
     nisa.tensor_copy(dst=sgate, src=pgt)
 
+    sh_out = None  # the shared expert's output: built at e == 0, added at e == E_L - 1 (E_L >= 2, asserted above)
     for e in range(E_L):
         if e + 1 < E_L:
             gubs[e + 1] = gate_up(e + 1)
