@@ -1,0 +1,87 @@
+diff --git a/vllm_neuron/functional/attention/attention_decode.py b/vllm_neuron/functional/attention/attention_decode.py
+index a04ac4e..03befb4 100644
+--- a/vllm_neuron/functional/attention/attention_decode.py
++++ b/vllm_neuron/functional/attention/attention_decode.py
+@@ -552,28 +552,36 @@ def _torch_apply_rope(
+     rope_contiguous_layout: bool,
+ ) -> Tuple[Tensor, Tensor]:
+     """
+-    Apply Rotary Position Embedding to Q and K.
++    Apply Rotary Position Embedding to Q and K, with partial rotation support.
++
++    The cos/sin layout is the same as the layout of the attention_block_tkg kernel.
++    cos and sin hold rotary_half entries. RoPE rotates the first 2 * rotary_half
++    dims. The remaining dims are not changed. rotary_half == d_head // 2 is full rotary.
+ 
+     Args:
+         q: [B, q_heads, S_tkg, d_head]
+         k: [B, kv_heads, S_tkg, d_head]
+-        cos: [d_head//2, B, S_tkg]  RoPE cosine values.
+-        sin: [d_head//2, B, S_tkg]  RoPE sine values.
++        cos: [rotary_half, B, S_tkg]  RoPE cosine values (rotary_half <= d_head//2).
++        sin: [rotary_half, B, S_tkg]  RoPE sine values.
+         rope_contiguous_layout: True = first-half/second-half split,
+                                 False = interleaved pairs.
+ 
+     Returns:
+         (q_rotated, k_rotated) with the same shapes and dtype as inputs.
+     """
+-    # cos, sin: [d_head//2, B, S_tkg] -> [B, 1, S_tkg, d_head//2]
+-    cos_r = cos.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, d_head//2]
+-    sin_r = sin.permute(1, 2, 0).unsqueeze(1)  # [B, 1, S_tkg, d_head//2]
++    rot_size = 2 * cos.shape[0]
++
++    # cos, sin: [rotary_half, B, S_tkg] -> [B, 1, S_tkg, rotary_half]
++    cos_r = cos.permute(1, 2, 0).unsqueeze(1)
++    sin_r = sin.permute(1, 2, 0).unsqueeze(1)
+ 
+     if rope_contiguous_layout:
+-        cos_full = torch.cat([cos_r, cos_r], dim=-1)  # [B, 1, S_tkg, d_head]
++        # Pair dim i with dim i + rotary_half.
++        cos_full = torch.cat([cos_r, cos_r], dim=-1)  # [B, 1, S_tkg, rot_size]
+         sin_full = torch.cat([sin_r, sin_r], dim=-1)
+         rotate_fn = _torch_rotate_half
+     else:
++        # Pair dim 2i with dim 2i + 1.
+         cos_full = torch.stack([cos_r, cos_r], dim=-1).flatten(-2)
+         sin_full = torch.stack([sin_r, sin_r], dim=-1).flatten(-2)
+         rotate_fn = _torch_rotate_half_interleaved
+@@ -581,9 +589,13 @@ def _torch_apply_rope(
+     cos_full = cos_full.to(q.dtype)
+     sin_full = sin_full.to(q.dtype)
+ 
+-    q_rotated = (q * cos_full) + (rotate_fn(q) * sin_full)
+-    k_rotated = (k * cos_full) + (rotate_fn(k) * sin_full)
++    q_rot, q_pass = q[..., :rot_size], q[..., rot_size:]
++    k_rot, k_pass = k[..., :rot_size], k[..., rot_size:]
++    q_rot = (q_rot * cos_full) + (rotate_fn(q_rot) * sin_full)
++    k_rot = (k_rot * cos_full) + (rotate_fn(k_rot) * sin_full)
+ 
++    q_rotated = torch.cat([q_rot, q_pass], dim=-1)
++    k_rotated = torch.cat([k_rot, k_pass], dim=-1)
+     return q_rotated, k_rotated
+ 
+ 
+@@ -1488,6 +1500,9 @@ def _can_use_attention_block_kernel(
+     if d_head % 2 != 0:
+         return False
+ 
++    if d_head > 256:
++        return False
++
+     return True
+ 
+ 
+@@ -1629,8 +1644,10 @@ def attention_decode(
+         rmsnorm_QK_pre_rope_eps:      Epsilon.
+         rmsnorm_QK_pre_rope_W_Q:      [1, d_head]  Q gamma.
+         rmsnorm_QK_pre_rope_W_K:      [1, d_head]  K gamma.
+-        cos:                [d_head//2, B, S_tkg]  RoPE cos (None = skip).
+-        sin:                [d_head//2, B, S_tkg]  RoPE sin (None = skip).
++        cos:                [rotary_half, B, S_tkg]  RoPE cos (None = skip).
++                            rotary_half = rotary_dim // 2 <= d_head // 2. Pass the
++                            first half of an HF cos table, not the full table.
++        sin:                [rotary_half, B, S_tkg]  RoPE sin (None = skip).
+         rope_contiguous_layout: True=contiguous halves, False=interleaved.
+         rmsnorm_QK_post_rope_enabled: Post-RoPE RMSNorm on Q/K.
+         rmsnorm_QK_post_rope_eps:     Epsilon.

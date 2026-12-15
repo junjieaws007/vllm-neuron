@@ -1,0 +1,64 @@
+diff --git a/vllm_neuron/utils/checkpoints.py b/vllm_neuron/utils/checkpoints.py
+index db410c3..a279942 100644
+--- a/vllm_neuron/utils/checkpoints.py
++++ b/vllm_neuron/utils/checkpoints.py
+@@ -340,6 +340,7 @@ class SafetensorsCheckpoint:
+         device: torch.device,
+         dtype_override: dict[str, torch.dtype] | None = None,
+         strict: bool = True,
++        page_cache_world_size: int | None = None,
+     ) -> CheckpointLoadResult:
+         """
+         Loads checkpoint in a distributed execution with pipelined data movement:
+@@ -422,10 +423,11 @@ class SafetensorsCheckpoint:
+ 
+         try:
+             # Start background threads for pipelined execution
++            pc_ws = page_cache_world_size or world_size
+             page_cache_future = executor.submit(
+                 self._load_to_page_cache,
+-                rank,
+-                world_size,
++                rank % pc_ws,
++                pc_ws,
+                 cached_files_store,
+                 shutdown_event,
+             )
+@@ -511,6 +513,8 @@ class SafetensorsCheckpoint:
+                     )
+                     futures.append(future)
+                     processed_param_names.add(name)
++                    if len(processed_param_names) % 10 == 0 or len(processed_param_names) == num_mapped_params:
++                        logger.info(f"[Rank {rank}] Params queued: {len(processed_param_names)}/{num_mapped_params}, files: {len(processed_files)}/{self.get_num_files()}")
+ 
+                 # Check if any futures raised exceptions (silent exceptions in futures could lead to hanging)
+                 for future in futures:
+@@ -636,6 +640,7 @@ class SafetensorsCheckpoint:
+                     # Add to distributed store so other threads/processes know this file is ready
+                     cached_files_store.add(file_name, 1)
+                     cached_files.append(file_name)
++                    logger.info(f"[Rank {rank}] Page cache: loaded {len(cached_files)} files ({file_name})")
+ 
+         except Exception as e:
+             logger.error(f"Error in _load_to_page_cache(): {e}")
+@@ -724,7 +729,11 @@ class SafetensorsCheckpoint:
+             tensor_queue: Queue for passing tensors to device transfer thread.
+         """
+         torch.set_num_threads(1)  # Avoid OpenMP conflicts in thread pool
++        _t = time.perf_counter()
+         tensor = weight_loader.load([self._get_slice(k) for k in checkpoint_keys], rank)
++        _elapsed = time.perf_counter() - _t
++        if _elapsed > 1.0:
++            logger.info(f"[Rank {rank}] _process_param '{name}' load took {_elapsed:.2f}s, shape={tensor.shape}")
+         if tensor.dtype != target_dtype:
+             logger.warning(
+                 f"Mismatch between parameter {name} defined dtype {target_dtype} and weight loader-generated "
+@@ -783,6 +792,8 @@ class SafetensorsCheckpoint:
+                 # Store in state dict
+                 state_dict[name] = device_tensor
+                 tensor_count += 1
++                if tensor_count % 10 == 0 or tensor_count == num_params:
++                    logger.info(f"[Rank {rank}] Device transfer: {tensor_count}/{num_params} tensors")
+ 
+         except Exception as e:
+             logger.error(f"[Rank {rank}] Error in device_load_checkpoint: {e}")

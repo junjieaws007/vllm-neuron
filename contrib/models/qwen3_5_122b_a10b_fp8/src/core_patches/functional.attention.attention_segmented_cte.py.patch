@@ -1,0 +1,12 @@
+diff --git a/vllm_neuron/functional/attention/attention_segmented_cte.py b/vllm_neuron/functional/attention/attention_segmented_cte.py
+index 0753db3..d8b5b81 100644
+--- a/vllm_neuron/functional/attention/attention_segmented_cte.py
++++ b/vllm_neuron/functional/attention/attention_segmented_cte.py
+@@ -9,6 +9,7 @@ from torch import Tensor
+ from torch._subclasses.fake_tensor import FakeTensor
+ 
+ from libtorch_neuronx_lite.nki.nki_hop import wrap_nki
++from vllm_neuron.utils.hardware_config import get_logical_nc_config
+ from vllm_neuron.utils.neuron_utils import can_run_kernel
+ from vllm_neuron.utils.hardware_config import get_logical_nc_config
+ from vllm_neuron.utils.bucket_utils import (

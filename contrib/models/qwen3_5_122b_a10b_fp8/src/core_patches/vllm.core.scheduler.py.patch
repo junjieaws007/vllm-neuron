@@ -1,0 +1,217 @@
+diff --git a/vllm_neuron/vllm/core/scheduler.py b/vllm_neuron/vllm/core/scheduler.py
+index e374795..cac7333 100644
+--- a/vllm_neuron/vllm/core/scheduler.py
++++ b/vllm_neuron/vllm/core/scheduler.py
+@@ -167,6 +167,17 @@ class NeuronScheduler(Scheduler):
+         self.model_name = vllm_config.model_config.model
+         self._align_cut_prefill_chunks = self._needs_chunk_alignment(vllm_config)
+ 
++        # Per-group KV block pools (row-group-local KV): each request's KV blocks come from its decode row group's pool.
++        self._row_group_kv_pools = None
++        if envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS:
++            from vllm_neuron.vllm.core.row_group_kv_pools import RowGroupKVPools
++            from vllm_neuron.vllm.worker.row_group_rows import NUM_ROW_GROUPS
++
++            assert envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV, (
++                "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS needs VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV")
++            self._row_group_kv_pools = RowGroupKVPools(
++                self.kv_cache_manager, NUM_ROW_GROUPS, self.max_num_seqs // NUM_ROW_GROUPS)
++
+         self._instrument_encoder_cache_manager()
+         self._cap_encoder_budget_to_bucket(vllm_config)
+ 
+@@ -272,7 +283,9 @@ class NeuronScheduler(Scheduler):
+             apply_xgrammar_special_tokens_patch()
+ 
+         max_num_batched_tokens = get_max_num_batched_tokens(
+-            vllm_config.scheduler_config.max_num_batched_tokens, self.max_model_len
++            vllm_config.scheduler_config.max_num_batched_tokens,
++            self.max_model_len,
++            int(neuron_config.get("max_prefills_per_batch", 1)),
+         )
+ 
+         # The two axes are independent, but only when the user says so. Resolve
+@@ -317,8 +330,14 @@ class NeuronScheduler(Scheduler):
+                 self.num_batched_tokens_buckets,
+             )
+ 
+-        # Prefill batch size limit (currently 1, may expand in future)
+-        self.max_prefills_per_batch: int = 1
++        # Prefill batch size limit. 1 = classic one-prefill-per-step (default). When set >1
++        # (batched/batch-dim prefill), up to this many prompt sequences are packed into one
++        # prefill step and forwarded together; the model reshapes the flat [N] token stream into
++        # [prefill_num_seqs, T_pad]. Requires a uniform T_pad across the batch (enforced in
++        # _apply_padding_and_log_stats) and a matching compiled prefill token bucket.
++        self.max_prefills_per_batch: int = int(
++            neuron_config.get("max_prefills_per_batch", 1)
++        )
+ 
+         # Parse num_seqs_buckets for decode batch size buckets
+         if "num_seqs_buckets" in neuron_config:
+@@ -366,6 +385,18 @@ class NeuronScheduler(Scheduler):
+         self._max_kv_concurrent = (
+             max_concurrent if max_concurrent > 0 else self.max_num_seqs
+         )
++        # KV tokens of the cache, for the admission by request length.
++        if kv_cache_config.kv_cache_groups:
++            self._kv_total_tokens = int(max_concurrency * self.max_model_len)
++        else:
++            self._kv_total_tokens = kv_cache_config.num_blocks * block_size
++        self._kv_block_size = block_size
++        if self._row_group_kv_pools is not None:
++            # Per-group KV block pools: what every group's own pool holds (vLLM's count above is over all N blocks,
++            # including each group's reserved local block 0), so no group runs short at the cap.
++            max_concurrent = min(max_concurrent if max_concurrent > 0 else self.max_num_seqs,
++                                 self._row_group_kv_pools.max_full_length_requests(self.max_model_len, block_size))
++            self._max_kv_concurrent = max_concurrent
+ 
+         # A prefill step hides the running decodes from the base scheduler. When
+         # the base scheduler then cannot allocate KV blocks for the prefill, the
+@@ -610,6 +641,8 @@ class NeuronScheduler(Scheduler):
+         kv_xfer_params, ec_xfer_params = super()._free_request(
+             request, delay_free_blocks
+         )
++        if self._row_group_kv_pools is not None:
++            self._row_group_kv_pools.release(request.request_id)
+         if not self._ec_locator_by_mm_hash:
+             return kv_xfer_params, ec_xfer_params
+         # KNOWN LIMITATION (prototype): the emitted locator is not guaranteed
+@@ -1117,6 +1150,29 @@ class NeuronScheduler(Scheduler):
+             if request is not None and request.num_preemptions:
+                 self._resumed_prefill_end[req_id] = request.num_tokens
+ 
++    def _request_kv_tokens(self, request: Request) -> int:
++        """KV tokens that a request can hold at most: its prompt plus max_tokens, rounded up to a whole block, at
++        most max_model_len."""
++        n = request.num_prompt_tokens + (request.max_tokens or 0)
++        b = self._kv_block_size
++        return min(-(-n // b) * b, self.max_model_len)
++
++    def _kv_has_room(self) -> bool:
++        """Return True if the KV cache can take one more request at max_model_len.
++
++        Default: the requests in use count as max_model_len each (_max_kv_concurrent). With
++        VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN, each request in use counts as its own prompt plus max_tokens.
++        """
++        if not envs.VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN:
++            return self._kv_in_use() < self._max_kv_concurrent
++        used = sum(self._request_kv_tokens(r) for r in self.running)
++        used += sum(self._request_kv_tokens(r) for r in self._pending_kv_send_requests())
++        return used + self.max_model_len <= self._kv_total_tokens
++
++    def _pending_kv_send_requests(self) -> list:
++        """The requests in the send lane (_pending_kv_send holds request ids)."""
++        return [self.requests[i] for i in self._pending_kv_send if i in self.requests]
++
+     def _kv_in_use(self) -> int:
+         """Requests currently pinning KV blocks against the worst-case cap
+         (_max_kv_concurrent): those in the running batch plus any producers
+@@ -1521,6 +1577,15 @@ class NeuronScheduler(Scheduler):
+             return True  # No buckets configured, allow all
+         return num_tokens <= self.num_batched_tokens_buckets[-1]
+ 
++    def _batched_prefill_bucket(self, longest_row: int) -> int:
++        """The total-token bucket of a batched prefill step whose longest prefill row has longest_row tokens: the
++        smallest compiled num_batched_tokens bucket b (a multiple of max_prefills_per_batch B) with b // B >=
++        longest_row, else the largest bucket. With one bucket this is that bucket (the previous behavior); with
++        e.g. [4096, 8192] at B = 128, short prompts (<= 32 tokens) take T_pad 32 instead of 64."""
++        B = self.max_prefills_per_batch
++        fits = [b for b in self.num_batched_tokens_buckets if b % B == 0 and b // B >= longest_row]
++        return min(fits) if fits else self.num_batched_tokens_buckets[-1]
++
+     def _calculate_padded_count(self, token_count: int) -> int:
+         """Calculate padded token count using bucket list.
+ 
+@@ -1578,7 +1643,8 @@ class NeuronScheduler(Scheduler):
+         # already saturate KV cache capacity at worst-case (max_model_len).
+         # This is conservative — it doesn't account for prefix cache sharing
+         # — but guarantees no decode-decode preemption.
+-        if self._kv_in_use_for_admission() >= self._max_kv_concurrent:
++        if (self._kv_in_use_for_admission() >= self._max_kv_concurrent
++                if not envs.VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN else not self._kv_has_room()):
+             if not self._kv_exhaustion_warned:
+                 logger.warning(
+                     "Prefill deferred: %d requests already holding KV at the "
+@@ -1795,11 +1861,13 @@ class NeuronScheduler(Scheduler):
+         self,
+         scheduler_output: "SchedulerOutput",
+     ) -> "SchedulerOutput":
+-        """Apply padding to scheduler output for the prefill request.
++        """Apply padding to scheduler output for prefill request(s).
+ 
+-        Since max_prefills_per_batch=1, there's at most one prefill request.
+-        We determine prefill status from SchedulerOutput data (which has
+-        pre-increment num_computed_tokens) rather than request state.
++        Pads each prefill request's token count up to a compiled bucket, and (for batched
++        prefill, max_prefills_per_batch>1) promotes all prefills to a common T_pad so the
++        model can reshape the flat [N] stream into [prefill_num_seqs, T_pad]. We determine
++        prefill status from SchedulerOutput data (which has pre-increment num_computed_tokens)
++        rather than request state.
+ 
+         Populates num_scheduled_tokens_padded for the prefill request while
+         keeping num_scheduled_tokens as actual (unpadded) token counts.
+@@ -1836,6 +1904,8 @@ class NeuronScheduler(Scheduler):
+         prefill_count = 0
+         decode_count = 0
+         total_padding_this_batch = 0
++        # Req ids padded as prefill this step (for the uniform-T_pad promotion below).
++        prefill_req_ids: list[str] = []
+ 
+         for req_id, num_tokens in scheduler_output.num_scheduled_tokens.items():
+             request = self.requests.get(req_id)
+@@ -1883,6 +1953,7 @@ class NeuronScheduler(Scheduler):
+                     continue
+ 
+                 prefill_count += 1
++                prefill_req_ids.append(req_id)
+                 padded_tokens = self._calculate_padded_count(num_tokens)
+                 padding_added = padded_tokens - num_tokens
+ 
+@@ -1920,6 +1991,27 @@ class NeuronScheduler(Scheduler):
+                     "Decode request %s: %d tokens (no padding)", req_id, num_tokens
+                 )
+ 
++        # Batched prefill: promote every prefill row to a COMMON T_pad so the model can reshape
++        # the flat [N] token stream into [prefill_num_seqs, T_pad] (all rows equal length). The
++        # per-STEP total B*T_pad must equal a compiled num_batched_tokens bucket (the prefill
++        # NEFF is keyed by total tokens), so T_pad = bucket // max_prefills_per_batch for the
++        # smallest compiled bucket whose T_pad holds the step's longest prefill row (the largest
++        # bucket if none does). Assumes this step scheduled exactly max_prefills_per_batch
++        # prefills (fixed-B bring-up). No-op for a single prefill (classic one-prefill-per-step).
++        if len(prefill_req_ids) > 1 and self.max_prefills_per_batch > 1:
++            total_bucket = self._batched_prefill_bucket(
++                max(scheduler_output.num_scheduled_tokens[r] for r in prefill_req_ids))
++            common_tpad = total_bucket // self.max_prefills_per_batch
++            for r in prefill_req_ids:
++                scheduler_output.num_scheduled_tokens_padded[r] = common_tpad
++            logger.debug(
++                "BATCHED_PREFILL: %d prefills -> T_pad=%d (total bucket=%d, B=%d)",
++                len(prefill_req_ids),
++                common_tpad,
++                total_bucket,
++                self.max_prefills_per_batch,
++            )
++
+         # Log batch summary
+         if prefill_count > 0 and total_padding_this_batch > 0:
+             original_total = sum(
+@@ -2099,7 +2191,7 @@ class NeuronScheduler(Scheduler):
+             has_prefill_waiting
+             and not self.at_capacity
+             and not self.has_prefill_in_running
+-            and self._kv_in_use() < self._max_kv_concurrent
++            and self._kv_has_room()
+             and not self._prefill_waits_for_kv_blocks()
+         )
+         running_holdback: list[Request] = []
+@@ -2206,8 +2298,8 @@ class NeuronScheduler(Scheduler):
+                 and len(self.waiting) < self.max_prefills_per_batch
+                 and not self.at_capacity
+                 and not self.has_prefill_in_running
+-                and self._kv_in_use_for_admission() + len(running_holdback)
+-                < self._max_kv_concurrent
++                and (self._kv_in_use_for_admission() + len(running_holdback) < self._max_kv_concurrent
++                     if not envs.VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN else self._kv_has_room())
+             )
+             for req in so_waiters:
+                 if can_admit and req is so_candidate:

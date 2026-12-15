@@ -1,0 +1,18 @@
+diff --git a/vllm_neuron/functional/moe/moe_blockwise.py b/vllm_neuron/functional/moe/moe_blockwise.py
+index 9c40c3f..8f8e65b 100644
+--- a/vllm_neuron/functional/moe/moe_blockwise.py
++++ b/vllm_neuron/functional/moe/moe_blockwise.py
+@@ -103,7 +103,13 @@ def build_blockwise_mapping(
+     # Kernel configs
+     max_chunk_size = 16384
+     chunk_size = min(total_tokens, max_chunk_size)
++    # indexed_flatten needs T % f_len == 0 and (T // f_len) % 16 == 0, and the row offsets need block_size % f_len == 0.
++    # min(128, T // 16) meets them at T = 2048 / 4096 / 8192; at T = 3072 it gives 24 rows of 128, and the mapping took
++    # the slow torch path (a 3072-token prefill bucket at 0.69 s against 0.27 s at 4096 on trn2). Halve f_len until
++    # the three hold (3072: 64).
+     f_len = min(128, total_tokens // 16)
++    while f_len > 1 and (total_tokens % f_len or (total_tokens // f_len) % 16 or block_size % f_len):
++        f_len //= 2
+ 
+     # When TP-sharded, the kernel processes E_kernel = E_local // tp_degree experts
+     # per rank. The kernel constraints must be checked against E_kernel, not E_local.

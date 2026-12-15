@@ -1,0 +1,176 @@
+diff --git a/vllm_neuron/model/qwen3_vl/model_common.py b/vllm_neuron/model/qwen3_vl/model_common.py
+index 3549d82..6f67c1b 100644
+--- a/vllm_neuron/model/qwen3_vl/model_common.py
++++ b/vllm_neuron/model/qwen3_vl/model_common.py
+@@ -28,6 +28,7 @@ required attribute is missing, rather than an opaque ``AttributeError`` later in
+ 
+ from __future__ import annotations
+ 
++import os
+ import itertools
+ import logging
+ import time as _time
+@@ -67,6 +68,8 @@ from .utils.vision_block_packing import (
+     compute_cache_scatter_indices,
+     pack_into_blocks,
+     pack_vision_run,
++    packed_grid_tables,
++    rank_block_range,
+     split_items_for_bucket,
+ )
+ from .utils.vision_preprocessing import (
+@@ -142,6 +145,24 @@ def _pack_into_buffer(
+     return pack_into_blocks(sources, assignment, view)
+ 
+ 
++def _rank_local_pack() -> bool:
++    """VLLM_NEURON_BACKEND_QWEN3VL_RANK_LOCAL_PACK=1: pack only this rank's encoder-DP pixel blocks."""
++    return os.environ.get("VLLM_NEURON_BACKEND_QWEN3VL_RANK_LOCAL_PACK", "0") == "1"
++
++
++def _local_pixels() -> bool:
++    """VLLM_NEURON_BACKEND_QWEN3VL_LOCAL_PIXELS=1: copy only this rank's encoder-DP pixel blocks to the device.
++
++    Needs VLLM_NEURON_BACKEND_QWEN3VL_RANK_LOCAL_PACK=1.
++    """
++    return os.environ.get("VLLM_NEURON_BACKEND_QWEN3VL_LOCAL_PIXELS", "0") == "1"
++
++
++
++# Rotary tables and position-embedding interpolation (CPU) of the vision encoder by grid (embed_multimodal); read-only.
++_GRID_TABLES: dict = {}
++_GRID_TABLES_MAX = 64
++
+ class Qwen3VLTextBackboneForwardMixin:
+     """Quantization-agnostic ``forward`` + shared init for the Qwen3-VL text backbone.
+ 
+@@ -745,41 +766,77 @@ class Qwen3VLGenerationMixin:
+                 bcur += n_blocks
+             frame_cursor += num_frames
+ 
+-        # 4. CPU preprocessing
+-        cos, sin = compute_rotary_pos_emb(grid_for_ve, head_dim, vc.spatial_merge_size)
+-        pos_emb_idx, pos_emb_weight = compute_position_indices_and_weights(
+-            grid_for_ve, num_grid_per_side, vc.spatial_merge_size
+-        )
++        # 4. CPU preprocessing. The rotary tables and the interpolation indices and weights depend only on the grids,
++        # so they are cached by the grid rows (a video's frames repeat one grid; ~13 ms a 23-frame video otherwise).
++        pos_weight_dtype = getattr(self, "vision_pos_weight_dtype", torch.bfloat16)
++        grid_key = (tuple(grid_for_ve.reshape(-1).tolist()), head_dim, vc.spatial_merge_size, num_grid_per_side,
++                    pos_weight_dtype)
++        cached = _GRID_TABLES.get(grid_key)
++        if cached is None:
++            cos, sin = compute_rotary_pos_emb(grid_for_ve, head_dim, vc.spatial_merge_size)
++            # An fp32 vision tower (Qwen3.5 MoE VISION_FP32) takes fp32 interpolation weights.
++            pos_emb_idx, pos_emb_weight = compute_position_indices_and_weights(
++                grid_for_ve, num_grid_per_side, vc.spatial_merge_size, weight_dtype=pos_weight_dtype,
++            )
++            if len(_GRID_TABLES) >= _GRID_TABLES_MAX:
++                _GRID_TABLES.pop(next(iter(_GRID_TABLES)))
++            _GRID_TABLES[grid_key] = (cos, sin, pos_emb_idx, pos_emb_weight)
++        else:
++            cos, sin, pos_emb_idx, pos_emb_weight = cached
+         bound_min, bound_max = compute_block_bounds(
+             tokens_per_image, assignment, grid_for_ve
+         )
+ 
+         # 5. Scatter into block layout (CPU), into the reused buffers.
++        #    VLLM_NEURON_BACKEND_QWEN3VL_RANK_LOCAL_PACK (default off; 1 = on): with encoder DP this rank writes only
++        #    the pixel blocks it reads (the encoder index_selects its own blocks), and the packed rotary and position
++        #    tables are cached by grid.
+         buffers = self._vision_pack_buffers[assignment.block_size]
+-        packed_pixels = _pack_into_buffer(buffers["pixels"], pixel_sources, assignment)
+-        packed_cos = _pack_into_buffer(
+-            buffers["cos"], list(cos.split(tokens_per_image)), assignment
+-        )
+-        packed_sin = _pack_into_buffer(
+-            buffers["sin"], list(sin.split(tokens_per_image)), assignment
+-        )
+-        # The encoder takes idx and weight channels first: [4, num_blocks, block_size].
+-        packed_idx = (
+-            _pack_into_buffer(
+-                buffers["idx"], list(pos_emb_idx.T.split(tokens_per_image)), assignment
++        own_blocks = range(assignment.num_blocks)
++        if _rank_local_pack():
++            dp_group = getattr(self.visual, "dp_group", None)
++            own_blocks = rank_block_range(
++                assignment.num_blocks, getattr(self.visual, "dp_size", 1),
++                dp_group.rank_in_group if dp_group is not None else 0,
+             )
+-            .permute(2, 0, 1)
+-            .contiguous()
+-        )
+-        packed_weight = (
+-            _pack_into_buffer(
+-                buffers["weight"],
+-                list(pos_emb_weight.T.split(tokens_per_image)),
+-                assignment,
++            pixel_view = buffers["pixels"].get(
++                assignment.num_blocks,
++                assignment.block_size,
++                tuple(pixel_sources[0].shape[1:]),
++                pixel_sources[0].dtype,
+             )
+-            .permute(2, 0, 1)
+-            .contiguous()
+-        )
++            packed_pixels = pack_into_blocks(pixel_sources, assignment, pixel_view, blocks=own_blocks)
++            packed_cos, packed_sin, packed_idx, packed_weight = packed_grid_tables(
++                grid_key, assignment, tokens_per_image, cos, sin, pos_emb_idx, pos_emb_weight,
++            )
++        else:
++            packed_pixels = _pack_into_buffer(buffers["pixels"], pixel_sources, assignment)
++            packed_cos = _pack_into_buffer(
++                buffers["cos"], list(cos.split(tokens_per_image)), assignment
++            )
++            packed_sin = _pack_into_buffer(
++                buffers["sin"], list(sin.split(tokens_per_image)), assignment
++            )
++            # The encoder takes idx and weight channels first: [4, num_blocks, block_size].
++            packed_idx = (
++                _pack_into_buffer(
++                    buffers["idx"], list(pos_emb_idx.T.split(tokens_per_image)), assignment
++                )
++                .permute(2, 0, 1)
++                .contiguous()
++            )
++            packed_weight = (
++                _pack_into_buffer(
++                    buffers["weight"],
++                    list(pos_emb_weight.T.split(tokens_per_image)),
++                    assignment,
++                )
++                .permute(2, 0, 1)
++                .contiguous()
++            )
++        if _local_pixels():
++            # VLLM_NEURON_BACKEND_QWEN3VL_LOCAL_PIXELS: copy only this rank's encoder-DP slice of the pixels.
++            packed_pixels = packed_pixels[own_blocks.start:own_blocks.stop]
+ 
+         t_preprocess = _time.perf_counter()
+ 
+@@ -864,10 +921,13 @@ class Qwen3VLGenerationMixin:
+ 
+         return {
+             "pixel_values": torch.zeros(
+-                num_encoder_attention_blocks,
++                num_encoder_attention_blocks // encoder_neuron_config.dp_size
++                if _local_pixels()
++                else num_encoder_attention_blocks,
+                 block_size,
+                 patch_dim,
+-                dtype=torch.bfloat16,
++                # Rank-local pixels keep the processor dtype (fp32): 1/dp of the bucket.
++                dtype=torch.float32 if _local_pixels() else torch.bfloat16,
+                 device=device,
+             ),
+             "pos_emb_idx": torch.zeros(
+@@ -881,7 +941,7 @@ class Qwen3VLGenerationMixin:
+                 4,
+                 num_encoder_attention_blocks,
+                 block_size,
+-                dtype=torch.bfloat16,
++                dtype=getattr(self, "vision_pos_weight_dtype", torch.bfloat16),
+                 device=device,
+             ),
+             "cos": torch.zeros(

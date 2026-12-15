@@ -1,0 +1,51 @@
+diff --git a/vllm_neuron/vllm/model_runner_v2_policy.py b/vllm_neuron/vllm/model_runner_v2_policy.py
+index 34d06c4..9cd5300 100644
+--- a/vllm_neuron/vllm/model_runner_v2_policy.py
++++ b/vllm_neuron/vllm/model_runner_v2_policy.py
+@@ -222,6 +222,27 @@ def _is_hybrid(model_config: object) -> bool:
+     return getattr(model_config, "is_hybrid", False) is True
+ 
+ 
++# Hybrid architectures whose Neuron model keeps its own recurrent state (the DeltaNet state cache of
++# vllm_neuron.model.qwen3_5_moe), so that Model Runner V1 serves them.
++_V1_RECURRENT_ARCHITECTURES = frozenset(
++    {"Qwen3_5MoeForConditionalGeneration", "Qwen3_5MoeForCausalLM"}
++)
++
++
++def _v1_serves_hybrid(model_config: object) -> bool:
++    """Return whether Model Runner V1 serves this hybrid model (the model keeps its own recurrent state).
++
++    Args:
++        model_config: Model configuration to inspect.
++
++    Returns:
++        True for an architecture in ``_V1_RECURRENT_ARCHITECTURES``.
++    """
++    hf_config = getattr(model_config, "hf_config", None)
++    architectures = getattr(hf_config, "architectures", None) or []
++    return any(arch in _V1_RECURRENT_ARCHITECTURES for arch in architectures)
++
++
+ def _has_sliding_window(model_config: object) -> bool:
+     """Return whether the model uses sliding-window attention.
+ 
+@@ -890,6 +911,9 @@ def resolve_neuron_model_runner(vllm_config: "VllmConfig") -> bool:
+                 )
+         return override
+ 
++    if _v1_serves_hybrid(getattr(vllm_config, "model_config", None)):
++        # The Qwen3.5 MoE model keeps its DeltaNet state in its own cache, which only V1 drives.
++        return False
+     policy = get_neuron_model_runner_v2_policy(vllm_config)
+     if not policy.default_enabled or policy.unsupported_features:
+         _raise_if_v2_only(vllm_config, policy)
+@@ -971,7 +995,7 @@ def _raise_if_v2_only(
+             f"Only Neuron Model Runner V2 serves MTP speculative decoding, and "
+             f"{reason}. {action}"
+         )
+-    if not _is_hybrid(model_config):
++    if not _is_hybrid(model_config) or _v1_serves_hybrid(model_config):
+         return
+     if policy is None:
+         raise ValueError(

@@ -1,0 +1,919 @@
+diff --git a/vllm_neuron/vllm/worker/neuron_model_runner.py b/vllm_neuron/vllm/worker/neuron_model_runner.py
+index a5a2a89..1c2bd01 100644
+--- a/vllm_neuron/vllm/worker/neuron_model_runner.py
++++ b/vllm_neuron/vllm/worker/neuron_model_runner.py
+@@ -755,6 +755,18 @@ def _kv_buffer_identity(kv_cache_tensor, tensor_index: int, layer_index: int) ->
+     return ("tensor", tensor_index)
+ 
+ 
++
++class _DeferredDNHandoff(torch.nn.Module):
++    """The deferred DeltaNet handoff (VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF) as a module, so it
++    compiles as its own graph: forward(slots [G * S] int32, rank) -> Qwen3_5MoeModel.deferred_dn_handoff."""
++
++    def __init__(self, lm):
++        super().__init__()
++        self.lm = lm
++
++    def forward(self, slots: torch.Tensor, rank: torch.Tensor) -> torch.Tensor:
++        return self.lm.model.deferred_dn_handoff(slots, rank)
++
+ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunnerMixin):
+     """
+     Model runner that executes the NeuronModel with proper state management.
+@@ -913,6 +925,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         # Multimodal detection (consistent with GPU model runner)
+         self.mm_registry = MULTIMODAL_REGISTRY
+         self.supports_mm_inputs = model_config.supports_multimodal_inputs
++        if self.supports_mm_inputs and self.encoder_neuron_config is None:
++            logger.warning(
++                "Model supports multimodal inputs but no encoder_neuron_config "
++                "provided. Running in text-only mode. To enable vision, add "
++                "encoder_neuron_config to additional_config."
++            )
++            self.supports_mm_inputs = False
+         if self.supports_mm_inputs:
+             logger.info(
+                 "Multimodal on-device encoder cache path enabled. "
+@@ -925,7 +944,9 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         self._current_inputs_embeds: torch.Tensor | None = None
+         self._current_is_token_ids: torch.Tensor | None = None
+         self.max_num_batched_tokens = get_max_num_batched_tokens(
+-            vllm_config.scheduler_config.max_num_batched_tokens, self.max_model_len
++            vllm_config.scheduler_config.max_num_batched_tokens,
++            self.max_model_len,
++            self.neuron_config.max_prefills_per_batch,
+         )
+ 
+         self.on_device_sampling: bool = (
+@@ -1967,9 +1988,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         self._draft_tensor_capture = None
+         self._encoder_tensor_capture = None
+ 
+-        # Compile model with vllm_neuron backend for Neuron execution
+-        # This is where torch.compile uses the registered "vllm_neuron" backend
+-        logger.info("Compiling model with vllm_neuron backend")
++        # Compile model for Neuron execution via the registered "neuron_libtorch"
++        # backend (FX capture uses "neuron_libtorch_graph_capture"). Both are
++        # registered in vllm_neuron.__init__._init_backend().
++        logger.info("Compiling model with neuron_libtorch backend")
+ 
+         # Disable dynamo cache limit — recompilations are caught at runtime
+         # by FailOnRecompileLimitHit, so a static limit adds no value.
+@@ -1992,6 +2014,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             has_fp8 = True
+         if not has_fp8:
+             has_fp8 = getattr(self.neuron_config, "quantization", None) == "fp8"
++        if not has_fp8:
++            # A checkpoint with float8_e4m3fn expert weights (Qwen3.5 MoE expert_weight_dtype). Its values are at most
++            # 240, so the trn2 float8_e4m3 reading of the same bits is exact.
++            text_cfg = self.vllm_config.model_config.hf_text_config
++            has_fp8 = getattr(text_cfg, "expert_weight_dtype", None) == "float8_e4m3fn"
+         if has_fp8 and get_platform_target() not in ("trn3", "trn3pre"):
+             hlo2tensorizer_opts += " --experimental-unsafe-fp8e4m3fn-as-fp8e4m3"
+         # The native GK decode graph takes XLA's compiler inputs (NF-351). Stop hlo2penguin
+@@ -2144,6 +2171,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+ 
+         self._fullgraph_enabled = fullgraph_enabled
+         self.model = self._compile_model(self.model)
++        self._dn_handoff_fn = None
++        _inner = getattr(self.model, "_orig_mod", self.model)
++        if (envs.VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF
++                and hasattr(getattr(_inner, "model", None), "deferred_dn_handoff")):
++            # its own small graph (one batched handoff of the staged row-group states, before the first decode step)
++            self._dn_handoff_fn = self._compile_model(_DeferredDNHandoff(_inner))
+ 
+         # Compile the multimodal encoder separately. It runs from
+         # embed_multimodal, not from the main text model forward graph, so the
+@@ -2727,6 +2760,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         # and handling the second as a new request.
+         for req_id in scheduler_output.finished_req_ids:
+             self.input_batch.remove_request(req_id)
++            # Return this request's stable DeltaNet state slot to the free pool.
++            _dn_mgr = getattr(self, "_deltanet_state_mgr", None)
++            if _dn_mgr is not None:
++                _dn_mgr.release(req_id)
++            # and its pinned decode row (row-group-local KV)
++            _rg_rows = self._row_group_rows()
++            if _rg_rows is not None:
++                _rg_rows.release(req_id)
+ 
+         # Free the cached encoder outputs.
+         # NOTE: upstream GPUModelRunner stores encoder cache as a dict[str, torch.Tensor]
+@@ -2767,6 +2808,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         for req_id in unscheduled_req_ids:
+             self.input_batch.remove_request(req_id)
+ 
++        # Per-group KV block pools: pin each new request's decode row in the row group its blocks come from, and keep
++        # the block ids group-local (this rank's KV cache holds its group's blocks only).
++        if getattr(self, "_kv_pools_blocks_per_group", None) is not None:
++            self._to_group_local_block_ids(scheduler_output)
++
+         reqs_to_add: list[CachedRequestState] = []
+         # Add new requests to the cached states.
+         for new_req_data in scheduler_output.scheduled_new_reqs:
+@@ -2923,9 +2969,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+ 
+         # Add the new or resumed requests to the persistent batch.
+         # The smaller empty indices are filled first.
++        _rg_rows = self._row_group_rows()
+         for request in reqs_to_add:
+             self.input_batch.add_request(request)
+             self.input_batch.update_req_spec_token_ids(request, scheduled_spec_tokens)
++            if _rg_rows is not None:
++                # its decode row for its lifetime, in the least-loaded row group (row-group-local KV)
++                _rg_rows.assign(request.req_id)
+ 
+         # Condense the batched states if there are gaps left by removed requests
+         self.input_batch.condense()
+@@ -4248,6 +4298,22 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+                     logits_indices_list.append(actual_last_token_idx)
+ 
+                 logits_indices = torch.tensor(logits_indices_list, dtype=torch.long)
++                # DIAGNOSTIC (batched prefill): each row's last-real-token flat index must be
++                # i*T_pad + (real_len-1) and ALL distinct. If unique_indices << num_reqs the
++                # index_select collapses many rows onto the same hidden -> identical-garbage
++                # sampling (runner bug); if all distinct/correct the garbage is in the model.
++                if len(req_ids) > 1:
++                    _li = logits_indices.tolist()
++                    _n = len(_li)
++                    _tpad = int(num_scheduled_tokens_padded[0]) if len(num_scheduled_tokens_padded) else 0
++                    # Rows whose index is NOT the expected row-major last-real position.
++                    _bad = [s for s in range(_n)
++                            if _tpad and _li[s] != _li[0] + s * _tpad]
++                    logger.info(
++                        "NEURON_LOGITS_IDX prefill: num_reqs=%d unique=%d T_pad=%d step_ok=%s "
++                        "rows_off_pattern=%s all=%s",
++                        _n, len(set(_li)), _tpad, (not _bad), _bad, _li,
++                    )
+                 logger.debug(
+                     "Computed logits_indices with padding: "
+                     "padded_cu=%s, padding_map=%s, logits_indices=%s",
+@@ -4672,123 +4738,113 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             len(req_ids),
+         )
+ 
+-        # Calculate padding for each request
+-        padded_segments = []
+-        position_segments = []
+-        rotary_segments = [] if rotary_position_ids is not None else None
+-        current_pos = 0
+-        total_padding_added = 0
+-
++        # Per-request counts. A request missing from self.requests keeps its
++        # num_scheduled_tokens_padded[i] tokens and gets no padding.
++        num_reqs = len(req_ids)
++        actual = np.empty(num_reqs, dtype=np.int64)
++        padded = np.empty(num_reqs, dtype=np.int64)
+         for i, req_id in enumerate(req_ids):
+-            # Check if request exists
+             if req_id not in self.requests:
+                 logger.warning(
+                     "INPUT_PADDING: Request %s not found in self.requests, "
+                     "skipping padding",
+                     req_id,
+                 )
+-                # Use original tokens without padding
+-                actual_tokens = num_scheduled_tokens_padded[i]
+-                actual_input_ids = input_ids[current_pos : current_pos + actual_tokens]
+-                actual_positions = positions[current_pos : current_pos + actual_tokens]
+-                padded_segments.append(actual_input_ids)
+-                position_segments.append(actual_positions)
+-                if rotary_segments is not None:
+-                    rotary_segments.append(
+-                        rotary_position_ids[
+-                            :, current_pos : current_pos + actual_tokens
+-                        ]
+-                    )
+-                current_pos += actual_tokens
++                actual[i] = padded[i] = num_scheduled_tokens_padded[i]
+                 continue
+-
+-            req_state = self.requests[req_id]
+-            # NOTE: Use same prefill detection as has_prefill above (handles prefix caching)
+-            num_prompt_tokens = req_state.num_prompt_tokens
+-            is_prefill = req_state.num_computed_tokens < num_prompt_tokens
+-
++            actual_tokens = scheduler_output.num_scheduled_tokens[req_id]
+             scheduled_tokens_padded = scheduler_output.num_scheduled_tokens_padded[
+                 req_id
+             ]
+-            actual_tokens = scheduler_output.num_scheduled_tokens[req_id]
+-            padding_needed = scheduled_tokens_padded - actual_tokens
+-            padding_map[req_id] = padding_needed
+-
+-            # Extract actual tokens
+-            actual_input_ids = input_ids[current_pos : current_pos + actual_tokens]
+-            actual_positions = positions[current_pos : current_pos + actual_tokens]
+-            actual_rotary = (
+-                rotary_position_ids[:, current_pos : current_pos + actual_tokens]
+-                if rotary_position_ids is not None
+-                else None
+-            )
+-
+-            if padding_needed > 0:
+-                # Create padding tokens (use token_id=0)
+-                pad_ids = torch.zeros(padding_needed, dtype=torch.int32)
+-                # INVARIANT: Padding positions must be <= last real position.
+-                # _compute_slot_mapping_cpu processes these before the padding
+-                # overwrite; unbounded values cause OOB in block_table lookup.
+-                last_pos = (
+-                    actual_positions[-1].item() if len(actual_positions) > 0 else 0
+-                )
+-                pad_positions = torch.full(
+-                    (padding_needed,), last_pos, dtype=torch.long
+-                )
+-
+-                # Concatenate actual + padding
+-                padded_input_ids = torch.cat([actual_input_ids, pad_ids])
+-                padded_positions = torch.cat([actual_positions, pad_positions])
+-
+-                if actual_rotary is not None:
+-                    pad_rotary = torch.zeros(3, padding_needed, dtype=torch.long)
+-                    padded_rotary = torch.cat([actual_rotary, pad_rotary], dim=1)
+-                else:
+-                    padded_rotary = None
++            padding_map[req_id] = scheduled_tokens_padded - actual_tokens
++            actual[i] = actual_tokens
++            padded[i] = scheduled_tokens_padded
++        # Rows with padding_needed <= 0 keep their actual tokens only.
++        pad = np.maximum(padded - actual, 0)
++        total_padding_added = int(pad.sum())
++        # Row i reads input[starts[i] : starts[i] + actual[i]] (clamped to the
++        # input length, like a slice), then appends pad[i] padding tokens.
++        starts = np.cumsum(actual) - actual
++
++        def _layout(src_len: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
++            """Gather layout for a source of length src_len.
++
++            Returns (src_index, real_mask, row) over the output positions: real
++            positions read src_index, padding positions have real_mask False.
++            """
++            lo = np.minimum(starts, src_len)
++            real = np.minimum(starts + actual, src_len) - lo
++            seg = real + pad
++            row = np.repeat(np.arange(num_reqs), seg)
++            offset = np.arange(int(seg.sum())) - np.repeat(np.cumsum(seg) - seg, seg)
++            return lo[row] + offset, offset < real[row], row
++
++        def _out_dtype(dtype: torch.dtype, pad_dtype: torch.dtype) -> torch.dtype:
++            # torch.cat type promotion of the old per-request concatenation.
++            if not total_padding_added:
++                return dtype
++            return torch.promote_types(dtype, pad_dtype)
++
++        layout_cache: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
++
++        def _gather(
++            src: torch.Tensor, pad_dtype: torch.dtype, pad_fill: torch.Tensor | None
++        ) -> torch.Tensor:
++            """Padded copy of a [..., T] tensor; pad_fill gives each row's pad value."""
++            src_len = src.shape[-1]
++            if src_len not in layout_cache:
++                layout_cache[src_len] = _layout(src_len)
++            index, is_real, row = layout_cache[src_len]
++            index_t = torch.from_numpy(index[is_real])
++            real_t = torch.from_numpy(is_real)
++            out = torch.zeros(
++                (*src.shape[:-1], index.shape[0]),
++                dtype=_out_dtype(src.dtype, pad_dtype),
++            )
++            out[..., real_t] = src[..., index_t].to(out.dtype)
++            if pad_fill is not None and total_padding_added:
++                out[..., ~real_t] = pad_fill[torch.from_numpy(row[~is_real])]
++            return out
+ 
+-                total_padding_added += padding_needed
++        # Padding positions repeat the row's last real position (0 for a row with
++        # no real tokens). INVARIANT: padding positions must be <= last real
++        # position; _compute_slot_mapping_cpu processes these before the padding
++        # overwrite, and unbounded values cause OOB in block_table lookup.
++        pos_lo = np.minimum(starts, positions.shape[0])
++        pos_real = np.minimum(starts + actual, positions.shape[0]) - pos_lo
++        last_pos = torch.zeros(num_reqs, dtype=torch.long)
++        has_real = pos_real > 0
++        if has_real.any():
++            last_pos[torch.from_numpy(has_real)] = positions[
++                torch.from_numpy(pos_lo[has_real] + pos_real[has_real] - 1)
++            ].to(torch.long)
++
++        # Padding token id is 0, padding M-RoPE position is 0.
++        final_input_ids = _gather(input_ids, torch.int32, None)
++        final_positions = _gather(positions, torch.long, last_pos)
++        final_rotary = (
++            _gather(rotary_position_ids, torch.long, None)
++            if rotary_position_ids is not None
++            else None
++        )
+ 
+-                # Enhanced logging
++        if logger.isEnabledFor(logging.DEBUG):
++            for i, req_id in enumerate(req_ids):
++                if req_id not in self.requests:
++                    continue
++                req_state = self.requests[req_id]
++                is_prefill = req_state.num_computed_tokens < req_state.num_prompt_tokens
+                 logger.debug(
+                     "INPUT_PADDING: Request %s (%s): actual=%s, scheduled=%s, "
+-                    "padding=%s, input_ids: %s -> %s, positions: [%s..%s] + "
+-                    "%s padding tokens at position %s",
++                    "padding=%s, last position %s",
+                     req_id,
+                     "PREFILL" if is_prefill else "DECODE",
+-                    actual_tokens,
+-                    scheduled_tokens_padded,
+-                    padding_needed,
+-                    actual_input_ids.shape,
+-                    padded_input_ids.shape,
+-                    actual_positions[0].item(),
+-                    actual_positions[-1].item(),
+-                    padding_needed,
+-                    last_pos,
+-                )
+-            else:
+-                padded_input_ids = actual_input_ids
+-                padded_positions = actual_positions
+-                padded_rotary = actual_rotary
+-                logger.debug(
+-                    "INPUT_PADDING: Request %s (%s): actual=%s, no padding needed",
+-                    req_id,
+-                    "PREFILL" if is_prefill else "DECODE",
+-                    actual_tokens,
++                    actual[i],
++                    padded[i],
++                    pad[i],
++                    last_pos[i].item(),
+                 )
+ 
+-            padded_segments.append(padded_input_ids)
+-            position_segments.append(padded_positions)
+-            if rotary_segments is not None:
+-                rotary_segments.append(padded_rotary)
+-            current_pos += actual_tokens
+-
+-        # Concatenate all segments
+-        final_input_ids = torch.cat(padded_segments)
+-        final_positions = torch.cat(position_segments)
+-        final_rotary = (
+-            torch.cat(rotary_segments, dim=1) if rotary_segments is not None else None
+-        )
+-
+         original_size = input_ids.shape[0]
+         final_size = final_input_ids.shape[0]
+         overhead_pct = (
+@@ -4806,6 +4862,32 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             overhead_pct,
+         )
+ 
++        # DIAGNOSTIC (batched prefill): verify the flat stream is row-major and homogeneous.
++        # Each row s must occupy final[s*T_pad : (s+1)*T_pad]; for identical prompts every
++        # row's tokens/positions must be identical and positions must be [0..real-1, pad...].
++        # If rows differ (or layout is interleaved) the model's [B_seq,T_pad] reshape scrambles
++        # -> identical-garbage output for most rows.
++        if num_reqs > 1:
++            _nseg = num_reqs
++            _tpad = final_size // _nseg
++            _ii = final_input_ids.tolist()
++            _pp = final_positions.tolist()
++            _ref_ii = _ii[0:_tpad]
++            _ref_pp = _pp[0:_tpad]
++            # Full scan: every row's segment must be identical to row 0 (homogeneous batch)
++            # and row-major (row s at [s*T_pad:(s+1)*T_pad]). Report ALL rows that differ.
++            _tok_diff = [s for s in range(_nseg)
++                         if _ii[s * _tpad:(s + 1) * _tpad] != _ref_ii]
++            _pos_diff = [s for s in range(_nseg)
++                         if _pp[s * _tpad:(s + 1) * _tpad] != _ref_pp]
++            logger.info(
++                "NEURON_ROWLAYOUT: nseg=%d T_pad=%d final_size=%d row0_ids[:5]=%s "
++                "row0_pos[:20]=%s rows_tokens_differ_from_row0=%s "
++                "rows_positions_differ_from_row0=%s",
++                _nseg, _tpad, final_size, _ref_ii[:5], _ref_pp[:20],
++                _tok_diff, _pos_diff,
++            )
++
+         return final_input_ids, final_positions, final_rotary, padding_map
+ 
+     def _apply_decode_slot_mapping_padding(
+@@ -5517,6 +5599,14 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         decode_token_threshold = 1 + max_num_draft_tokens
+         is_decode = max_query_len <= decode_token_threshold
+ 
++        # Batched (batch-dim) prefill fan-out: number of independent prompt sequences packed
++        # into this prefill step. The model reshapes the flat [N] token stream into
++        # [prefill_num_seqs, T_pad] internally (per-row DeltaNet/attention/MoE), so this MUST
++        # equal the number of packed rows and every row must be padded to the SAME T_pad
++        # (the scheduler enforces a common prefill token bucket across the batch). 1 for decode
++        # and for single-sequence prefill (backward-compatible).
++        prefill_num_seqs = 1 if is_decode else self.input_batch.num_reqs
++
+         for kv_cache_group_id, kv_cache_group_spec in enumerate(
+             self.kv_cache_config.kv_cache_groups
+         ):
+@@ -5694,6 +5784,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+                 "decode_token_threshold": decode_token_threshold,
+                 "cached_seq_len": cached_seq_len_tensor,
+                 "kv_segment_size": kv_segment_size,
++                "prefill_num_seqs": prefill_num_seqs,
+                 # Full (untrimmed) block_table_tensor for use cases that
+                 # need to compute slot indices into the *full* KV cache,
+                 # not the SWA-windowed view. Currently used by
+@@ -5708,6 +5799,108 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             for layer_name in kv_cache_group_spec.layer_names:
+                 attn_metadata[layer_name] = attn_metadata_i
+ 
++        # Row-group pinning (row-group-local KV), prefill steps: each token's request's row group ([T], -1 for a padding
++        # sequence) for the prefill K/V write, whose sequences are not in row-group order (model_bf16
++        # _prefill_slots_for_row_group). Built here once per step, so no layer repeats per-sequence groups. A decode
++        # step's rows are in pinned order already (decode_row_perm) and need none.
++        if self._row_group_rows() is not None and not is_decode:
++            first = next(iter(attn_metadata.values()))  # a KV cache group's dict (DeltaNet's are added below)
++            tok_row_groups = self._tok_row_groups(first["slot_mapping"].shape[0], prefill_num_seqs)
++            for _m in {id(m): m for m in attn_metadata.values()}.values():
++                _m["tok_row_groups"] = tok_row_groups
++
++        # DeltaNet (linear-attention) state-cache slots. Each request's recurrent + conv
++        # state lives at a fixed slot keyed by its persistent batch index (mirrors how vLLM
++        # keys per-request state; the single-slot analog of the attention block table).
++        # Padding rows point at slot 0 and their outputs are discarded downstream.
++        mgr = getattr(self, "_deltanet_state_mgr", None)
++        if mgr is not None:
++            num_reqs = self.input_batch.num_reqs
++            req_ids = self.input_batch.req_ids[:num_reqs]
++            # Stable per-request slot (NOT req_id_to_index, which is 0 during a single-request
++            # prefill but i during the full decode batch — that mismatch scattered every
++            # prefill's DeltaNet state to slot 0). slot_for() assigns a fixed slot per request
++            # for its lifetime, so prefill writes and decode reads hit the same slot.
++            slot_list = [mgr.slot_for(r) for r in req_ids]
++            # Padding rows -> a RESERVED scratch slot (index == max_num_reqs), NOT slot 0.
++            # The state cache is sized max_num_reqs+1, so padding rows' (discarded) state
++            # write-back via index_copy_ in DeltaNet _forward_decode lands on the scratch
++            # slot and can't corrupt a real request's state (batch>1 correctness).
++            pad_slot = self.max_num_reqs
++            slot_list = slot_list + [pad_slot] * (padded_num_reqs - len(slot_list))
++            state_slots = torch.tensor(
++                slot_list, dtype=torch.int32, device=self.device
++            )
++            dn_meta = {"state_slots": state_slots, "prefill_num_seqs": prefill_num_seqs}
++            if envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE and not is_decode:
++                # Chunked prefill: 1 for a request whose chunk continues earlier tokens (its DeltaNet states start from
++                # its slot's caches), 0 for a new one and for padding rows.
++                prior = [float(self.input_batch.num_computed_tokens_cpu[i] > 0) for i in range(num_reqs)]
++                dn_meta["state_has_prior"] = torch.tensor(
++                    prior + [0.0] * (padded_num_reqs - num_reqs), dtype=torch.float32, device=self.device
++                )
++            stage = getattr(mgr, "dn_stage", None)
++            if stage is not None:  # VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF
++                first_kv = next(iter(attn_metadata.values()), None)
++                rows = first_kv["slot_mapping"].shape[0] if first_kv is not None else 0
++                if not is_decode and stage.fits(prefill_num_seqs) and self._dn_row_group_step(rows, prefill_num_seqs):
++                    step_reqs = list(req_ids[:prefill_num_seqs])
++                    if stage.needs_flush_for(prefill_num_seqs, step_reqs):  # False for a re-prep of a staged step
++                        self._dn_flush_deferred_handoff()
++                    idx = stage.assign(step_reqs, slot_list[:prefill_num_seqs])
++                    dn_meta["dn_stage_idx"] = torch.tensor(idx, dtype=torch.int32, device=self.device)
++                elif stage.has_pending():
++                    # this step reads (or writes) the TP128 caches (a decode step, or a row-group step too large for the
++                    # stage, which keeps the in-prefill handoff): hand the staged states off first
++                    self._dn_flush_deferred_handoff()
++            for dn_layer in mgr.spec.layers:
++                attn_metadata[dn_layer.name] = dict(dn_meta)
++
++            # DEBUG (gated): prefill-side — which slot(s) each prefill targets. The model scatters
++            # state_slots[:B] (B = prefill forward batch). If num_reqs>1 here while the forward is
++            # B=1, only state_slots[0] is written -> only the first slot receives the prefill state.
++            if os.environ.get("DEBUG_PREFILL_STATE") == "1" and not is_decode:
++                logger.info(
++                    "DEBUG_PREFILL_WRITE: num_reqs=%d max_query_len=%d slot_list=%s",
++                    num_reqs, max_query_len, slot_list[:16],
++                )
++
++            # DEBUG (gated): verify per-sequence DeltaNet state is correct after prefill.
++            # At the first decode step these cache slots hold the POST-PREFILL state; for a
++            # batch of identical prompts every active slot must be bit-identical. Any
++            # `slots differ` here means prefill wrote wrong/contaminated per-sequence state
++            # (decode then diverges regardless of the decode kernels). Reads the cache on the
++            # host (outside the compiled graph). Runs every decode step, so it also shows the
++            # step at which divergence first appears.
++            if os.environ.get("DEBUG_PREFILL_STATE") == "1" and is_decode and num_reqs > 1:
++                # Pull caches to CPU FIRST, then index/compare on host. Eager index_select /
++                # tensor-construction on the Neuron device here trips a copy_ dtype assertion,
++                # so do all of this on CPU.
++                _slots = slot_list[:num_reqs]
++                for dn_layer in mgr.spec.layers:
++                    _nm = dn_layer.name
++                    # layout-agnostic (S^T LAYOUT, VLLM_NEURON_BACKEND_QWEN35_DN_STATE_VK): whole-slot compares only
++                    _rc = mgr.recurrent_states[_nm].to("cpu").float()[_slots]
++                    _cc = mgr.conv_states[_nm].to("cpu").float()[_slots]
++                    _rne = int((_rc != _rc[0:1]).flatten(1).any(dim=1).sum().item())
++                    _cne = int((_cc != _cc[0:1]).flatten(1).any(dim=1).sum().item())
++                    # distinct states + magnitudes. |rest| (max |state| over slots 1..) ~0 =>
++                    # slots 1.. never written (wrong-slot scatter); |rest| large => written but
++                    # contaminated. distinct: 1=all identical (correct), N=how many groups.
++                    _rdist = int(torch.unique(_rc.flatten(1).contiguous(), dim=0).shape[0])
++                    _cdist = int(torch.unique(_cc.flatten(1).contiguous(), dim=0).shape[0])
++                    _r0 = _rc[0].abs().max().item(); _rr = _rc[1:].abs().max().item()
++                    _c0 = _cc[0].abs().max().item(); _cr = _cc[1:].abs().max().item()
++                    # slots whose recurrent state MATCHES slot 0 — compare to the period-32
++                    # clean-OUTPUT rows (0,1,24,25,32,33,...) to see if state-clean == output-clean.
++                    _rmatch = (~(_rc != _rc[0:1]).flatten(1).any(dim=1)).nonzero().flatten().tolist()
++                    logger.info(
++                        "DEBUG_PREFILL_STATE %s: recurrent %d/%d differ distinct=%d |slot0|=%.4f |rest|=%.4f "
++                        "| conv %d/%d differ distinct=%d |slot0|=%.4f |rest|=%.4f | recurrent match_slot0=%s",
++                        _nm, _rne, num_reqs, _rdist, _r0, _rr,
++                        _cne, num_reqs, _cdist, _c0, _cr, _rmatch[:34],
++                    )
++
+         return attn_metadata
+ 
+     def _build_warmup_attention_metadata(
+@@ -5879,6 +6072,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+                     [[cached_seq_len]], dtype=torch.int32, device=device
+                 ),
+                 "kv_segment_size": kv_segment_size,
++                # Match runtime: warmup must trace the same graph, so prefill_num_seqs here must
++                # equal the runtime batched-prefill fan-out (num_reqs for prefill, else 1), and the
++                # keys come in the runtime's order (_build_attention_metadata): code that iterates
++                # this dict (model_bf16.to_decode_rows) makes Dynamo guard on the key order.
++                "prefill_num_seqs": num_reqs if is_prefill else 1,
+                 "full_block_table_tensor": full_block_table_tensor,
+             }
+             if swa_kv_pos_offset is not None:
+@@ -5887,12 +6085,36 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             for layer_name in kv_cache_group_spec.layer_names:
+                 attn_metadata[layer_name] = attn_metadata_i
+ 
++        if self._row_group_rows() is not None and is_prefill:  # row-group pinning: the runtime's tok_row_groups
++            tok_row_groups = torch.zeros(num_tokens, dtype=torch.int32, device=device)  # (values irrelevant)
++            for _m in {id(m): m for m in attn_metadata.values()}.values():
++                _m["tok_row_groups"] = tok_row_groups
++
++        # DeltaNet state-cache slots (warmup). Values are irrelevant; only the shape must
++        # match runtime (``[num_reqs]``) so the compiled graph input signature is identical
++        # and no recompile is triggered when real inputs arrive.
++        mgr = getattr(self, "_deltanet_state_mgr", None)
++        if mgr is not None:
++            state_slots = torch.arange(num_reqs, dtype=torch.int32, device=device)
++            dn_meta = {"state_slots": state_slots, "prefill_num_seqs": num_reqs if is_prefill else 1}
++            if envs.VLLM_NEURON_BACKEND_QWEN35_DN_PRIOR_STATE and is_prefill:  # runtime: per-request 0 / 1
++                dn_meta["state_has_prior"] = torch.zeros(num_reqs, dtype=torch.float32, device=device)
++            stage = getattr(mgr, "dn_stage", None)
++            if (stage is not None and is_prefill and stage.fits(num_reqs)
++                    and self._dn_row_group_step(num_tokens, num_reqs)):
++                # runtime: the stage rows (values irrelevant; in range, so the warmup's writes stay in the stage)
++                dn_meta["dn_stage_idx"] = (torch.arange(num_reqs, dtype=torch.int32, device=device)
++                                           % max(1, num_reqs // stage.G))
++            for dn_layer in mgr.spec.layers:
++                attn_metadata[dn_layer.name] = dict(dn_meta)
++
+         return attn_metadata
+ 
+     def _build_prefill_synthetic_inputs(
+         self,
+         bucket_size: int,
+         kv_segment_size: int,
++        num_reqs: int = 1,
+         device: torch.device | None = None,
+     ) -> dict:
+         """Build synthetic inputs for prefill warmup.
+@@ -5909,15 +6131,17 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         if device is None:
+             device = self.device
+         cached_seq_len = 0
+-        num_reqs = 1
+         num_tokens = bucket_size
++        # Batched prefill (num_reqs>1) packs num_reqs rows of T_pad = bucket_size // num_reqs
++        # tokens each into the flat [bucket_size] token stream, matching the runtime layout.
++        # num_reqs=1 is the classic single-sequence prefill warmup.
++        t_pad = num_tokens // num_reqs
+ 
+-        # Create synthetic inputs: 1 request with bucket_size tokens
++        # Create synthetic inputs
+         input_ids = torch.arange(1, num_tokens + 1, dtype=torch.int32).to(device)
+-        # Positions start from cached_seq_len (simulating continuation after cached prefix)
+-        positions = torch.arange(
+-            cached_seq_len, cached_seq_len + num_tokens, dtype=torch.long
+-        )
++        # Per-row positions restart at 0 (each row is an independent sequence), tiled across
++        # the num_reqs rows so the flat stream mirrors runtime [0..T_pad-1] per row.
++        positions = torch.arange(t_pad, dtype=torch.long).repeat(num_reqs)
+         if self.uses_mrope:
+             rotary_position_ids = (
+                 positions.unsqueeze(0).expand(3, -1).contiguous().to(device)
+@@ -5925,8 +6149,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         else:
+             rotary_position_ids = None
+         positions = positions.to(device)
+-        # Sample from last token only
+-        logits_indices = torch.tensor([num_tokens - 1], dtype=torch.long).to(device)
++        # Sample from each row's last token (last position of each T_pad segment).
++        logits_indices = torch.tensor(
++            [k * t_pad + (t_pad - 1) for k in range(num_reqs)], dtype=torch.long
++        ).to(device)
+ 
+         attn_metadata = self._build_warmup_attention_metadata(
+             num_tokens=num_tokens,
+@@ -5939,9 +6165,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             kv_segment_size=kv_segment_size,
+         )
+ 
+-        # Create dummy sampling params for warmup
++        # Create dummy sampling params for warmup. One row per sampled sequence so the
++        # compiled graph's sampling_params batch matches runtime (batched prefill samples
++        # one token per request -> num_reqs rows). num_reqs=1 keeps the classic [1,3] shape.
+         dummy_sampling_params = torch.tensor(
+-            [[0, 1.0, 1.0]],  # [top_k, top_p, temperature]
++            [[0, 1.0, 1.0]] * num_reqs,  # [top_k, top_p, temperature] per request
+             dtype=torch.float32,
+             device=device,
+         )
+@@ -6015,6 +6243,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         self,
+         bucket_size: int,
+         kv_segment_size: int,
++        num_reqs: int = 1,
+         device: torch.device | None = None,
+     ) -> None:
+         """
+@@ -6037,7 +6266,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             kv_segment_size,
+         )
+         kwargs = self._build_prefill_synthetic_inputs(
+-            bucket_size, kv_segment_size, device=device
++            bucket_size, kv_segment_size, num_reqs=num_reqs, device=device
+         )
+         if self.lora_enabled:
+             kwargs["adapter_ids"] = (
+@@ -6110,7 +6339,44 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+ 
+         _to_cpu(model_output)
+ 
+-    def warmup_prefill(self, bucket_size: int, kv_segment_size: int) -> None:
++    def _dn_row_group_step(self, rows: int, num_seqs: int) -> bool:
++        """VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: whether this prefill step runs the row-group
++        DeltaNet (and so stages its states): model_bf16.dn_row_group_prefill_step, the model's own decision as ints."""
++        from vllm_neuron.model.qwen3_5_moe.model_bf16 import dn_row_group_prefill_step
++
++        inner = getattr(self.model, "_orig_mod", self.model)
++        rg = next((layer.linear_attn_rg for layer in inner.model.layers
++                   if getattr(layer, "linear_attn_rg", None) is not None), None)
++        if rg is None:
++            return False
++        return dn_row_group_prefill_step(rows, num_seqs, inner.model.layers[0].tp_group.world_size, rg.world_size)
++
++    def _dn_flush_deferred_handoff(self, warmup: bool = False) -> None:
++        """Run the deferred DeltaNet handoff graph (Qwen3_5MoeModel.deferred_dn_handoff) over the staged states: every
++        rank runs it at the same step (the same scheduler output), before the step that reads the TP128 caches. The
++        warmup call compiles it, so it runs outside model_forward_context's fail_on_recompile stance (as the prefill and
++        decode warmups do); serving calls then reuse the graph inside it."""
++        mgr = self._deltanet_state_mgr
++        slots = mgr.dn_stage.flush_slots(lambda r: mgr._req_slot.get(r))
++        t = torch.tensor(slots, dtype=torch.int32, device=self.device)
++        if warmup:
++            self._dn_handoff_fn(t, self.rank_tensor)
++            return
++        with model_forward_context(self.vllm_config):
++            self._dn_handoff_fn(t, self.rank_tensor)
++
++    def warmup_dn_handoff(self) -> None:
++        """Compile and run the deferred handoff graph once (every staged row empty: all writes go to the scratch slot)."""
++        mgr = getattr(self, "_deltanet_state_mgr", None)
++        if mgr is None or getattr(mgr, "dn_stage", None) is None or getattr(self, "_dn_handoff_fn", None) is None:
++            return
++        mgr.dn_stage.pending = [[] for _ in range(mgr.dn_stage.G)]
++        self._dn_flush_deferred_handoff(warmup=True)
++        logger.info("Deferred DeltaNet handoff graph warmed up (%d rows per row group)", mgr.dn_stage.S)
++
++    def warmup_prefill(
++        self, bucket_size: int, kv_segment_size: int, num_reqs: int = 1
++    ) -> None:
+         """
+         Warm up the model for prefill with a specific bucket size and KV segment size.
+ 
+@@ -6119,8 +6385,12 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         draft model's initial pass if speculative decoding is enabled.
+ 
+         Args:
+-            bucket_size: The number of active tokens to warm up (prefill bucket size)
++            bucket_size: The number of active tokens to warm up (prefill bucket size).
++                For batched prefill (num_reqs>1) this is the TOTAL token count
++                (num_reqs * T_pad) packed into the step.
+             kv_segment_size: Size of each KV segment bucket for warmup
++            num_reqs: Number of prompt sequences packed into the step (batch-dim
++                prefill). 1 = classic single-sequence prefill.
+         """
+         if self.model is None:
+             raise RuntimeError("Model not loaded. Call load_model() first.")
+@@ -6129,12 +6399,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+                 "KV cache not initialized. Call initialize_kv_cache() first."
+             )
+         logger.info(
+-            "Warming up prefill: bucket_size=%s, kv_segment_size=%s",
++            "Warming up prefill: bucket_size=%s, kv_segment_size=%s, num_reqs=%s",
+             bucket_size,
+             kv_segment_size,
++            num_reqs,
+         )
+         warmup_kwargs = self._build_prefill_synthetic_inputs(
+-            bucket_size, kv_segment_size
++            bucket_size, kv_segment_size, num_reqs=num_reqs
+         )
+         if self._tensor_replacer is not None:
+             set_active_context(
+@@ -6395,6 +6666,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+                 )
+             )
+ 
++        if self._row_group_rows() is not None and self._is_decode_shaped(attn_metadata):
++            # row-group pinning: the identity decode-row order (the real step's perm / inv take its place)
++            ident = torch.arange(input_ids.shape[0], dtype=torch.long, device=device)
++            decode_warmup_kwargs.update(decode_row_perm=ident, decode_row_inv=ident.clone())
++
+         return decode_warmup_kwargs
+ 
+     def _build_jf_dummy_inputs(
+@@ -7364,7 +7640,15 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             else:
+                 input_ids = self._maybe_swap_async_input_ids(input_ids)
+             swap_declined = (not reorder_usable) and input_ids is original_input_ids
+-            if swap_declined and not (
++            # A step of only new requests (no cached / running ones) builds every
++            # input_id from the prompts, so no async-sampled token can be stale:
++            # with VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP it skips the
++            # materialize + re-prep below (a second _prepare_model_input, ~10-20 ms
++            # at a 128-request prefill).
++            only_new_reqs = envs.VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP and not getattr(
++                scheduler_output.scheduled_cached_reqs, "req_ids", None
++            )
++            if swap_declined and not only_new_reqs and not (
+                 self.supports_mm_inputs and not self._is_decode()
+             ):
+                 # The swap rejected the buffered future (shape/dtype mismatch
+@@ -8005,6 +8289,92 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+             and not self.supports_mm_inputs
+         )
+ 
++    def _row_group_rows(self):
++        """Row-group pinning (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): every request's decode row, pinned in its
++        row group for its lifetime (row_group_rows.RowGroupRows over the max_num_reqs decode rows, 4 groups: TP128 at
++        LNC-1, 32-rank attention groups), or None with the flag off."""
++        if not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
++            return None
++        rows = getattr(self, "_rg_rows", None)
++        if rows is None:
++            from .row_group_rows import NUM_ROW_GROUPS, RowGroupRows
++
++            # The scheduler's pools and these rows use NUM_ROW_GROUPS; the model's attention runs in its own count of
++            # row groups (TP / the 32-rank attention groups at LNC-1). A mismatch would pin requests to groups the
++            # model doesn't use and read KV another group wrote: wrong tokens, no error.
++            modules = getattr(getattr(self, "model", None), "modules", None)
++            if modules is not None:
++                groups = {getattr(m, "num_kv_pool_groups", m.num_attn_row_groups) for m in modules()
++                          if hasattr(m, "num_attn_row_groups")}
++                assert groups == {NUM_ROW_GROUPS}, (
++                    f"row-group pinning pins and pools by {NUM_ROW_GROUPS} row groups, but the model's decode attention "
++                    f"runs in {sorted(groups)} row group(s)")
++            rows = self._rg_rows = RowGroupRows(self.max_num_reqs, NUM_ROW_GROUPS)
++        return rows
++
++    def _kv_blocks_per_group(self, kv_cache_config: KVCacheConfig) -> int | None:
++        """Per-group KV block pools (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS, vllm/core/row_group_kv_pools.py):
++        the blocks of one row group's pool, which is what this rank allocates (scheduler block g * M + j is local
++        block j of group g), or None with the pools off."""
++        self._kv_pools_blocks_per_group = None
++        if not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS:
++            return None
++        from .row_group_rows import NUM_ROW_GROUPS
++
++        assert self._row_group_rows() is not None, (
++            "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS needs VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV")
++        assert len(kv_cache_config.kv_cache_groups) == 1, "per-group KV block pools: one KV cache group"
++        M = kv_cache_config.num_blocks // NUM_ROW_GROUPS
++        spec = kv_cache_config.kv_cache_groups[0].kv_cache_spec
++        need = spec.max_num_blocks_per_req(self.vllm_config, self.max_model_len)
++        if need > M - 1:
++            raise ValueError(
++                f"per-group KV block pools: a request of max_model_len {self.max_model_len} needs {need} blocks, but a "
++                f"row group's pool has {M - 1} ({kv_cache_config.num_blocks} blocks over {NUM_ROW_GROUPS} groups)")
++        self._kv_pools_blocks_per_group = M
++        return M
++
++    def _to_group_local_block_ids(self, scheduler_output: "SchedulerOutput") -> None:
++        """Per-group KV block pools: the scheduler's block ids of this step -> group-local ids, in place of the
++        scheduler output's lists (new lists; the scheduler's own lists are not changed). A new request's decode row is
++        pinned in the row group its blocks come from; the row of a running or resumed request stays."""
++        from .row_group_rows import group_of_block_ids, to_group_local
++
++        M, rows = self._kv_pools_blocks_per_group, self._row_group_rows()
++        for new_req_data in scheduler_output.scheduled_new_reqs:
++            g = group_of_block_ids(new_req_data.block_ids, M)
++            rows.assign(new_req_data.req_id, group=g)
++            new_req_data.block_ids = to_group_local(new_req_data.block_ids, g, M)
++        req_data = scheduler_output.scheduled_cached_reqs
++        req_data.new_block_ids = [
++            to_group_local(ids, rows.group_of(req_id), M)
++            for req_id, ids in zip(req_data.req_ids, req_data.new_block_ids)
++        ]
++
++    def _tok_row_groups(self, num_tokens: int, num_seqs: int) -> torch.Tensor:
++        """[num_tokens] int32 (the attn_metadata entry "tok_row_groups" of a prefill step): the pinned row group of the
++        request of each token, -1 for a padding sequence; the step packs num_seqs sequences of num_tokens // num_seqs
++        tokens each (InputBatch order). A prefill step's K/V write keeps its own group's requests by it."""
++        assert num_tokens % num_seqs == 0, (num_tokens, num_seqs)
++        rows = self._row_group_rows()
++        n = self.input_batch.num_reqs
++        groups = [rows.group_of(r) for r in self.input_batch.req_ids[:min(n, num_seqs)]]
++        groups += [-1] * (num_seqs - len(groups))
++        tok = np.repeat(np.asarray(groups, dtype=np.int32), num_tokens // num_seqs)
++        return torch.from_numpy(tok).to(self.device)
++
++    def _decode_row_kwargs(self, num_rows: int) -> dict:
++        """The decode step's decode_row_perm / decode_row_inv (model_bf16.to_decode_rows / from_decode_rows): the
++        compact InputBatch rows in pinned decode-row order and back. The decode bucket must be the pinned row count."""
++        from .row_group_rows import decode_row_index
++
++        rows = self._row_group_rows()
++        assert num_rows == rows.num_rows, (
++            f"row-group pinning needs the decode bucket of all {rows.num_rows} rows, got {num_rows}")
++        perm, inv = decode_row_index(rows, self.input_batch.req_ids, self.input_batch.num_reqs)
++        return {"decode_row_perm": torch.tensor(perm, dtype=torch.long, device=self.device),
++                "decode_row_inv": torch.tensor(inv, dtype=torch.long, device=self.device)}
++
+     @staticmethod
+     def _noop_async_reorder_kwargs(
+         num_slots: int, dtype: torch.dtype, device: torch.device
+@@ -9029,6 +9399,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         # Test the type. The reorder inputs are a dict, or the reorder is off.
+         if isinstance(self._async_reorder_kwargs, dict):
+             model_kwargs.update(self._async_reorder_kwargs)
++        if self._row_group_rows() is not None and self._is_decode_shaped(attn_metadata):
++            model_kwargs.update(self._decode_row_kwargs(input_ids.shape[0]))
+         model_kwargs["logit_mask"] = logit_mask
+         if rotary_position_ids is not None:
+             model_kwargs["rotary_position_ids"] = rotary_position_ids.to(self.device)
+@@ -11067,6 +11439,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         # Gate on the model capability flag so every non-GK model keeps the stock
+         # per-tensor allocation below.
+         if getattr(self.model, "use_stacked_kv_cache", False):
++            assert not envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS, "per-group KV block pools: not on the GK path"
+             return self._initialize_stacked_kv_cache(kv_cache_config)
+ 
+         # Initialize the KV Cache tensors
+@@ -11077,6 +11450,7 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         # skip allocation and fall through so bind_kv_cache runs with empty caches.
+         if tensors:
+             num_blocks = kv_cache_config.num_blocks
++            blocks_per_group = self._kv_blocks_per_group(kv_cache_config)
+ 
+             for tensor_index, tensor in enumerate(tensors):
+                 # With ``layer_stride`` one KVCacheTensor spans several layers back to back, so
+@@ -11093,6 +11467,10 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+                 else:
+                     span = tensor.size
+                     _layer_names = _kv_tensor_layer_names(tensor)
++                if blocks_per_group is not None:
++                    # per-group KV block pools: this rank holds its row group's blocks only (group-local ids)
++                    assert span % num_blocks == 0, (span, num_blocks)
++                    span = span // num_blocks * blocks_per_group
+                 for layer_index, layer_name in enumerate(_layer_names):
+                     # Key on the BUFFER IDENTITY, never on a raw byte offset. Without
+                     # ``layer_stride`` every tensor reports ``offset == 0``, which aliases layers.
+@@ -11109,6 +11487,13 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+                         _layer_slices[key] = raw_tensor
+                     kv_cache_raw_tensors[layer_name] = raw_tensor
+ 
++        if tensors and blocks_per_group is not None:
++            per_core = sum(t.numel() for t in _layer_slices.values())
++            logger.info(
++                "Per-group KV block pools: %d of the scheduler's %d blocks per rank, KV %.2f GiB per core "
++                "(%.2f GiB for the same blocks without the pools)", blocks_per_group, num_blocks, per_core / 2**30,
++                per_core / blocks_per_group * num_blocks / 2**30)
++
+         # Cache raw.view(dtype) per (raw_tensor, dtype) so layers pooled onto one
+         # buffer reuse ONE reinterpret -> their K/V share a single ._base.
+         _dtype_views: dict[tuple[int, torch.dtype], torch.Tensor] = {}
+@@ -11267,6 +11652,25 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
+         # This binds the cache tensors to the model
+         self.model.bind_kv_cache(kv_caches)
+ 
++        # Bind the DeltaNet (linear-attention) state cache. This is a separate, dedicated
++        # cache manager (not vLLM's block KV cache) that holds the recurrent + conv-window
++        # state per sequence so it persists across the prefill and decode graphs.
++        if hasattr(self.model, "get_deltanet_state_spec"):
++            from vllm_neuron.model.qwen3_5_moe.deltanet_state_cache import (
++                DeltaNetStateCacheManager,
++            )
++            dn_spec = self.model.get_deltanet_state_spec()
++            if dn_spec.layers:
++                self._deltanet_state_mgr = DeltaNetStateCacheManager(
++                    # +1 reserved scratch slot (index == max_num_reqs) for decode padding
++                    # rows. See the state_slots build in the decode attn-metadata path:
++                    # padding rows write their (discarded) state to this slot so the
++                    # index_copy_ write-back in DeltaNet _forward_decode can never clobber a
++                    # real request's slot (which caused batch>1 cross-sequence corruption).
++                    dn_spec, num_slots=self.max_num_reqs + 1, device=self.device
++                )
++                self._deltanet_state_mgr.bind(self.model)
++
+         if self.speculative_config and self.speculative_config.use_eagle():
+             assert isinstance(self.drafter, (EagleProposer, DFlashProposer))
+             assert self.drafter.model is not None

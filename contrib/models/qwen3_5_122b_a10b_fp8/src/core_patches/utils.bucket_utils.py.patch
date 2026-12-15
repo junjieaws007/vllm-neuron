@@ -1,0 +1,30 @@
+diff --git a/vllm_neuron/utils/bucket_utils.py b/vllm_neuron/utils/bucket_utils.py
+index 5fa201c..b41eea2 100644
+--- a/vllm_neuron/utils/bucket_utils.py
++++ b/vllm_neuron/utils/bucket_utils.py
+@@ -745,14 +745,21 @@ def get_decode_padded_batch_size(
+ def get_max_num_batched_tokens(
+     configured_value: int,
+     max_model_len: int,
++    max_prefills_per_batch: int = 1,
+ ) -> int:
+-    """Clamp max_num_batched_tokens to not exceed max_model_len.
++    """Clamp max_num_batched_tokens to the largest legal per-step token count.
++
++    For single-sequence prefill (max_prefills_per_batch=1) a step processes at most one
++    sequence, so the per-step total is capped at max_model_len. For batched (batch-dim)
++    prefill, a step packs up to max_prefills_per_batch sequences, so the legal per-step total
++    is max_model_len * max_prefills_per_batch (each row up to max_model_len).
+ 
+     Args:
+         configured_value: The configured max_num_batched_tokens from scheduler config.
+-        max_model_len: The maximum model sequence length.
++        max_model_len: The maximum model sequence length (per sequence).
++        max_prefills_per_batch: Prompt sequences packed per prefill step (1 = single-seq).
+ 
+     Returns:
+-        min(configured_value, max_model_len).
++        min(configured_value, max_model_len * max_prefills_per_batch).
+     """
+-    return min(configured_value, max_model_len)
++    return min(configured_value, max_model_len * max_prefills_per_batch)

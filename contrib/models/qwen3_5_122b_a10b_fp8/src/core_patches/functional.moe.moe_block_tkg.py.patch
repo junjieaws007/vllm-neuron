@@ -1,0 +1,32 @@
+diff --git a/vllm_neuron/functional/moe/moe_block_tkg.py b/vllm_neuron/functional/moe/moe_block_tkg.py
+index 3455be0..241e062 100644
+--- a/vllm_neuron/functional/moe/moe_block_tkg.py
++++ b/vllm_neuron/functional/moe/moe_block_tkg.py
+@@ -52,6 +52,7 @@ def _can_use_kernel(
+         B, S, H = inp.shape
+         T = B * S
+     else:
++        assert inp.dim() == 2, f"_can_use_kernel: inp.dim()={inp.dim()}, inp.shape={inp.shape}"
+         T, H = inp.shape
+ 
+     # H must be divisible by 256 for LNC-2 sharding
+@@ -345,6 +346,9 @@ def moe_block_tkg(
+     hidden_actual: Optional[int] = None,
+     skip_router_logits: bool = False,
+     is_all_expert: bool = False,
++    is_all_expert_dynamic: bool = False,
++    block_size: Optional[int] = None,
++    n_static_blocks: Optional[int] = None,
+     residual: Optional[Tensor] = None,
+     expert_gate_up_input_scale: Optional[Tensor] = None,
+     expert_down_input_scale: Optional[Tensor] = None,
+@@ -519,6 +523,9 @@ def moe_block_tkg(
+             hidden_actual=hidden_actual,
+             skip_router_logits=False,
+             is_all_expert=is_all_expert,
++            is_all_expert_dynamic=is_all_expert_dynamic,
++            block_size=block_size,
++            n_static_blocks=n_static_blocks,
+             rank_id=rank_id,
+             residual=residual,
+             expert_gate_up_input_scale=expert_gate_up_input_scale,
