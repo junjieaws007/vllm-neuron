@@ -16,8 +16,11 @@ that group and hands the model group-local block ids (to_group_local).
 """
 from collections.abc import Sequence
 
-# Decode row groups: TP128 at LNC-1, 32-rank attention groups.
-NUM_ROW_GROUPS = 4
+# Decode row groups: TP128 at LNC-1, 32-rank attention groups. VLLM_NEURON_BACKEND_QWEN35_KV_POOL_GROUPS overrides
+# it, e.g. with KVDP-local KV (VLLM_NEURON_BACKEND_QWEN35_KVDP_LOCAL_KV) the row groups x KVDP slices.
+import os
+
+NUM_ROW_GROUPS = int(os.environ.get("VLLM_NEURON_BACKEND_QWEN35_KV_POOL_GROUPS", "4"))
 
 
 class RowGroupRows:

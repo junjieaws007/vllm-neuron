@@ -36,8 +36,13 @@ from nkilib.core.utils.common_types import QuantizationType
 from .deltanet_decode import ACT, DGE
 from .dn_layer_kernel import decode_layer_tail, mxfp4_moe_fn
 from .moe_block_common import NORM_EPS, rms_norm_rows
+from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
 
 HWDGE = nisa.dge_mode.hwdge
+# The fp8 KV cache clamp is the largest finite value of the fp8 type of the target: 240 on trn2 (e4m3), 448 on
+# trn3 (e4m3fn). A value above 240 does not fit in the trn2 e4m3 type.
+FP8_KV_MAX = FP8_CLAMP_MAX
+FP8_KV_SCALE = 1.0  # the static K / V scale of the fp8 KV cache (model_bf16.check_fp8_kv_scale refuses another)
 NC = 512  # fp32 columns per PSUM bank
 
 
@@ -173,6 +178,10 @@ def attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
     HT = H // 128
     nb, blk, _ = kc3.shape
     f32, bf16 = nl.float32, nl.bfloat16
+    # fp8 KV cache (vLLM --kv-cache-dtype fp8): static per-tensor scale 1.0 (the checkpoint has no k/v scales; vLLM's
+    # GPU default). attention_block_tkg quantizes the active K/V and reads the fp8 prior with k_scale / v_scale; with
+    # 1.0 no dequant correction is needed (softmax_scale and the output stay as they are).
+    fp8_kv = kc3.dtype in (nl.float8_e4m3fn, nl.float8_e4m3)
 
     # ---- weights first (static descriptors) ----
     wqkv_sb = nl.ndarray((128, HT, 3 * D), dtype=bf16, buffer=nl.sbuf)  # the K | V columns are used here
@@ -202,9 +211,15 @@ def attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
 
     # ---- attention on the group's rows (prior K/V from the caches; the active token's K/V from its projection) ----
     bt_a, mask_a, kv_args = bt_g, mask_g, {}
+    if fp8_kv:
+        one = nl.ndarray((1, 1), dtype=f32, buffer=nl.sbuf)
+        nisa.memset(dst=one, value=FP8_KV_SCALE)
+        kv_scale = nl.ndarray((1, 1), dtype=f32, buffer=nl.private_hbm)
+        nisa.dma_copy(dst=kv_scale, src=one, dge_mode=DGE)
+        kv_args.update(k_scale=kv_scale, v_scale=kv_scale)
     if kvdp is not None:  # the attention runs on this rank's R / K rows (its KVDP slice) with K q heads
         kv_mesh, kv_rank, bt_a, mask_a, a2a = kvdp
-        kv_args = dict(KVDP=len(kv_mesh[0]), KVDP_replica_group=ncc.ReplicaGroup([list(c) for c in kv_mesh]),
+        kv_args.update(KVDP=len(kv_mesh[0]), KVDP_replica_group=ncc.ReplicaGroup([list(c) for c in kv_mesh]),
                        KVDP_rank=kv_rank, KVDP_collective_mode=KVDPCollectiveMode.ALL_TO_ALL if a2a else
                        KVDPCollectiveMode.ALL_GATHER_SLICE)
     attn, _, _ = attention_block_tkg(
@@ -291,6 +306,13 @@ def attn_mixer_rows(xb, in_gamma3, w_qkv, w_gate, w_o, qn_w1, kn_w1, kn_w, cos_h
     slot_sb = nl.ndarray((N, 1), dtype=nl.int32, buffer=nl.sbuf)
     nisa.dma_copy(dst=slot_sb, src=slots, dge_mode=DGE)
     for cache, rows in ((kc3, kc), (vc3, v)):
+        if fp8_kv:  # clamp to the e4m3 range (scale 1.0), then cast, as _write_kv_cache does in XLA
+            cl = nl.ndarray((N, D), dtype=f32, buffer=nl.sbuf)
+            nisa.tensor_scalar(dst=cl, data=rows, op0=nl.minimum, operand0=FP8_KV_MAX, op1=nl.maximum,
+                               operand1=-FP8_KV_MAX)
+            q8 = nl.ndarray((N, D), dtype=cache.dtype, buffer=nl.sbuf)
+            nisa.tensor_copy(dst=q8, src=cl)
+            rows = q8
         flat = cache.reshape((nb * blk, D))
         nisa.dma_copy(dst=flat.ap(pattern=[[D, N], [1, D]], offset=0, vector_offset=slot_sb, indirect_dim=0),
                       src=rows, oob_mode=nisa.oob_mode.skip)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Gated DeltaNet chunked prefill as one NKI kernel (Qwen3.5 prefill, LNC1).
+"""Gated DeltaNet chunked prefill as one NKI kernel (Qwen3.5 prefill; LNC 1, or LNC 2 with the heads split over the 2 programs).
 
 Ported from the Qwen3.6-35B-A3B branch gdn-solve-kernel-local (vllm_neuron/functional/gated_delta_rule_full.py,
 gdn_full_prefill_kernel): the per-chunk math of torch_chunk_gated_delta_rule_masked (decay, M = kb@k^T, (I - M)^-1,
@@ -24,6 +24,8 @@ import nki.isa as nisa
 import nki.language as nl
 import torch
 import torch.nn.functional as F
+
+from vllm_neuron.utils.hardware_config import get_logical_nc_config
 
 
 def kernel_assert(condition, message=""):
@@ -195,6 +197,13 @@ def gdn_prefill_kernel(
     kernel_assert(pack >= 1 and C % pack == 0, "pack must divide C")
     kernel_assert(pack == 1 or (s0_h is None and gbatch and seg_sel is not None), "pack needs s0_h None, gbatch and seg_sel")
     NS = H * N * pack if pack > 1 else H  # final states: one per segment when packed
+    # LNC 2 (grid 2): the heads are split over the programs of the logical core. Each program loads the constants and
+    # computes the chains of its own heads. If H does not divide, program 0 computes all heads.
+    n_prog, pid = nl.num_programs(0), nl.program_id(0)
+    if H % n_prog == 0:
+        h_lo, h_hi = pid * (H // n_prog), (pid + 1) * (H // n_prog)
+    else:
+        h_lo, h_hi = (0, H) if pid == 0 else (0, 0)
 
     out_hbm = nl.ndarray((H, Tp, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
     state_hbm = nl.ndarray((NS, Dv, D) if state_vk else (NS, D, Dv), dtype=nl.float32, buffer=nl.shared_hbm)
@@ -253,7 +262,7 @@ def gdn_prefill_kernel(
         gexp_all = [None] * H            # per head: [C, N] exp(gcum)
         glast_all = [None] * H           # per head: [C, N] g_last broadcast down partitions
         glastD_all = [None] * H          # per head: [D, N] g_last broadcast (Stage 10, C-independent)
-        for h in range(H):
+        for h in range(h_lo, h_hi):
             # g_h[h] is [Tp] = N chunks of C contiguous: one DMA loads it as [N, C] (chunk i on partition i, its C values
             # contiguous), and a PE transpose gives [C, N] with chunk i in column i. (N single-column [C, 1] DMAs per head
             # serialized on the queue: ~250 us of start-up per call on trn2 at H = 4, N = 16; the values are the same.)
@@ -572,7 +581,7 @@ def gdn_prefill_kernel(
                     nisa.dma_copy(dst=state_hbm[base + s0 + s, 0:D, 0:Dv], src=blk[:, s * Dv:(s + 1) * Dv])
 
     body = _body_packed if pack > 1 else _body
-    _interleave((body(h, i) for h in range(H) for i in range(N)), interleave)
+    _interleave((body(h, i) for h in range(h_lo, h_hi) for i in range(N)), interleave)
 
     return out_hbm, state_hbm
 
@@ -772,6 +781,9 @@ def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, conv0=None, Dk=128
         lo, hi = max(i * C + s, 0), min(i * C + s + C, T)
         return (lo - (i * C + s), hi - (i * C + s)), (lo, hi)
     B_COL = CD + HV * Dv  # b_0 .. b_HV-1, then a_0 .. a_HV-1
+    # LNC 2 (grid 2): program p writes the chunks i with i % 2 == p (the gates of all chunks are computed by both, cheap)
+    n_prog = nl.num_programs(0) if nl.program_ndim() > 0 else 1
+    pid = nl.program_id(0) if nl.program_ndim() > 0 else 0
 
     # conv weights broadcast to every partition, one contiguous fp32 [C, CD] tile per tap
     w_sb = nl.ndarray((C, CD * KS), dtype=bf16, buffer=nl.sbuf)
@@ -822,10 +834,10 @@ def gdn_prefill_prologue_kernel(p, conv_w, mask, gate_params, conv0=None, Dk=128
             beta = nl.ndarray((C, N), dtype=f32, buffer=nl.sbuf)
             nisa.tensor_tensor(dst=beta, data1=beta_b, data2=m_sb, op=nl.multiply)
             betas.append(beta)
-            for i in range(N):
+            for i in range(pid, N, n_prog):
                 nisa.dma_copy(dst=g_h[b * HV + h, i * C:(i + 1) * C].reshape((C, 1)), src=g[:, i:i + 1], dge_mode=DGE)
 
-        for i in range(N):
+        for i in range(pid, N, n_prog):
             t0 = i * C
             # tap j: rows t0 - (KS - 1) + j .. + C - 1 (before the sequence: the conv state conv0, or zero)
             acc = nl.ndarray((C, CD), dtype=f32, buffer=nl.sbuf)
@@ -897,11 +909,11 @@ def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, c
     Tp = -(-T // C) * C  # the prologue's outputs are zero-padded to whole chunks (T not a multiple of 128: PREFILL_DN_PROLOGUE_ANY_T)
     assert (conv_state is None) == (initial_state is None), "a continued chunk passes both states"
     if conv_state is None:
-        q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, Dk=Dk, Dv=Dv, HV=HV, C=C)
+        q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[get_logical_nc_config()](p, conv_w, mask, gate_params, Dk=Dk, Dv=Dv, HV=HV, C=C)
         s0 = ()
     else:
         conv0 = conv_state.transpose(1, 2).contiguous().to(p.dtype)  # [B, K - 1, conv_dim], token-major
-        q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[1](p, conv_w, mask, gate_params, conv0, Dk=Dk, Dv=Dv,
+        q, k, kb, vb, g = wrap_nki(gdn_prefill_prologue_kernel)[get_logical_nc_config()](p, conv_w, mask, gate_params, conv0, Dk=Dk, Dv=Dv,
                                                                     HV=HV, C=C)
         s0 = (initial_state.to(torch.float32).reshape(B * HV, *initial_state.shape[2:]).contiguous(),)
     seg = gdn_pack_seg(T, C) if pack and conv_state is None else None
@@ -916,13 +928,13 @@ def chunk_gated_delta_rule_nki_from_proj(p, conv_w, mask, gate_params, Dk, Dv, c
 
         c = dict(H=G // P, N=1, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1, interleave=8, pack=P,
                  seg_sel=gdn_prefill_seg_sel(C, seg, p.device))
-        out, state = wrap_nki(gdn_prefill_kernel)[1](*(packed(t) for t in (q, k, kb, vb, g)),
+        out, state = wrap_nki(gdn_prefill_kernel)[get_logical_nc_config()](*(packed(t) for t in (q, k, kb, vb, g)),
                                                      *gdn_prefill_consts(C, Dk, p.device, seg=seg), **c,
                                                      state_vk=state_vk, copy_engine=gdn_copy_engine(),
                                                      psum_direct=gdn_psum_direct())
         out, state = gdn_prefill_unpack(out, state, B, HV, T, c, state_vk=state_vk)  # [B, T, HV, Dv], [B, HV, ..]
         return out.contiguous().to(p.dtype), state
-    out, state = wrap_nki(gdn_prefill_kernel)[1](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), *s0,
+    out, state = wrap_nki(gdn_prefill_kernel)[get_logical_nc_config()](q, k, kb, vb, g, *gdn_prefill_consts(C, Dk, p.device), *s0,
                                                  H=B * HV, N=Tp // C, C=C, D=Dk, Dv=Dv, inv_ndb=3, gbatch=1,
                                                  interleave=8, state_vk=state_vk, copy_engine=gdn_copy_engine(),
                                                  psum_direct=gdn_psum_direct())
@@ -948,7 +960,7 @@ def chunk_gated_delta_rule_nki(query, key, value, g, beta, chunk_size=128, state
     tensors, c = gdn_prefill_inputs(query, key, value, g, beta, chunk_size, pack=pack and initial_state is None)
     if initial_state is not None:
         tensors = tensors + (initial_state.to(torch.float32).reshape(B * H, *initial_state.shape[2:]).contiguous(),)
-    out, state = wrap_nki(gdn_prefill_kernel)[1](*tensors, **c, state_vk=state_vk, copy_engine=gdn_copy_engine(),
+    out, state = wrap_nki(gdn_prefill_kernel)[get_logical_nc_config()](*tensors, **c, state_vk=state_vk, copy_engine=gdn_copy_engine(),
                                                  psum_direct=gdn_psum_direct())
     out, state = gdn_prefill_unpack(out, state, B, H, T, c, state_vk=state_vk)
     return out.contiguous().to(query.dtype), state

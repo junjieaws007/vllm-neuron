@@ -49,6 +49,10 @@ class Qwen3_5MoeConfig:
     linear_num_key_heads: int = 16
     linear_num_value_heads: int = 64
 
+    # "float8_e4m3fn": routed expert weights are block-wise FP8 in HBM (a checkpoint from convert_fp8.py --mode neuron:
+    # fused experts halved into the e4m3 range plus [E, rows/128, cols/128] fp32 block scales). None: bf16 experts.
+    expert_weight_dtype: str | None = None
+
     pad_token_id: int | None = None
     bos_token_id: int | None = None
     eos_token_id: int | list[int] | None = None

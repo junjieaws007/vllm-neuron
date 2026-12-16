@@ -171,6 +171,18 @@ def shared_expert_down_weight_loader(
     return SafetensorsWeightLoader(transform=transform)
 
 
+def _k_head_rows(rank: int, num_shards: int, num_k_heads: int, head_k_dim: int) -> tuple[int, int]:
+    """The Q / K checkpoint rows [k0, k1) of a rank's K heads. num_shards: the number of V shards (the TP world).
+    num_shards <= num_k_heads: each rank holds num_k_heads / num_shards K heads. Else each rank holds one K head, and
+    num_shards / num_k_heads consecutive ranks share it."""
+    if num_shards <= num_k_heads:
+        assert num_k_heads % num_shards == 0, (num_k_heads, num_shards)
+        per = num_k_heads // num_shards
+        return rank * per * head_k_dim, (rank + 1) * per * head_k_dim
+    k = rank * num_k_heads // num_shards
+    return k * head_k_dim, (k + 1) * head_k_dim
+
+
 def deltanet_qkv_weight_loader(
     key_dim: int,
     num_k_heads: int,
@@ -190,10 +202,9 @@ def deltanet_qkv_weight_loader(
         k_full = full[key_dim:key_dim * 2, :]
         v_full = full[key_dim * 2:, :]
 
-        num_v_heads = len(v_full) // value_dim_per_rank
-        k_head_idx = rank * num_k_heads // num_v_heads
-        q_shard = q_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :]
-        k_shard = k_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :]
+        k0, k1 = _k_head_rows(rank, len(v_full) // value_dim_per_rank, num_k_heads, head_k_dim)
+        q_shard = q_full[k0:k1, :]
+        k_shard = k_full[k0:k1, :]
 
         v_start = rank * value_dim_per_rank
         v_shard = v_full[v_start:v_start + value_dim_per_rank, :]
@@ -221,10 +232,9 @@ def deltanet_conv_weight_loader(
         k_full = full[key_dim:key_dim * 2, :, :]
         v_full = full[key_dim * 2:, :, :]
 
-        num_v_heads = len(v_full) // value_dim_per_rank
-        k_head_idx = rank * num_k_heads // num_v_heads
-        q_shard = q_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :, :]
-        k_shard = k_full[k_head_idx * head_k_dim:(k_head_idx + 1) * head_k_dim, :, :]
+        k0, k1 = _k_head_rows(rank, len(v_full) // value_dim_per_rank, num_k_heads, head_k_dim)
+        q_shard = q_full[k0:k1, :, :]
+        k_shard = k_full[k0:k1, :, :]
 
         v_start = rank * value_dim_per_rank
         v_shard = v_full[v_start:v_start + value_dim_per_rank, :, :]

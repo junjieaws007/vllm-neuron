@@ -45,17 +45,8 @@ from vllm_neuron.utils.weight_loader import (
 from transformers import PretrainedConfig
 from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 from vllm_neuron.model.qwen3_vl.vision_encoder_bf16 import Qwen3VLVisionModel
-from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import (
-    compute_block_bounds,
-    compute_unpack_indices,
-    ffd_pack_images,
-    scatter_to_blocks,
-    select_vision_bucket,
-)
-from vllm_neuron.model.qwen3_vl.utils.vision_preprocessing import (
-    compute_position_indices_and_weights,
-    compute_rotary_pos_emb,
-)
+from vllm_neuron.model.qwen3_vl.model_common import Qwen3VLGenerationMixin, _vision_pack_reserve_blocks
+from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import BlockPackBuffer
 
 from nkilib.core.utils.common_types import (
     ActFnType,
@@ -105,8 +96,64 @@ from .weight_loaders_bf16 import (
     shared_expert_down_weight_loader,
 )
 from vllm_neuron.functional.moe.router import RouterComputationOrder
+from vllm_neuron.utils.dtype_utils import FP8_CLAMP_MAX
+
+# The fp8 KV cache clamp is the largest finite value of the fp8 type of the target: 240 on trn2 (e4m3), 448 on
+# trn3 (e4m3fn). A value above 240 does not fit in the trn2 e4m3 type.
+FP8_KV_MAX = FP8_CLAMP_MAX
+# The fp8 KV cache has one static K / V scale of 1.0. The XLA cache write only clamps and casts, the decode kernels get
+# k_scale = v_scale = 1.0, and the prefill reads cast the e4m3 values to bf16. These are exact only at scale 1.0, so
+# check_fp8_kv_scale refuses any other scale.
+FP8_KV_SCALE = 1.0
+_KV_SCALE_SUFFIXES = (".k_scale", ".v_scale", ".kv_scale")
 
 logger = logging.getLogger(__name__)
+
+
+def check_fp8_kv_scale(checkpoint_path: str | None, calculate_kv_scales: bool = False) -> None:
+    """Make sure that an fp8 KV cache can use the static scale FP8_KV_SCALE (1.0). Raise ValueError if
+    --calculate-kv-scales is set, if the checkpoint config.json declares a kv_cache_scheme, or if the checkpoint has a
+    k_scale / v_scale / kv_scale tensor with a value other than 1.0. A path without config.json or safetensors is
+    not examined."""
+    if calculate_kv_scales:
+        raise ValueError(
+            "Qwen3.5 fp8 KV cache has only a static K / V scale of 1.0, but calculate_kv_scales is set. "
+            "Remove --calculate-kv-scales.")
+    if not checkpoint_path or not os.path.isdir(checkpoint_path):
+        return
+    import json
+
+    from safetensors import safe_open
+
+    cfg_path = os.path.join(checkpoint_path, "config.json")
+    if os.path.isfile(cfg_path):
+        with open(cfg_path) as fh:
+            cfg = json.load(fh)
+        for c in (cfg, cfg.get("text_config") or {}):
+            scheme = (c.get("quantization_config") or {}).get("kv_cache_scheme")
+            if scheme:
+                raise ValueError(
+                    f"The checkpoint declares kv_cache_scheme {scheme}. Qwen3.5 fp8 KV cache has only a static scale "
+                    f"of 1.0. Use --kv-cache-dtype auto with this checkpoint.")
+    index = os.path.join(checkpoint_path, "model.safetensors.index.json")
+    if os.path.isfile(index):
+        with open(index) as fh:
+            weight_map = json.load(fh)["weight_map"]
+    else:
+        files = sorted(f for f in os.listdir(checkpoint_path) if f.endswith(".safetensors"))
+        weight_map = {}
+        for f in files:
+            with safe_open(os.path.join(checkpoint_path, f), framework="pt", device="cpu") as st:
+                weight_map.update({k: f for k in st.keys()})
+    for name, f in sorted(weight_map.items()):
+        if not name.endswith(_KV_SCALE_SUFFIXES):
+            continue
+        with safe_open(os.path.join(checkpoint_path, f), framework="pt", device="cpu") as st:
+            value = st.get_tensor(name).float()
+        if not bool((value == FP8_KV_SCALE).all()):
+            raise ValueError(
+                f"The checkpoint has the KV cache scale {name} = {value.flatten()[:4].tolist()}. Qwen3.5 fp8 KV cache "
+                f"has only a static scale of {FP8_KV_SCALE}. Use --kv-cache-dtype auto with this checkpoint.")
 
 
 # =============================================================================
@@ -127,7 +174,9 @@ class Qwen3_5MoeRMSNorm(nn.Module):
         hidden_states = hidden_states.to(torch.float32)
         variance = hidden_states.pow(2).mean(-1, keepdim=True)
         hidden_states = hidden_states * torch.rsqrt(variance + self.variance_epsilon)
-        return ((1.0 + self.weight.float()) * hidden_states).to(input_dtype)
+        out = (1.0 + self.weight.float()) * hidden_states
+        # out_fp32: the final norm before an fp32 LM head (VLLM_NEURON_BACKEND_QWEN35_LM_HEAD_FP32) keeps fp32 rows.
+        return out if getattr(self, "out_fp32", False) else out.to(input_dtype)
 
 
 # =============================================================================
@@ -318,6 +367,19 @@ def gdn_prefill_min_t() -> int:
     return v if v is not None else (64 if _BF16_CHECKPOINT else 129)
 
 
+# Block size of the block-wise FP8 expert weights (Qwen3.5 FP8 checkpoints: 128 x 128 weight_scale_inv blocks).
+FP8_BLOCK = 128
+
+
+def fp8_block_dequant(w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    """bf16 weights from FP8 expert weights w [E, R, C] and their block scales s [E, R/128, C/128] (fp32). A fp8 value
+    (4 significant bits) times a bf16 scale is exact in 12 bits, so the bf16 product rounds once, as the fp32 product
+    rounded to bf16 does (the HF reference checkpoint's dequantization)."""
+    E, R, C = w.shape
+    wb = w.to(torch.bfloat16).reshape(E, R // FP8_BLOCK, FP8_BLOCK, C // FP8_BLOCK, FP8_BLOCK)
+    return (wb * s.to(torch.bfloat16)[:, :, None, :, None]).reshape(E, R, C)
+
+
 def unloaded_parameters(module: nn.Module) -> list[str]:
     """Names of module's parameters still on the meta device: not loaded. load_weights loads with strict=False, which drops
     unmapped checkpoint keys and missing parameters silently (a checkpoint under another key prefix would load nothing)."""
@@ -348,6 +410,10 @@ def bf16_switch(value: bool | None) -> bool:
     prefill: the GDN kernel, bf16 all-reduces and matmuls, the norm kernel, router sharding, the fused MoE all-reduce,
     sequence-parallel prefill, the data-parallel shared expert): an explicit value wins; unset (None) means on for the bf16 checkpoint (accuracy-neutral in
     the GPU teacher-forced score) and off for MXFP4 W4A4 (trn3 has its own defaults)."""
+    if value is None and envs.VLLM_NEURON_BACKEND_QWEN35_BF16_STACK is not None:
+        return bool(envs.VLLM_NEURON_BACKEND_QWEN35_BF16_STACK) and _BF16_CHECKPOINT
+    if value is None and envs.VLLM_NEURON_CPU_MODE and not os.environ.get("NKI_SIMULATOR"):
+        return False  # CPU mode without the NKI simulator: the torch reference path (several switches select NKI kernels)
     return _BF16_CHECKPOINT if value is None else value
 
 
@@ -383,7 +449,7 @@ def _prefill_rows(t: torch.Tensor) -> bool:
 
 # Prefill router sharding pays from here: trn3 TP128, 60L: b128 4 x 2048-token steps TTFT 47.1 -> 42.4 s, but a
 # 2176-token b1 prefill 474 -> 484 ms (17 rows per rank: the affinity all-gathers cost more than the routing saves).
-ROUTER_SP_MIN_ROWS = 4096
+ROUTER_SP_MIN_ROWS = 2048
 
 _EPLB_MAPS = {}
 
@@ -494,7 +560,7 @@ def prefill_rms_norm(norm: nn.Module, x: torch.Tensor) -> torch.Tensor:
         from .prefill_norm_kernel import rms_norm_prefill_kernel
 
         g3 = split_gamma_bf16x3(1.0 + norm.weight.float(), check=False)
-        return wrap_nki(rms_norm_prefill_kernel)[1](x.reshape(-1, x.shape[-1]), g3).reshape(x.shape)
+        return wrap_nki(rms_norm_prefill_kernel)[get_logical_nc_config()](x.reshape(-1, x.shape[-1]), g3).reshape(x.shape)
     return norm(x)
 
 
@@ -681,7 +747,7 @@ def _place_row_group(y: torch.Tensor, g: torch.Tensor, G: int) -> torch.Tensor:
 
 
 def _prefill_slots_for_row_group(slot_mapping: torch.Tensor, tok_row_groups: torch.Tensor, rank: torch.Tensor,
-                                 group_size: int) -> torch.Tensor:
+                                 group_size: int, mine: torch.Tensor | None = None) -> torch.Tensor:
     """Row-group-local KV (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV; the runner passes tok_row_groups on prefill
     steps only then): this rank keeps the K/V of its own row group's requests only, so with per-group block pools
     (group-local block ids) no other group's tokens land in its blocks. slot_mapping [T] -> -1 (paged_slot_indices sends
@@ -689,7 +755,8 @@ def _prefill_slots_for_row_group(slot_mapping: torch.Tensor, tok_row_groups: tor
     [T] int32 is each token's request's group (-1 for a padding sequence), built once per step by the runner: repeating
     per-sequence groups in the graph (repeat_interleave) cost ~185 ms per 128-sequence prefill step on trn3."""
     assert tok_row_groups.shape == slot_mapping.shape, (tuple(tok_row_groups.shape), tuple(slot_mapping.shape))
-    mine = rank.reshape(-1)[:1].to(torch.int64) // group_size
+    if mine is None:  # KVDP-local KV passes the rank's pool (Qwen3_5MoeAttention._kv_pool)
+        mine = rank.reshape(-1)[:1].to(torch.int64) // group_size
     return torch.where(tok_row_groups.to(torch.int64) == mine, slot_mapping, torch.full_like(slot_mapping, -1))
 
 
@@ -1062,7 +1129,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
                                              and T >= gdn_prefill_min_t())
         return bool(dn_prologue_switch(self.hidden_size, self.num_k_heads, self.num_v_heads)
                     and bf16_switch(envs.VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_KERNEL) and t_ok and not _DEBUG_DECODE
-                    and self.num_k_heads_per_rank == 1 and self.num_v_heads_per_rank in (1, 2)
+                    and self.num_k_heads_per_rank == 1 and self.num_v_heads_per_rank in (1, 2, 4)
                     and getattr(self, "recurrent_chunk0_cache", None) is None
                     and getattr(self, "qkv_conv_debug", None) is None
                     and (attention_mask is None or attention_mask.shape[1] == T))
@@ -1213,7 +1280,7 @@ class Qwen3_5MoeGatedDeltaNet(nn.Module):
             if keep_attrs:
                 self.recurrent_state = final_state.detach()
             if state_slots is not None and getattr(self, "recurrent_state_cache", None) is not None:
-                self.recurrent_state_cache.index_copy_(0, state_slots[:B].to(torch.long), final_state.detach().to(self.recurrent_state_cache.dtype))
+                (self._write_recurrent_state if hasattr(self, "_write_recurrent_state") else lambda s, x: self.recurrent_state_cache.index_copy_(0, s.to(torch.long), x.to(self.recurrent_state_cache.dtype)))(state_slots[:B], final_state.detach())
             out = self._prefill_out(out, z, B, T, _rank)
             return (out, final_state.detach(), conv_state_new) if return_states else out
         if conv_shift:
@@ -1604,6 +1671,16 @@ class Qwen3_5MoeAttention(nn.Module):
         self.num_key_value_groups = (
             self.num_attention_heads_per_rank // self.num_key_value_heads_per_rank
         )
+        # KV block pools (row-group-local KV): one per row group, or with KVDP-local KV one per (row group, KVDP
+        # slice): rank r keeps the K/V of the rows its KVDP attention reads only (_kv_pool).
+        self.kvdp_local_kv = bool(envs.VLLM_NEURON_BACKEND_QWEN35_KVDP_LOCAL_KV)
+        self.num_kv_pool_groups = self.num_attn_row_groups * (self.num_kv_replicas if self.kvdp_local_kv else 1)
+        if self.kvdp_local_kv:
+            assert envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV and \
+                envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_KV_POOLS, (
+                    "KVDP-local KV needs ROW_GROUP_LOCAL_KV and ROW_GROUP_KV_POOLS")
+            assert self.num_kv_replicas > 1 and self.num_attention_heads_per_rank == 1 and \
+                self.num_key_value_heads_per_rank == 1, ("KVDP-local KV: one q and one kv head per rank")
         check_row_group_local_kv(self.num_attn_row_groups)
 
         q_size = self.num_attention_heads_per_rank * self.head_dim
@@ -1688,6 +1765,11 @@ class Qwen3_5MoeAttention(nn.Module):
         block_indices_for_put = block_indices.repeat(num_kv_heads)
         position_indices_for_put = position_indices.repeat(num_kv_heads)
 
+        if self.k_cache.dtype == torch.float8_e4m3fn:
+            # fp8 KV cache (--kv-cache-dtype fp8): static scale 1.0 (no checkpoint k/v scales, vLLM's default), so
+            # quantize = clamp to the e4m3 range + cast, as attention_block_tkg quantizes the active K/V
+            k_flat = k_flat.float().clamp(-FP8_KV_MAX, FP8_KV_MAX)
+            v_flat = v_flat.float().clamp(-FP8_KV_MAX, FP8_KV_MAX)
         self.k_cache.index_put_(
             (block_indices_for_put, head_indices_for_put, position_indices_for_put),
             k_flat.to(self.k_cache.dtype),
@@ -1775,7 +1857,8 @@ class Qwen3_5MoeAttention(nn.Module):
 
         tok_row_groups = attn_metadata[layer_name].get("tok_row_groups")
         if tok_row_groups is not None and rank is not None:  # row-group-local KV: this group's requests only
-            slot_mapping = _prefill_slots_for_row_group(slot_mapping, tok_row_groups, rank, self.attn_tp_size)
+            slot_mapping = _prefill_slots_for_row_group(slot_mapping, tok_row_groups, rank, self.attn_tp_size,
+                                                        mine=self._kv_pool(rank))
         k_flat = k.reshape(-1, self.head_dim)
         v_flat = v.reshape(-1, self.head_dim)
         self._write_kv_cache(
@@ -1921,9 +2004,17 @@ class Qwen3_5MoeAttention(nn.Module):
         """Row-group-local KV (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): this rank's pool holds only its row
         group's blocks, so the rows of the other groups (rows [g N / G, (g + 1) N / G) are group g's) get slot `pad`
         and are not written here. slots: [N] group-local slot ids."""
-        G = self.num_attn_row_groups
-        rows = torch.arange(slots.shape[0], device=slots.device) // (slots.shape[0] // G)
-        return torch.where(rows == self._row_group(rank), slots, torch.full_like(slots, pad))
+        P = self.num_kv_pool_groups
+        rows = torch.arange(slots.shape[0], device=slots.device) // (slots.shape[0] // P)
+        return torch.where(rows == self._kv_pool(rank), slots, torch.full_like(slots, pad))
+
+    def _kv_pool(self, rank: torch.Tensor) -> torch.Tensor:
+        """[1] int64: the KV block pool of this rank: its row group, or with KVDP-local KV row group * K + its
+        KVDP slice (rank % K: the K ranks sharing a kv head in a row group are consecutive)."""
+        if not self.kvdp_local_kv:
+            return self._row_group(rank)
+        K = self.num_kv_replicas
+        return self._row_group(rank) * K + rank.reshape(-1)[:1].to(torch.int64) % K
 
     def forward_decode(
         self,
@@ -1993,6 +2084,7 @@ class Qwen3_5MoeAttention(nn.Module):
             v = v.view(tokens, nkh, self.head_dim).transpose(0, 1)
             _, k = apply_rotary_pos_emb(k, k, cos, sin)
             if envs.VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV:
+                assert not self.kvdp_local_kv, "KVDP-local KV: decode runs in the GK (KVDP attention) only"
                 slot_mapping = self._group_local_slots(slot_mapping, rank, -1)  # PAD_SLOT_ID: the null block
             self._write_kv_cache(
                 k.reshape(-1, self.head_dim), v.reshape(-1, self.head_dim), slot_mapping, block_size, nkh,
@@ -2016,7 +2108,7 @@ class Qwen3_5MoeAttention(nn.Module):
                 output = output * self._first_group_mask(rank, output.dtype)
 
         if self.attn_tp_size > 1:
-            output = self.attn_group.all_reduce(output.float()).to(self.dtype)
+            output = self.attn_group.all_reduce(output.to(self.dtype) if envs.VLLM_NEURON_BACKEND_QWEN35_DECODE_AR_BF16 else output.float()).to(self.dtype)
 
         return output
 
@@ -2045,6 +2137,12 @@ class Qwen3_5MoeAttention(nn.Module):
         gate = torch.sigmoid((X @ self.gate_weight).reshape(B * S_decode, -1))
         W_qkv_no_gate = self.qkv_weight  # [H, q_size + 2*kv_size]
 
+        # fp8 KV cache: the kernel quantizes the active K/V and reads the fp8 prior with these scales (1.0: no
+        # dequant correction of softmax_scale or the output)
+        kv_scales = {}
+        if k_cache.dtype == torch.float8_e4m3fn:
+            one = torch.full((1, 1), FP8_KV_SCALE, dtype=torch.float32, device=X.device)
+            kv_scales = dict(k_scale=one, v_scale=one)
         # Run attention kernel without O projection
         output, K_new, V_new = NF.attention_decode(
             X=X, W_qkv=W_qkv_no_gate,
@@ -2062,6 +2160,7 @@ class Qwen3_5MoeAttention(nn.Module):
             update_cache=False,
             W_out=None,
             transposed_out=False, out_in_sb=False,
+            **kv_scales,
         )
 
         # Apply gate and O projection manually
@@ -2129,23 +2228,47 @@ class Qwen3_5MoeExperts(nn.Module):
             torch.empty(self.hidden_size, self.total_num_experts, dtype=torch.bfloat16)
         )
 
-        # Routed expert weights
+        # Routed expert weights. FP8 experts (config.expert_weight_dtype, convert_fp8.py --mode neuron): float8_e4m3fn
+        # weights (values <= 240, so trn2's float8_e4m3 reads the same bits) with fp32 128 x 128 block scales.
+        # "float8_e4m3fn": 128 x 128 block scales; "float8_e4m3fn_channel": per-output-channel scales (re-quantized by
+        # convert_fp8.py --mode neuron-channel), which prefill passes to nkilib's FP8 moe_cte (shard_on_i).
+        w_kind = getattr(config, "expert_weight_dtype", None)
+        self.fp8_experts = w_kind in ("float8_e4m3fn", "float8_e4m3fn_channel")
+        self.fp8_channel = w_kind == "float8_e4m3fn_channel"
+        w_dtype = torch.float8_e4m3fn if self.fp8_experts else config.torch_dtype
         self.gate_up_proj_weight = nn.Parameter(
             torch.empty(
                 self.num_local_experts,
                 self.hidden_size,
                 self.intermediate_size_per_rank * 2,
-                dtype=config.torch_dtype,
-            )
+                dtype=w_dtype,
+            ),
+            requires_grad=False,
         )
         self.down_proj_weight = nn.Parameter(
             torch.empty(
                 self.num_local_experts,
                 self.intermediate_size_per_rank,
                 self.hidden_size,
-                dtype=config.torch_dtype,
-            )
+                dtype=w_dtype,
+            ),
+            requires_grad=False,
         )
+        if self.fp8_channel:
+            self.gate_up_proj_scale = nn.Parameter(torch.empty(
+                self.num_local_experts, 1, self.intermediate_size_per_rank * 2, dtype=torch.float32), requires_grad=False)
+            self.down_proj_scale = nn.Parameter(torch.empty(
+                self.num_local_experts, 1, self.hidden_size, dtype=torch.float32), requires_grad=False)
+        elif self.fp8_experts:
+            bs = FP8_BLOCK
+            assert self.hidden_size % bs == 0 and self.intermediate_size_per_rank % bs == 0, (
+                f"FP8 experts need 128-aligned blocks: H {self.hidden_size}, I per rank {self.intermediate_size_per_rank}")
+            self.gate_up_proj_scale = nn.Parameter(torch.empty(
+                self.num_local_experts, self.hidden_size // bs, self.intermediate_size_per_rank * 2 // bs,
+                dtype=torch.float32), requires_grad=False)
+            self.down_proj_scale = nn.Parameter(torch.empty(
+                self.num_local_experts, self.intermediate_size_per_rank // bs, self.hidden_size // bs,
+                dtype=torch.float32), requires_grad=False)
         # Static EPLB for the bf16 prefill (VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MAP), in the layers the map covers: one
         # [slots, ...] expert tensor per projection (this rank's contiguous experts first, then its replica slots), loaded
         # instead of the [num_local_experts, ...] ones; after the load those become views of its first slots (bind_eplb_views)
@@ -2210,6 +2333,8 @@ class Qwen3_5MoeExperts(nn.Module):
                 torch.empty(self.hidden_size, i_full * 2, dtype=config.torch_dtype))
             self.shared_down_full_weight = nn.Parameter(torch.empty(i_full, self.hidden_size, dtype=config.torch_dtype))
 
+        if self.fp8_experts:
+            assert not self.eplb_slots and self.expert_perm is None, "FP8 experts: no static EPLB / expert permutation"
         self._setup_weight_loaders()
 
     def _setup_eplb_weight_loaders(self):
@@ -2301,6 +2426,22 @@ class Qwen3_5MoeExperts(nn.Module):
                     ep_end=ep_end,
                 ),
             )
+            if self.fp8_channel:
+                # Per-output-channel scales: checkpoint [E, 2I, 1] / [E, H, 1] -> [E_L, 1, 2I/TP] / [E_L, 1, H].
+                set_weight_loader(self.gate_up_proj_scale, expert_gate_up_weight_loader(
+                    num_experts=self.num_local_experts, shard_size=self.intermediate_size_per_rank * 2,
+                    num_shards=self.tp_degree, fused=True, ep_start=ep_start, ep_end=ep_end))
+                set_weight_loader(self.down_proj_scale, SafetensorsWeightLoader(
+                    transform=lambda slices, rank, a=ep_start, b=ep_end: (
+                        slices[0][a:b] if a is not None else slices[0][:]).transpose(1, 2).contiguous()))
+            elif self.fp8_experts:
+                # The block scales shard like their weights, in units of 128 x 128 blocks.
+                set_weight_loader(self.gate_up_proj_scale, expert_gate_up_weight_loader(
+                    num_experts=self.num_local_experts, shard_size=self.intermediate_size_per_rank * 2 // FP8_BLOCK,
+                    num_shards=self.tp_degree, fused=True, ep_start=ep_start, ep_end=ep_end))
+                set_weight_loader(self.down_proj_scale, expert_down_weight_loader(
+                    num_experts=self.num_local_experts, shard_size=self.intermediate_size_per_rank // FP8_BLOCK,
+                    num_shards=self.tp_degree, fused=True, ep_start=ep_start, ep_end=ep_end))
         if self.eplb_slots:
             self._setup_eplb_weight_loaders()
 
@@ -2369,6 +2510,17 @@ class Qwen3_5MoeExperts(nn.Module):
             and self.ep_degree > 1
             and self.num_local_experts >= 2
             and self.shared_intermediate_size_per_rank <= 32
+        )
+
+    def _use_fp8_moe_block_tkg(self, hidden_states: torch.Tensor) -> bool:
+        """nkilib moe_block_tkg with FP8 row quantization for the decode MoE: per-channel FP8 experts
+        (expert_weight_dtype "float8_e4m3fn_channel"), LNC 2 and VLLM_NEURON_BACKEND_QWEN35_FP8_MOE_TKG (default on).
+        Else _routed_decode_fp8 (XLA dequantization, slow)."""
+        return (
+            can_run_kernel(hidden_states)
+            and envs.VLLM_NEURON_BACKEND_QWEN35_FP8_MOE_TKG
+            and self.fp8_channel
+            and get_logical_nc_config() == 2
         )
 
     def _bf16_moe_block_decode(self, hidden_states: torch.Tensor, ep_rank: torch.Tensor) -> torch.Tensor:
@@ -2489,6 +2641,55 @@ class Qwen3_5MoeExperts(nn.Module):
             and self.moe_group is self.tp_group
         )
 
+    def routed_expert_weights(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's routed expert weights in bf16: [E_L, H, 2 I] and [E_L, I, H] (FP8 experts: dequantized)."""
+        if not self.fp8_experts:
+            return self.gate_up_proj_weight, self.down_proj_weight
+        return (self._fp8_dequant(self.gate_up_proj_weight, self.gate_up_proj_scale),
+                self._fp8_dequant(self.down_proj_weight, self.down_proj_scale))
+
+    def _fp8_dequant(self, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        """bf16 [E, R, C] from FP8 weights and their scales (block [E, R/128, C/128] or per-channel [E, 1, C])."""
+        if self.fp8_channel:
+            return (w.to(torch.float32) * s).to(torch.bfloat16)
+        return fp8_block_dequant(w, s)
+
+    def _routed_decode_fp8(self, hidden_states: torch.Tensor, ep_rank: torch.Tensor) -> torch.Tensor:
+        """FP8 experts, decode: this rank's routed partial [T, H] (before the MoE all-reduce). HF's Qwen3_5Moe routing:
+        bf16 router logits, fp32 softmax, top-k, renormalized. T * top_k <= E_L: each top-k slot gathers its expert's
+        FP8 weights (a slot whose expert is on another rank gathers expert 0 with weight 0) and dequantizes only those;
+        else all local experts are dequantized."""
+        bf = torch.bfloat16
+        x = hidden_states.reshape(-1, self.hidden_size)
+        T, k, E_L, I = x.shape[0], self.num_experts_per_token, self.num_local_experts, self.intermediate_size_per_rank
+        normed = self.post_attention_layernorm(x).to(bf)
+        probs = torch.softmax((normed @ self.router_weight.to(bf)).float(), dim=-1)
+        top_w, top_i = probs.topk(k, dim=-1)
+        if self.norm_topk_prob:
+            top_w = top_w / top_w.sum(dim=-1, keepdim=True)
+        top_w = top_w.to(bf).float()  # HF casts the routing weights to the hidden dtype
+        local = top_i - ep_rank.reshape(1, 1).to(top_i.dtype) * E_L
+        is_local = (local >= 0) & (local < E_L)
+        w = torch.where(is_local, top_w, torch.zeros_like(top_w))
+        if T * k <= E_L:
+            idx = torch.where(is_local, local, torch.zeros_like(local)).reshape(-1)
+            gu = self._fp8_dequant(self.gate_up_proj_weight.index_select(0, idx), self.gate_up_proj_scale.index_select(0, idx))
+            dn = self._fp8_dequant(self.down_proj_weight.index_select(0, idx), self.down_proj_scale.index_select(0, idx))
+            xs = normed.repeat_interleave(k, dim=0).unsqueeze(1)  # [T k, 1, H]
+            h = torch.bmm(xs, gu)  # [T k, 1, 2 I]
+            act = torch.nn.functional.silu(h[..., :I]) * h[..., I:]
+            out = torch.bmm(act, dn).squeeze(1).float()  # [T k, H]
+            out = (out * w.reshape(-1, 1)).reshape(T, k, self.hidden_size).sum(dim=1)
+        else:
+            gu, dn = self.routed_expert_weights()
+            h = torch.einsum("th,ehi->eti", normed, gu)
+            act = torch.nn.functional.silu(h[..., :I]) * h[..., I:]
+            out_e = torch.einsum("eti,eih->eth", act, dn).float()  # [E_L, T, H]
+            aff = torch.zeros(T, E_L, dtype=torch.float32, device=x.device)
+            aff = aff.scatter_add(1, torch.where(is_local, local, torch.zeros_like(local)), w)
+            out = torch.einsum("eth,te->th", out_e, aff)
+        return out.to(hidden_states.dtype)
+
     def forward_decode(self, hidden_states: torch.Tensor, rank: torch.Tensor):
         # These decode paths take this rank's experts as the contiguous column block ep_rank * E_L .. (row_block_kernel,
         # moe_tkg / moe_block_tkg rank_id): wrong columns for a permuted layer. The layer kernels and the giga kernel
@@ -2524,10 +2725,37 @@ class Qwen3_5MoeExperts(nn.Module):
             if use_dynamic else {}
         )
 
-        if self._use_bf16_moe_block(hidden_states):
+        if self.fp8_experts and self._use_fp8_moe_block_tkg(hidden_states):
+            # FP8 experts with per-channel scales: nkilib moe_block_tkg in FP8 row quantization (the same fused norm,
+            # router and all-expert MoE as the bf16 path, with FP8 weights and their scales).
+            routed_output = NF.moe_block_tkg(
+                inp=hidden_states.unsqueeze(0),
+                gamma=(1.0 + self.post_attention_layernorm.weight).unsqueeze(0).to(torch.float32),
+                router_weights=self.router_weight,
+                expert_gate_up_weights=self.gate_up_proj_weight.reshape(
+                    self.num_local_experts, self.hidden_size, 2, self.intermediate_size_per_rank),
+                expert_down_weights=self.down_proj_weight,
+                expert_gate_up_weights_scale=self.gate_up_proj_scale.reshape(
+                    self.num_local_experts, 2, self.intermediate_size_per_rank),
+                expert_down_weights_scale=self.down_proj_scale.reshape(self.num_local_experts, self.hidden_size),
+                rank_id=rank_id,
+                top_k=self.num_experts_per_token,
+                eps=self.rms_norm_eps,
+                router_act_fn=RouterActFnType.SOFTMAX,
+                router_pre_norm=True,
+                norm_topk_prob=self.norm_topk_prob,
+                expert_affinities_scaling_mode=ExpertAffinityScaleMode.POST_SCALE,
+                hidden_act_fn=ActFnType.SiLU,
+                router_mm_dtype=nl.bfloat16,
+                is_all_expert=True,
+                skip_router_logits=True,
+                **dynamic_kwargs,
+            )
+        elif self.fp8_experts:
+            routed_output = self._routed_decode_fp8(hidden_states, ep_rank)
+        elif self._use_bf16_moe_block(hidden_states):
             return self._bf16_moe_block_decode(hidden_states, ep_rank)
-
-        if get_logical_nc_config() == 1:
+        elif get_logical_nc_config() == 1:
             # nkilib moe_block_tkg needs 2 programs for bf16 weights. At LNC-1, run the norm, the
             # router and the all-expert MoE TKG separately, with the same math.
             routed_output = self._routed_decode_lnc1(hidden_states, rank_id)
@@ -2776,9 +3004,9 @@ class Qwen3_5MoeExperts(nn.Module):
             self._token_position_sample_debug.copy_(_fit(_tpti, self._token_position_sample_debug.shape[0]))
 
         num_tokens = hidden_states.shape[0]
-        num_static_block = math.ceil(
-            num_tokens * self.num_experts_per_token / self.ep_degree / block
-        )
+        num_static_block = max(math.ceil(num_tokens * self.num_experts_per_token / self.ep_degree / block), min(  # MOE_STATIC_PER_EXPERT:
+            self.num_local_experts, math.ceil(num_tokens * self.num_experts_per_token / block))  # one block per local expert
+            if envs.VLLM_NEURON_BACKEND_QWEN35_MOE_STATIC_PER_EXPERT else 0)  # static ~0.12 ms vs loop ~0.17 ms a block (trn2)
 
         # moe_cte indexes hidden_states via block-aligned token_position_to_id, which can
         # reference positions up to block_size beyond num_tokens for short sequences. Pad
@@ -2806,18 +3034,29 @@ class Qwen3_5MoeExperts(nn.Module):
             if envs.VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID
             else MoECTEImplementation.shard_on_block
         )
+        fp8_kernel = self.fp8_channel and not use_eplb and can_run_kernel(moe_hidden)
+        fp8_scales = {}
+        if fp8_kernel:
+            # nkilib FP8 moe_cte (FP8 weights, per-channel scales): shard_on_i or, at MOE_CTE_HYBRID, shard_on_i_hybrid (the non-empty blocks only). shard_on_block drops the scales.
+            # 8192 rows on trn2 LNC 2: 271 worst-case blocks, 24 non-empty; shard_on_i 27.4 ms, hybrid 3.6 ms per layer, same output.
+            implementation = MoECTEImplementation.shard_on_i_hybrid if envs.VLLM_NEURON_BACKEND_QWEN35_MOE_CTE_HYBRID else MoECTEImplementation.shard_on_i
+            routed_gu, routed_dn = self.gate_up_proj_weight, self.down_proj_weight
+            fp8_scales = dict(gate_up_proj_scale=self.gate_up_proj_scale, down_proj_scale=self.down_proj_scale)
+        else:  # bf16 weights (FP8 experts without the kernel, e.g. on CPU: dequantized)
+            routed_gu, routed_dn = (None, None) if use_eplb else self.routed_expert_weights()
         routed_output = NF.moe_cte(
             implementation=implementation,
+            **fp8_scales,
             conditions=conditions,
             hidden_states=moe_hidden,
             expert_affinities_masked=expert_affinities_masked,
-            gate_up_proj_weight=(self.eplb_gate_up_weight if use_eplb else self.gate_up_proj_weight).reshape(
+            gate_up_proj_weight=(self.eplb_gate_up_weight if use_eplb else routed_gu).reshape(
                 num_slots,
                 self.hidden_size,
                 2,
                 self.intermediate_size_per_rank,
             ),
-            down_proj_weight=self.eplb_down_weight if use_eplb else self.down_proj_weight,
+            down_proj_weight=self.eplb_down_weight if use_eplb else routed_dn,
             activation_function=ActFnType.SiLU,
             block_size=block,
             token_position_to_id=token_position_to_id.to(dtype=torch.int32),
@@ -3243,6 +3482,9 @@ class Qwen3_5MoeDecoderLayer(nn.Module):
                 mask_kv=NF.gen_attention_decode_mask(pos_ids=pos_kv.to(torch.float32), bs=B_a, q_head=K, s_active=1,
                                                      s_prior=S_ctx, start_pos=None, block_len=block_size),
                 kv_mesh=tuple(tp_mesh[0][i:i + K] for i in range(0, len(tp_mesh[0]), K)))
+        elif at.kvdp_local_kv:
+            raise ValueError(f"KVDP-local KV needs the KVDP decode attention (ATTN_KVDP, S_ctx {S_ctx} >= "
+                             f"{KVDP_MIN_CTX}, rows {R} % K {K} == 0, one mesh)")
         return out
 
     def _local_expert_ids(self, rank: torch.Tensor, device) -> torch.Tensor:
@@ -3400,6 +3642,7 @@ class Qwen3_5MoeModel(nn.Module):
         self.norm = Qwen3_5MoeRMSNorm(
             config.hidden_size, config.rms_norm_eps, config.torch_dtype
         )
+        self.norm.out_fp32 = bool(envs.VLLM_NEURON_BACKEND_QWEN35_LM_HEAD_FP32)
         self.rotary_emb = Qwen3_5MoeRotaryEmbedding(config)
         # Index of each layer among the layers of its type (the row of the per-type GK stacks)
         counts = {}
@@ -3543,9 +3786,14 @@ class Qwen3_5MoeModel(nn.Module):
         positions: torch.Tensor,
         attn_metadata: object | None = None,
         rank: torch.Tensor | None = None,
-        inputs_embeds: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
+        rotary_position_ids: torch.Tensor | None = None,
+        encoder_embedding_buffer: torch.Tensor | None = None,
+        encoder_block_ids: torch.Tensor | None = None,
+        encoder_positions: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        """rotary_position_ids: the runner's M-RoPE positions [3, T] (None: text positions on all three axes).
+        encoder_*: the on-device encoder cache inputs of a multimodal prefill step (merge_multimodal_embeddings)."""
         first_layer_name = next(iter(attn_metadata))
         max_query_len = attn_metadata[first_layer_name]["max_query_len"]
         decode_token_threshold = attn_metadata[first_layer_name]["decode_token_threshold"]
@@ -3555,13 +3803,21 @@ class Qwen3_5MoeModel(nn.Module):
             input_ids, scatter_tokens=False, rank=rank
         )
 
-        # For multimodal: replace text embeddings with vision embeddings at image positions
-        if inputs_embeds is not None:
-            mask = (inputs_embeds != 0).any(dim=-1)
-            hidden_states[mask] = inputs_embeds[mask].to(hidden_states.dtype)
+        # Multimodal prefill: put the vision embeddings from the encoder cache into the image token rows. Every rank
+        # holds all T rows here (scatter_tokens=False), so the merge uses SP rank 0 (no coordinate shift). The NKI
+        # merge writes a new output tensor; it does not write in place into the embedding output.
+        if (is_prefill and encoder_embedding_buffer is not None and encoder_block_ids is not None
+                and encoder_positions is not None):
+            from vllm_neuron.functional.merge_multimodal_embeddings import merge_multimodal_embeddings
+            hidden_states, _ = merge_multimodal_embeddings(
+                hidden_states, encoder_embedding_buffer, encoder_block_ids, encoder_positions,
+                # The NKI merge takes the rank as a [1] tensor (its local offset is a 1-D DMA source).
+                rank=torch.zeros_like(rank).reshape(-1)[:1] if isinstance(rank, torch.Tensor) else 0,
+            )
 
         position_embeddings = self.rotary_emb(
-            positions, device=hidden_states.device, dtype=hidden_states.dtype
+            positions if rotary_position_ids is None else rotary_position_ids,
+            device=hidden_states.device, dtype=hidden_states.dtype,
         )
 
         # Derive the DeltaNet padding mask from positions (prefill only), INSIDE the graph so
@@ -3669,6 +3925,20 @@ class Qwen3_5MoeModel(nn.Module):
 # =============================================================================
 
 
+def _dump_mrope(out_dir: str, input_tokens: list, mm_features: list, positions: torch.Tensor, delta: int) -> None:
+    """VLLM_NEURON_BACKEND_QWEN35_MROPE_DUMP_DIR: one JSON file per prompt with the token ids, the image grids and the
+    M-RoPE positions [3, T] the runner uses."""
+    import json
+    import uuid
+
+    grids = [f.data["image_grid_thw"].data.tolist() for f in mm_features if f.modality == "image"]
+    video_grids = [f.data["video_grid_thw"].data.tolist() for f in mm_features if f.modality == "video"]
+    os.makedirs(out_dir, exist_ok=True)
+    with open(os.path.join(out_dir, f"mrope_{uuid.uuid4().hex}.json"), "w") as f:
+        json.dump({"input_ids": list(input_tokens), "image_grid_thw": grids, "video_grid_thw": video_grids,
+                   "positions": positions.tolist(), "delta": int(delta)}, f)
+
+
 class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
     """Qwen3.5 MoE model with language modeling head (text-only)."""
 
@@ -3686,6 +3956,10 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
 
         self.tp_group = get_tp_group()
         self.world_size = self.tp_group.world_size
+        from vllm.config import get_current_vllm_config
+
+        # an fp8 KV cache refuses dynamic K / V scales (check_fp8_kv_scale)
+        self._calculate_kv_scales = bool(getattr(get_current_vllm_config().cache_config, "calculate_kv_scales", False))
 
         self.on_device_sampling_config = (
             config.neuron_config.on_device_sampling_config
@@ -3727,6 +4001,17 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             ),
         )
 
+    def lm_head_logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        """The LM head logits of the sampled rows. VLLM_NEURON_BACKEND_QWEN35_LM_HEAD_FP32 (default on): this rank's
+        vocab shard in fp32 (fp32 rows x the bf16 weight cast to fp32), so the greedy argmax does not see the 0.125
+        step of bf16 logits. The sampler reads sharded logits (on-device sampling), so no gather is needed. Else the
+        bf16 ColumnParallelLinear."""
+        lm = self.lm_head
+        if (envs.VLLM_NEURON_BACKEND_QWEN35_LM_HEAD_FP32 and self.on_device_sampling_config is not None
+                and lm.weight_layout == "out_in" and lm.bias is None):
+            return hidden.to(torch.float32) @ lm.weight.to(torch.float32).t()
+        return lm(hidden.to(self.config.torch_dtype))
+
     def get_mrope_input_positions(
         self,
         input_tokens: list[int],
@@ -3747,7 +4032,10 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             class vision_config:
                 spatial_merge_size = self.config.spatial_merge_size
 
-        return compute_mrope_positions(input_tokens, mm_features, _MRoPEConfig)
+        positions, delta = compute_mrope_positions(input_tokens, mm_features, _MRoPEConfig)
+        if envs.VLLM_NEURON_BACKEND_QWEN35_MROPE_DUMP_DIR:
+            _dump_mrope(envs.VLLM_NEURON_BACKEND_QWEN35_MROPE_DUMP_DIR, input_tokens, mm_features, positions, delta)
+        return positions, delta
 
     @torch.no_grad()
     def forward(
@@ -3817,9 +4105,7 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
         hidden_states_for_logits = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
         )
-        hidden_states_for_logits = hidden_states_for_logits.to(self.config.torch_dtype)
-
-        logits = self.lm_head(hidden_states_for_logits)
+        logits = self.lm_head_logits(hidden_states_for_logits)
 
         if self.on_device_sampling_config is None:
             return logits
@@ -3902,14 +4188,27 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             layer_name = f"layers.{i}.self_attn"
             if layer_name not in kv_caches:
                 raise Exception(f"KV cache for layer {layer_name} not initialized")
-            layer.self_attn.k_cache = kv_caches[layer_name][0]
-            layer.self_attn.v_cache = kv_caches[layer_name][1]
+            k_cache, v_cache = kv_caches[layer_name][0], kv_caches[layer_name][1]
+            if k_cache.dtype in (torch.float8_e4m3fn, torch.float8_e5m2):
+                # fp8 KV: plain [nb, kv_heads, blk, d] e4m3fn caches; the packed fp8 layout is not supported at d 256
+                if k_cache.dtype != torch.float8_e4m3fn or k_cache.dim() != 4:
+                    raise ValueError(
+                        f"Qwen3.5 fp8 KV cache needs float8_e4m3fn in the plain 4-D layout, got {k_cache.dtype} with "
+                        f"shape {tuple(k_cache.shape)}. Use --kv-cache-dtype fp8 (e4m3) without the packed fp8 layout."
+                    )
+                if not getattr(self, "_fp8_kv_scale_checked", False):
+                    check_fp8_kv_scale(getattr(self, "_checkpoint_path", None),
+                                       getattr(self, "_calculate_kv_scales", False))
+                    self._fp8_kv_scale_checked = True
+            layer.self_attn.k_cache = k_cache
+            layer.self_attn.v_cache = v_cache
 
     def load_weights(
         self, checkpoint_path: str, device: torch.device, cache_dir: str | None
     ) -> None:
         tp_rank = self.tp_group.rank_in_group
         tp_size = self.world_size
+        self._checkpoint_path = checkpoint_path  # bind_kv_cache checks its KV scales for an fp8 cache
 
         mappings = dict()
 
@@ -3992,6 +4291,9 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
             gate_up, down = ("eplb_gate_up_weight", "eplb_down_weight") if eplb else ("gate_up_proj_weight", "down_proj_weight")
             mappings[f"{layer_prefix}.mlp.experts.{gate_up}"] = f"{ckpt_prefix}.mlp.experts.gate_up_proj"
             mappings[f"{layer_prefix}.mlp.experts.{down}"] = f"{ckpt_prefix}.mlp.experts.down_proj"
+            if self.model.layers[layer_id].mlp.experts.fp8_experts:
+                mappings[f"{layer_prefix}.mlp.experts.gate_up_proj_scale"] = f"{ckpt_prefix}.mlp.experts.gate_up_proj_scale_inv"
+                mappings[f"{layer_prefix}.mlp.experts.down_proj_scale"] = f"{ckpt_prefix}.mlp.experts.down_proj_scale_inv"
             if eplb:
                 for name in ("eplb_onehot", "eplb_rep_idx", "eplb_n_rep", "eplb_mine"):  # tables: any key as the source
                     mappings[f"{layer_prefix}.mlp.experts.{name}"] = f"{ckpt_prefix}.mlp.gate.weight"
@@ -4084,7 +4386,8 @@ class Qwen3_5MoeForCausalLM(nn.Module, SupportsMRoPE):
                                         requires_grad=False,
                                     ))
 
-                missing = unloaded_parameters(self)
+                # The multimodal subclass loads the vision tower (visual.*) after this load and checks it there.
+                missing = [n for n in unloaded_parameters(self) if not n.startswith("visual.")]
                 if missing:
                     raise RuntimeError(f"TP{tp_rank}: {len(missing)} parameters were not loaded from {checkpoint_path} "
                                        f"(still on the meta device), e.g. {missing[:8]}")
@@ -4263,35 +4566,59 @@ def param_bytes_report(model: nn.Module, top: int = 40) -> list[str]:
 
 
 class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderWarmup):
-    """Qwen3.5 MoE multimodal model with vision encoder + text decoder."""
+    """Qwen3.5 MoE multimodal model: the Qwen3-VL vision tower (no deepstack) + the Qwen3.5 MoE text decoder.
+
+    The vision path is the Qwen3-VL on-device encoder cache path. embed_multimodal runs the vision tower, and the
+    tower writes the merged embeddings into the runner's encoder cache. The prefill graph then merges the cache rows
+    into the image token rows (Qwen3_5MoeModel.forward). The M-RoPE positions come from the runner as
+    rotary_position_ids [3, T] in prefill and in decode."""
+
+    # Shared with Qwen3-VL: these read self.config.vision_config, self.visual and self._vision_pack_buffer.
+    def embed_multimodal(self, pixel_values=None, image_grid_thw=None, encoder_cache=None, mm_hashes=None, **kwargs):
+        """Qwen3VLGenerationMixin.embed_multimodal (the vision tower writes the encoder cache). With
+        VLLM_NEURON_BACKEND_QWEN35_VISION_DUMP_DIR, TP rank 0 also writes each image's cache rows to a file."""
+        out = Qwen3VLGenerationMixin.embed_multimodal(self, pixel_values=pixel_values, image_grid_thw=image_grid_thw,
+                                                      encoder_cache=encoder_cache, mm_hashes=mm_hashes, **kwargs)
+        dump_dir = envs.VLLM_NEURON_BACKEND_QWEN35_VISION_DUMP_DIR
+        grid_thw = image_grid_thw if image_grid_thw is not None else kwargs.get("video_grid_thw")
+        if dump_dir and grid_thw is not None and self.tp_group.rank_in_group == 0:
+            os.makedirs(dump_dir, exist_ok=True)
+            kind = "image" if image_grid_thw is not None else "video"
+            for h, g in zip(mm_hashes, grid_thw.tolist()):
+                torch.save({"grid_thw": g, "modality": kind, "embeds": encoder_cache.get(h).cpu()},
+                           os.path.join(dump_dir, f"vision_{kind}_{g[0]}x{g[1]}x{g[2]}_{h[:12]}.pt"))
+        return out
+    build_encoder_synthetic_inputs = Qwen3VLGenerationMixin.build_encoder_synthetic_inputs
+    _scoped_compiler_args = Qwen3VLGenerationMixin._scoped_compiler_args
 
     def __init__(self, config: Qwen3_5MoeConfig, vision_config):
         super().__init__(config)
         self.vision_config = vision_config
-        self.visual = Qwen3VLVisionModel(vision_config, dtype=torch.bfloat16)
+        config.vision_config = vision_config  # the shared Qwen3-VL vision helpers read config.vision_config
+        # VLLM_NEURON_BACKEND_QWEN35_VISION_FP32 (default on): an fp32 tower (the bf16 weights are cast after the load).
+        self.vision_dtype = torch.float32 if envs.VLLM_NEURON_BACKEND_QWEN35_VISION_FP32 else torch.bfloat16
+        self.visual = Qwen3VLVisionModel(vision_config, dtype=self.vision_dtype, hf_numerics=True)
+        self.vision_pos_weight_dtype = self.vision_dtype  # read by the shared Qwen3-VL vision input builders
+        self._vision_pack_buffer = BlockPackBuffer(
+            reserve_blocks=_vision_pack_reserve_blocks(vision_config.neuron_config))
 
     @torch.no_grad()
     def forward(
         self,
         input_ids: torch.LongTensor,
         positions: torch.Tensor,
-        inputs_embeds: torch.Tensor | None = None,
         attn_metadata: object | None = None,
         sampling_positions: torch.Tensor | None = None,
         sampling_params: torch.Tensor | None = None,
         spec_decode_metadata=None,
         logit_mask: torch.Tensor | None = None,
         rank: torch.Tensor | None = None,
+        rotary_position_ids: torch.Tensor | None = None,
+        encoder_embedding_buffer: torch.Tensor | None = None,
+        encoder_block_ids: torch.Tensor | None = None,
+        encoder_positions: torch.Tensor | None = None,
         **kwargs,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-        # Split fat tensor into main vision embeddings
-        if inputs_embeds is not None:
-            vc = self.vision_config
-            visual_dim = vc.out_hidden_size
-            vision_embeds = inputs_embeds[:, :visual_dim]
-        else:
-            vision_embeds = None
-
         positions = positions.to(torch.int32)
 
         first_layer_name = next(iter(attn_metadata))
@@ -4325,12 +4652,14 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
 
         # Row-group pinning (VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV): the runner's compact decode inputs in pinned
         # decode-row order (to_decode_rows); the LM head and the sampler read the rows back in the compact order
-        # (sampling_positions = inv). Absent: a no-op.
+        # (sampling_positions = inv). Absent: a no-op. The M-RoPE positions take the same row order.
         decode_row_perm = kwargs.pop("decode_row_perm", None)
         decode_row_inv = kwargs.pop("decode_row_inv", None)
         if decode_row_perm is not None:
             assert not is_prefill and spec_decode_metadata is None, "decode rows: plain decode steps only"
             input_ids, positions, attn_metadata = to_decode_rows(decode_row_perm, input_ids, positions, attn_metadata)
+            if rotary_position_ids is not None:
+                rotary_position_ids = torch.index_select(rotary_position_ids, 1, decode_row_perm)
             sampling_positions = decode_row_inv.to(sampling_positions.dtype)  # compact row i <- decode row inv[i]
 
         T = input_ids.shape[0]
@@ -4341,15 +4670,16 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
 
         hidden_states = self.model(
             input_ids, positions, attn_metadata=attn_metadata, rank=rank,
-            inputs_embeds=vision_embeds,
+            rotary_position_ids=rotary_position_ids,
+            encoder_embedding_buffer=encoder_embedding_buffer,
+            encoder_block_ids=encoder_block_ids,
+            encoder_positions=encoder_positions,
         )
 
         hidden_states_for_logits = torch.index_select(
             hidden_states, dim=0, index=sampling_positions
         )
-        hidden_states_for_logits = hidden_states_for_logits.to(self.config.torch_dtype)
-
-        logits = self.lm_head(hidden_states_for_logits)
+        logits = self.lm_head_logits(hidden_states_for_logits)
 
         if self.on_device_sampling_config is None:
             return logits
@@ -4389,160 +4719,13 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
         super().load_weights(checkpoint_path, device, cache_dir)
         # Load vision encoder weights
         self.visual.load_weights(checkpoint_path, device="cpu", cpu_mode=True)
-
-    # ── Vision Encoder ──────────────────────────────────────────────────
-
-    def embed_multimodal(
-        self,
-        pixel_values: torch.Tensor,
-        image_grid_thw: torch.Tensor,
-        **kwargs,
-    ) -> tuple[torch.Tensor, ...]:
-        """Encode images and return per-image fat tensors.
-
-        Args:
-            pixel_values: [total_tokens, patch_dim] — flat across all images.
-            image_grid_thw: [num_images, 3] — (T, H, W) per image.
-
-        Returns:
-            Tuple of per-image tensors, each [merged_tokens_i, D*(1+N)]
-            where D = out_hidden_size and N = number of deepstack levels.
-        """
-        vc = self.vision_config
-        vnc = vc.neuron_config
-
-        pixel_values = pixel_values.cpu()
-        image_grid_thw = image_grid_thw.cpu()
-
-        tokens_per_image = image_grid_thw.prod(dim=1).tolist()
-        total_tokens = sum(tokens_per_image)
-        head_dim = vc.hidden_size // vc.num_heads
-        num_grid_per_side = int(vc.num_position_embeddings**0.5)
-
-        # 1. Bucket selection
-        configured_block_size = vnc.encoder_attention_block_size
-        max_bucket = max(vnc.num_encoder_input_buckets)
-        if total_tokens > max_bucket:
-            raise ValueError(
-                f"Vision token count ({total_tokens}) exceeds largest bucket ({max_bucket})."
-            )
-        _bucket, num_blocks = select_vision_bucket(
-            total_tokens, vnc.num_encoder_input_buckets, configured_block_size
-        )
-        block_size = min(configured_block_size, _bucket)
-
-        # 2. FFD packing
-        assignment = ffd_pack_images(tokens_per_image, block_size, num_blocks)
-
-        # 3. CPU preprocessing
-        cos, sin = compute_rotary_pos_emb(
-            image_grid_thw, head_dim, vc.spatial_merge_size
-        )
-        pos_emb_idx, pos_emb_weight = compute_position_indices_and_weights(
-            image_grid_thw, num_grid_per_side, vc.spatial_merge_size
-        )
-        bound_min, bound_max = compute_block_bounds(
-            tokens_per_image, assignment, image_grid_thw
-        )
-        unpack_indices, total_merged = compute_unpack_indices(
-            tokens_per_image, assignment, vc.spatial_merge_size
-        )
-
-        # 4. Scatter into block layout
-        packed_pixels = scatter_to_blocks(pixel_values, tokens_per_image, assignment)
-        packed_cos = scatter_to_blocks(cos, tokens_per_image, assignment)
-        packed_sin = scatter_to_blocks(sin, tokens_per_image, assignment)
-        packed_idx = (
-            scatter_to_blocks(pos_emb_idx.T, tokens_per_image, assignment)
-            .permute(2, 0, 1)
-            .contiguous()
-        )
-        packed_weight = (
-            scatter_to_blocks(pos_emb_weight.T, tokens_per_image, assignment)
-            .permute(2, 0, 1)
-            .contiguous()
-        )
-
-        # 5. Dispatch to vision NEFF
-        device = next(self.visual.parameters()).device
-        fat_tensor = self.visual(
-            packed_pixels.to(device),
-            packed_idx.to(device),
-            packed_weight.to(device),
-            packed_cos.to(device),
-            packed_sin.to(device),
-            bound_min.to(device),
-            bound_max.to(device),
-            unpack_indices.to(device),
-        )
-
-        # 6. Split per-image
-        fat_tensor = fat_tensor.cpu()
-        merge_factor = vc.spatial_merge_size**2
-        merged_per_image = [t // merge_factor for t in tokens_per_image]
-        valid = fat_tensor[:total_merged]
-        return tuple(valid.split(merged_per_image, dim=0))
+        if self.vision_dtype != torch.bfloat16:
+            self.visual.to(self.vision_dtype)  # load_state_dict(assign=True) keeps the checkpoint's bf16
+        missing = unloaded_parameters(self.visual)
+        if missing:
+            raise RuntimeError(f"{len(missing)} vision parameters were not loaded from {checkpoint_path}, "
+                               f"e.g. {missing[:8]}. Check the vision checkpoint keys (model.visual.*).")
 
     def get_encoder(self) -> torch.nn.Module | None:
         """Return the vision tower compiled and called by the shared encoder warmup."""
         return self.visual
-
-    def build_encoder_synthetic_inputs(
-        self,
-        bucket: int,
-        encoder_neuron_config: EncoderNeuronConfig,
-        device: torch.device,
-    ) -> dict[str, torch.Tensor]:
-        # neuron-staging's encoder warmup feeds these straight into get_encoder()(**kwargs);
-        # create_warmup_vision_inputs below targets embed_multimodal instead. Port it before
-        # enabling multimodal (encoder_neuron_config); text-only runs never reach this.
-        raise NotImplementedError(
-            "Qwen3.5 multimodal encoder warmup is not ported to SupportsEncoderWarmup yet"
-        )
-
-    def create_warmup_vision_inputs(
-        self,
-        bucket: int,
-        encoder_neuron_config: EncoderNeuronConfig,
-    ) -> dict[str, torch.Tensor]:
-        """Construct synthetic inputs for embed_multimodal that exercise the given bucket."""
-        vc = self.vision_config
-        block_size = encoder_neuron_config.encoder_attention_block_size
-        patch_dim = (
-            vc.in_channels * vc.temporal_patch_size * vc.patch_size * vc.patch_size
-        )
-        spatial_merge_size = vc.spatial_merge_size
-        merge_factor = spatial_merge_size**2
-
-        target_tokens = (bucket // merge_factor) * merge_factor
-        max_per_image = (block_size // merge_factor) * merge_factor
-        if target_tokens <= max_per_image:
-            per_image_targets = [target_tokens]
-        else:
-            num_images = math.ceil(target_tokens / max_per_image)
-            per_image = (target_tokens // num_images // merge_factor) * merge_factor
-            if per_image < merge_factor:
-                per_image = merge_factor
-            per_image_targets = [per_image] * num_images
-
-        all_pixel_values = []
-        grid_thw_rows = []
-        for img_target in per_image_targets:
-            side = int(math.sqrt(img_target))
-            side = (side // spatial_merge_size) * spatial_merge_size
-            if side < spatial_merge_size:
-                side = spatial_merge_size
-            h_tokens = side
-            w_tokens = img_target // h_tokens
-            w_tokens = (w_tokens // spatial_merge_size) * spatial_merge_size
-            if w_tokens < spatial_merge_size:
-                w_tokens = spatial_merge_size
-            actual = h_tokens * w_tokens
-            all_pixel_values.append(
-                torch.zeros(actual, patch_dim, dtype=torch.bfloat16)
-            )
-            grid_thw_rows.append([1, h_tokens, w_tokens])
-
-        pixel_values = torch.cat(all_pixel_values, dim=0)
-        image_grid_thw = torch.tensor(grid_thw_rows, dtype=torch.int64)
-        return {"pixel_values": pixel_values, "image_grid_thw": image_grid_thw}

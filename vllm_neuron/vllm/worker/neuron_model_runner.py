@@ -2014,6 +2014,11 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             has_fp8 = True
         if not has_fp8:
             has_fp8 = getattr(self.neuron_config, "quantization", None) == "fp8"
+        if not has_fp8:
+            # A checkpoint with float8_e4m3fn expert weights (Qwen3.5 MoE expert_weight_dtype). Its values are at most
+            # 240, so the trn2 float8_e4m3 reading of the same bits is exact.
+            text_cfg = self.vllm_config.model_config.hf_text_config
+            has_fp8 = getattr(text_cfg, "expert_weight_dtype", None) == "float8_e4m3fn"
         if has_fp8 and get_platform_target() not in ("trn3", "trn3pre"):
             hlo2tensorizer_opts += " --experimental-unsafe-fp8e4m3fn-as-fp8e4m3"
         # The native GK decode graph takes XLA's compiler inputs (NF-351). Stop hlo2penguin
@@ -8299,7 +8304,8 @@ class NeuronModelRunner(KVConnectorModelRunnerMixin, NeuronECConnectorModelRunne
             # model doesn't use and read KV another group wrote: wrong tokens, no error.
             modules = getattr(getattr(self, "model", None), "modules", None)
             if modules is not None:
-                groups = {m.num_attn_row_groups for m in modules() if hasattr(m, "num_attn_row_groups")}
+                groups = {getattr(m, "num_kv_pool_groups", m.num_attn_row_groups) for m in modules()
+                          if hasattr(m, "num_attn_row_groups")}
                 assert groups == {NUM_ROW_GROUPS}, (
                     f"row-group pinning pins and pools by {NUM_ROW_GROUPS} row groups, but the model's decode attention "
                     f"runs in {sorted(groups)} row group(s)")

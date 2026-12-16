@@ -1912,13 +1912,13 @@ class NeuronWorker(WorkerBase):
     # warmup and compilation: this is what compiles, so it sets the mode the lane compiled in
     @in_lane_grad_mode
     def compile_or_warm_up_model(self) -> CompilationTimes:
-        """Compile and warm up the model (``_compile_or_warm_up_model``), then make
-        the CPU KV offloading host tier resident. The worker GC policy (``worker_gc``,
-        off by default) runs after the warm-up.
+        """Compile and warm up the model (``_compile_or_warm_up_model``), apply the worker GC policy, then make
+        the CPU KV offloading host tier resident.
 
-        The tier takes no host memory until then, in both copy modes. So the
-        compile's peak host memory and the tier are never needed at once. A host
-        that cannot back the tier fails here, before the engine serves.
+        `worker_gc` (``VLLM_NEURON_WORKER_GC_POLICY``, or ``VLLM_NEURON_WORKER_GC_FREEZE=1`` = freeze) runs after
+        the warm-up. Off by default. The CPU KV offloading tier takes no host memory until then, in both copy
+        modes, so the compile's peak host memory and the tier are never needed at once. A host that cannot back
+        the tier fails here, before the engine serves.
         """
         from vllm_neuron.vllm.worker import worker_gc
 
@@ -2171,6 +2171,21 @@ class NeuronWorker(WorkerBase):
         # disaggregated role skips never runs on this worker.
         mark_warmup_done(not (envs.VLLM_NEURON_SKIP_PREFILL_DECODE_WARMUP or envs.VLLM_NEURON_SKIP_PREFILL_WARMUP
                               or envs.VLLM_NEURON_SKIP_DECODE_WARMUP))
+
+        if envs.VLLM_NEURON_BACKEND_EMPTY_CACHE_AFTER_WARMUP:
+            # The Lite backend allocates every NEFF output with torch.empty through NeuronCachingAllocator. The warm-up
+            # runs each bucket once, so the allocator keeps free blocks of every output size. These blocks fill the HBM
+            # that the KV budget leaves free, and the first request can then fail with nrt_tensor_allocate status=4.
+            # Return the free blocks to the runtime.
+            try:
+                from libtorch_neuronx_lite._compiler import empty_cache as _lite_empty_cache
+
+                self._query_runtime_memory_stats()
+                _lite_empty_cache()
+                logger.info("Released the free blocks of NeuronCachingAllocator after the warm-up.")
+                self._query_runtime_memory_stats()
+            except Exception as e:  # an older runtime without the caching allocator
+                logger.warning("Could not release the NeuronCachingAllocator blocks after the warm-up: %s", e)
 
         num_batched_tokens_buckets = (
             self.model_runner.neuron_config.num_batched_tokens_buckets
@@ -3393,6 +3408,14 @@ class NeuronWorker(WorkerBase):
             self._profiler.step()
 
         logger.debug("Executing model on NeuronWorker")
+        n_logged = getattr(self, "_hbm_log_steps", 0)
+        if n_logged < 4 and os.environ.get("VLLM_NEURON_BACKEND_LOG_STEP_HBM", "0") == "1":
+            # The HBM of the first steps after the warm-up: before each of the first 4 steps.
+            self._hbm_log_steps = n_logged + 1
+            try:
+                self._query_runtime_memory_stats()
+            except Exception:  # the stats are diagnostics only
+                pass
         output = self.model_runner.execute_model(scheduler_output)
         # After the step is submitted: a synchronized collection overlaps its device work (`worker_gc`).
         gc_policy = self._worker_gc

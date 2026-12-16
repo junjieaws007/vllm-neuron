@@ -85,11 +85,14 @@ def pack_into_blocks(
     sources: list[torch.Tensor],
     assignment: BlockAssignment,
     out: torch.Tensor,
+    blocks: range | None = None,
 ) -> torch.Tensor:
     """Copy packing sources into ``out`` and zero only the padding.
 
-    Each block holds its sources in index order, then zeros. Old data in ``out``
-    does not change the result.
+    The result equals ``scatter_to_blocks`` on the concatenated sources, also
+    when ``out`` holds old data. With ``blocks``, only those blocks are written
+    (the other blocks keep old data): an encoder-DP rank reads only its own
+    blocks (see ``rank_block_range``).
 
     Raises:
         ValueError: If ``out`` does not agree with the assignment or the sources.
@@ -109,6 +112,8 @@ def pack_into_blocks(
             )
 
     for b, block_images in enumerate(assignment.bins):
+        if blocks is not None and b not in blocks:
+            continue
         block_offset = 0
         for img_idx in sorted(block_images):
             src = sources[img_idx]
@@ -589,3 +594,63 @@ def _fits_one_bucket(
     except ValueError:
         return False
     return True
+def rank_block_range(num_blocks: int, dp_size: int, dp_rank: int) -> range:
+    """The blocks that encoder-DP rank ``dp_rank`` reads: the vision encoder
+    index_selects blocks [rank * k, (rank + 1) * k), k = num_blocks / dp_size.
+
+    Raises:
+        ValueError: If num_blocks is not a multiple of dp_size, or the rank is out of range.
+    """
+    if dp_size <= 1:
+        return range(num_blocks)
+    if num_blocks % dp_size != 0 or not 0 <= dp_rank < dp_size:
+        raise ValueError(
+            f"{num_blocks} blocks over encoder DP {dp_size} (rank {dp_rank}): the "
+            "block count must be a multiple of the DP size and the rank in range."
+        )
+    k = num_blocks // dp_size
+    return range(dp_rank * k, (dp_rank + 1) * k)
+
+
+# Packed rotary and position tables by (grid key, assignment): they depend only on
+# the grids and the block assignment (every frame of a video has the same grid).
+_PACKED_TABLES: dict = {}
+_PACKED_TABLES_MAX = 32
+
+
+def packed_grid_tables(
+    grid_key: tuple,
+    assignment: BlockAssignment,
+    tokens_per_image: list[int],
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    pos_emb_idx: torch.Tensor,
+    pos_emb_weight: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(cos, sin, pos_emb_idx, pos_emb_weight) in block layout, as
+    ``scatter_to_blocks`` gives them (idx and weight as ``[4, blocks, block_size]``).
+
+    The result is cached by ``grid_key`` and the assignment. The caller must
+    not change the returned tensors (the vision encoder copies them to the
+    device).
+    """
+    key = (
+        grid_key,
+        assignment.num_blocks,
+        assignment.block_size,
+        tuple(tuple(sorted(b)) for b in assignment.bins),
+        tuple(tokens_per_image),
+    )
+    hit = _PACKED_TABLES.get(key)
+    if hit is not None:
+        return hit
+    packed = (
+        scatter_to_blocks(cos, tokens_per_image, assignment),
+        scatter_to_blocks(sin, tokens_per_image, assignment),
+        scatter_to_blocks(pos_emb_idx.T, tokens_per_image, assignment).permute(2, 0, 1).contiguous(),
+        scatter_to_blocks(pos_emb_weight.T, tokens_per_image, assignment).permute(2, 0, 1).contiguous(),
+    )
+    if len(_PACKED_TABLES) >= _PACKED_TABLES_MAX:
+        _PACKED_TABLES.pop(next(iter(_PACKED_TABLES)))
+    _PACKED_TABLES[key] = packed
+    return packed

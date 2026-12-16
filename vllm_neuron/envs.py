@@ -120,6 +120,7 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_MIN_ROWS: int = 8192
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_HANDOFF_AFTER_AG: bool = False
     VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_MOE_STATIC_PER_EXPERT: bool = True
     VLLM_NEURON_BACKEND_QWEN35_LAYER_PARAMS_SHARE_GK_STACKS: bool | None = None
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_HANDOFF: bool = False
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_ROW_GROUPS_DN_DEFER_CHUNKS: int = 0
@@ -139,6 +140,18 @@ if TYPE_CHECKING:
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_EPLB_MIN_TPAD: int = 1024
     VLLM_NEURON_BACKEND_QWEN35_PREFILL_MOE_BLOCK_MIN_TPAD: int = 1024
     VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP: Optional[str] = None
+    VLLM_NEURON_BACKEND_QWEN35_MROPE_DUMP_DIR: Optional[str] = None
+    VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_FP8_MOE_TKG: bool = True
+    VLLM_NEURON_BACKEND_EMPTY_CACHE_AFTER_WARMUP: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_MH: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_MOE_STREAM_DECODE: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_DECODE_KVDP: bool = False
+    VLLM_NEURON_BACKEND_QWEN35_DECODE_AR_BF16: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_BF16_STACK: Optional[bool] = None
+    VLLM_NEURON_BACKEND_QWEN35_VISION_FP32: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_LM_HEAD_FP32: bool = True
+    VLLM_NEURON_BACKEND_QWEN35_VISION_DUMP_DIR: Optional[str] = None
     VLLM_NEURON_BACKEND_SKIP_GUARD_EVAL_AFTER_WARMUP: bool = False
     VLLM_NEURON_BACKEND_ASYNC_SKIP_NEW_REQ_REPREP: bool = False
     # LNC1 a2a-fused sequence-parallel decode boundaries. ON by default; set "0"
@@ -587,6 +600,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With ROW_GROUP_LOCAL_KV but no row pinning in the scheduler (model_bf16.row_group_pinning_active): the caller states
     # that no request ever leaves its decode row (e.g. ignore_eos runs, where no request finishes early and the batch
     # never condenses). Otherwise the model refuses ROW_GROUP_LOCAL_KV at startup. Off by default.
+    "VLLM_NEURON_BACKEND_QWEN35_KVDP_LOCAL_KV": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_KVDP_LOCAL_KV")) is True
+    ),
     "VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_ROW_GROUP_LOCAL_KV_UNPINNED")) is True
     ),
@@ -771,6 +787,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # each padded to a whole chunk (75% padding at T 32). Each segment's math and fp32 order are unchanged; from a zero state
     # the kernel skips w, P, G and the scan. 1-core trn3: 64 one-chunk chains 759 us vs the same rows as 16 full chunks
     # 198 us. Off by default.
+    # The FP8 prefill MoE (shard_on_i_hybrid): num_static_block is at least the number of local experts (capped at the
+    # blocks that the routed rows can fill). A static block costs ~0.12 ms and a device-loop block ~0.17 ms (trn2 LNC 2,
+    # 3072 rows: 2.61 -> 2.19 ms a layer). Off: ceil(T * top_k / ep / block) static blocks.
+    "VLLM_NEURON_BACKEND_QWEN35_MOE_STATIC_PER_EXPERT": lambda: (
+        maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_MOE_STATIC_PER_EXPERT")) is not False
+    ),
     "VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK": lambda: (
         maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_GDN_PREFILL_PACK")) is True
     ),
@@ -903,6 +925,50 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and decode runs as before; in prefill, it spreads the hot experts over the ranks (the slowest rank's MoE sets the
     # step: the other ranks wait for it in the MoE reduce-scatter). Unset (default): the contiguous placement.
     "VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP": lambda: os.getenv("VLLM_NEURON_BACKEND_QWEN35_EXPERT_PERM_MAP") or None,
+    # Qwen3.5 debug: a directory. get_mrope_input_positions writes each prompt's token ids and M-RoPE positions to a
+    # JSON file there, for a comparison against the HF processor. Unset: no dump.
+    "VLLM_NEURON_BACKEND_QWEN35_MROPE_DUMP_DIR": lambda: os.getenv("VLLM_NEURON_BACKEND_QWEN35_MROPE_DUMP_DIR") or None,
+    # KV admission by request length (default off). A running request holds the KV of its own prompt plus max_tokens
+    # (at most max_model_len). The next request counts as max_model_len. Off: each request counts as max_model_len.
+    # Qwen3.5 per-channel FP8 experts: decode MoE in nkilib moe_block_tkg FP8 row quantization (default on). 0: the XLA
+    # dequantization path (_routed_decode_fp8).
+    # Qwen3.5 DeltaNet decode with one key head and several value heads per rank in deltanet_decode_kernel_mh (default
+    # on). 0: the XLA path.
+    "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_MH": lambda: os.getenv(
+        "VLLM_NEURON_BACKEND_QWEN35_DELTANET_DECODE_MH", "1") == "1",
+    # Qwen3.5 FP8 per-channel experts at EP, LNC 2, decode: moe_stream_decode_kernel (every local expert streamed in a
+    # fixed order on static DMA descriptors, up to 256 rows a call) instead of nkilib moe_block_tkg. trn2 one rank of
+    # 122B EP16: 0.785 -> 0.353 ms a layer at 64 rows, 2.00 -> 0.67 ms at 256 rows. Default on; set 0 to disable.
+    "VLLM_NEURON_BACKEND_QWEN35_MOE_STREAM_DECODE": lambda: os.getenv(
+        "VLLM_NEURON_BACKEND_QWEN35_MOE_STREAM_DECODE", "1") == "1",
+    # Qwen3.5 decode attention with KV data parallelism (attn_kvdp.py): the ranks that share a KV head each attend for
+    # 1 / num_kv_replicas of the rows with all query heads of the head (in-kernel all-to-all). Default off.
+    "VLLM_NEURON_BACKEND_QWEN35_DECODE_KVDP": lambda: os.getenv(
+        "VLLM_NEURON_BACKEND_QWEN35_DECODE_KVDP", "0") == "1",
+    # Qwen3.5 decode (the DeltaNet mh path, the streaming MoE path and the attention o_proj): all-reduce the layer
+    # partials in bf16 (half the bytes) instead of fp32. The sums round in bf16, as LAYER_AR_BF16 of the layer kernels.
+    # Default on; set 0 for fp32 all-reduces.
+    "VLLM_NEURON_BACKEND_QWEN35_DECODE_AR_BF16": lambda: os.getenv(
+        "VLLM_NEURON_BACKEND_QWEN35_DECODE_AR_BF16", "1") == "1",
+    # Release the free NeuronCachingAllocator blocks after the warm-up (default on). 0: keep them.
+    "VLLM_NEURON_BACKEND_EMPTY_CACHE_AFTER_WARMUP": lambda: os.getenv(
+        "VLLM_NEURON_BACKEND_EMPTY_CACHE_AFTER_WARMUP", "0") == "1",
+    "VLLM_NEURON_BACKEND_QWEN35_FP8_MOE_TKG": lambda: os.getenv("VLLM_NEURON_BACKEND_QWEN35_FP8_MOE_TKG", "1") == "1",
+    "VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN": lambda: os.getenv(
+        "VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN", "0") == "1",
+    # Qwen3.5 bf16 stack default: 0 turns off every unset bf16 switch (bf16_switch), so the model runs the torch
+    # path. Use it with a toolchain that rejects the stack's LNC-1 kernels at LNC 2. Unset: the bf16 checkpoint
+    # default (on). An explicit per-switch value still wins.
+    "VLLM_NEURON_BACKEND_QWEN35_BF16_STACK": lambda: maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_BF16_STACK")),
+    # Qwen3.5 MoE multimodal: run the vision tower in fp32 (bf16 checkpoint weights cast to fp32, torch attention).
+    # On by default: the bf16 tower is ~as far from HF fp32 as HF bf16 (cosine 0.9988 on a 972-token image).
+    "VLLM_NEURON_BACKEND_QWEN35_VISION_FP32": lambda: maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_VISION_FP32")) is not False,
+    # Qwen3.5 MoE: compute the LM head in fp32 (fp32 hidden rows x the bf16 weight cast to fp32 -> fp32 logits). The
+    # bf16 logits have a 0.125 step at |logit| 16..32, which makes ties in the greedy argmax. On by default.
+    "VLLM_NEURON_BACKEND_QWEN35_LM_HEAD_FP32": lambda: maybe_convert_bool(os.getenv("VLLM_NEURON_BACKEND_QWEN35_LM_HEAD_FP32")) is not False,
+    # Qwen3.5 debug: a directory. TP rank 0 writes the merged vision embeddings of each image (read back from the
+    # encoder cache) and the image grid to a .pt file there, for a comparison against the HF vision tower. Unset: no dump.
+    "VLLM_NEURON_BACKEND_QWEN35_VISION_DUMP_DIR": lambda: os.getenv("VLLM_NEURON_BACKEND_QWEN35_VISION_DUMP_DIR") or None,
     # Qwen3.5 DeltaNet prefill: the causal depthwise conv1d (kernel 4) as shifted multiply-adds in fp32 on the token-major
     # rows (_causal_conv1d_shift) instead of nn.functional.conv1d on the channel-major transpose, which XLA lowers to
     # ~600 us per layer at 8192 rows on trn3. Same sums up to fp32 association. Off by default.

@@ -114,6 +114,7 @@ def compute_position_indices_and_weights(
     grid_thw: torch.Tensor,
     num_grid_per_side: int,
     spatial_merge_size: int,
+    weight_dtype: torch.dtype = torch.bfloat16,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute bilinear interpolation indices and weights for position embeddings.
 
@@ -156,7 +157,7 @@ def compute_position_indices_and_weights(
         weight_chunks.append(weights)
 
     idx_tensor = torch.cat(idx_chunks, dim=1).to(torch.int32)
-    weight_tensor = torch.cat(weight_chunks, dim=1).to(torch.bfloat16)
+    weight_tensor = torch.cat(weight_chunks, dim=1).to(weight_dtype)
 
     return idx_tensor, weight_tensor
 

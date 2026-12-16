@@ -385,6 +385,12 @@ class NeuronScheduler(Scheduler):
         self._max_kv_concurrent = (
             max_concurrent if max_concurrent > 0 else self.max_num_seqs
         )
+        # KV tokens of the cache, for the admission by request length.
+        if kv_cache_config.kv_cache_groups:
+            self._kv_total_tokens = int(max_concurrency * self.max_model_len)
+        else:
+            self._kv_total_tokens = kv_cache_config.num_blocks * block_size
+        self._kv_block_size = block_size
         if self._row_group_kv_pools is not None:
             # Per-group KV block pools: what every group's own pool holds (vLLM's count above is over all N blocks,
             # including each group's reserved local block 0), so no group runs short at the cap.
@@ -1144,6 +1150,29 @@ class NeuronScheduler(Scheduler):
             if request is not None and request.num_preemptions:
                 self._resumed_prefill_end[req_id] = request.num_tokens
 
+    def _request_kv_tokens(self, request: Request) -> int:
+        """KV tokens that a request can hold at most: its prompt plus max_tokens, rounded up to a whole block, at
+        most max_model_len."""
+        n = request.num_prompt_tokens + (request.max_tokens or 0)
+        b = self._kv_block_size
+        return min(-(-n // b) * b, self.max_model_len)
+
+    def _kv_has_room(self) -> bool:
+        """Return True if the KV cache can take one more request at max_model_len.
+
+        Default: the requests in use count as max_model_len each (_max_kv_concurrent). With
+        VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN, each request in use counts as its own prompt plus max_tokens.
+        """
+        if not envs.VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN:
+            return self._kv_in_use() < self._max_kv_concurrent
+        used = sum(self._request_kv_tokens(r) for r in self.running)
+        used += sum(self._request_kv_tokens(r) for r in self._pending_kv_send_requests())
+        return used + self.max_model_len <= self._kv_total_tokens
+
+    def _pending_kv_send_requests(self) -> list:
+        """The requests in the send lane (_pending_kv_send holds request ids)."""
+        return [self.requests[i] for i in self._pending_kv_send if i in self.requests]
+
     def _kv_in_use(self) -> int:
         """Requests currently pinning KV blocks against the worst-case cap
         (_max_kv_concurrent): those in the running batch plus any producers
@@ -1614,7 +1643,8 @@ class NeuronScheduler(Scheduler):
         # already saturate KV cache capacity at worst-case (max_model_len).
         # This is conservative — it doesn't account for prefix cache sharing
         # — but guarantees no decode-decode preemption.
-        if self._kv_in_use_for_admission() >= self._max_kv_concurrent:
+        if (self._kv_in_use_for_admission() >= self._max_kv_concurrent
+                if not envs.VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN else not self._kv_has_room()):
             if not self._kv_exhaustion_warned:
                 logger.warning(
                     "Prefill deferred: %d requests already holding KV at the "
@@ -2161,7 +2191,7 @@ class NeuronScheduler(Scheduler):
             has_prefill_waiting
             and not self.at_capacity
             and not self.has_prefill_in_running
-            and self._kv_in_use() < self._max_kv_concurrent
+            and self._kv_has_room()
             and not self._prefill_waits_for_kv_blocks()
         )
         running_holdback: list[Request] = []
@@ -2268,8 +2298,8 @@ class NeuronScheduler(Scheduler):
                 and len(self.waiting) < self.max_prefills_per_batch
                 and not self.at_capacity
                 and not self.has_prefill_in_running
-                and self._kv_in_use_for_admission() + len(running_holdback)
-                < self._max_kv_concurrent
+                and (self._kv_in_use_for_admission() + len(running_holdback) < self._max_kv_concurrent
+                     if not envs.VLLM_NEURON_BACKEND_KV_ADMIT_BY_REQUEST_LEN else self._kv_has_room())
             )
             for req in so_waiters:
                 if can_admit and req is so_candidate:

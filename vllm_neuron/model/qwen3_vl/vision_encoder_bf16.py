@@ -58,6 +58,36 @@ def gelu(x: torch.Tensor) -> torch.Tensor:
     return 0.5 * x * (1.0 + torch.erf(x / 1.4142135623730951))
 
 
+@allow_in_graph_cacheable
+def gelu_fp32(x: torch.Tensor) -> torch.Tensor:
+    """GELU via erf in fp32, rounded one time to the input dtype, as torch.nn.GELU does."""
+    xf = x.to(torch.float32)
+    return (0.5 * xf * (1.0 + torch.erf(xf * 0.7071067811865476))).to(x.dtype)
+
+
+@allow_in_graph_cacheable
+def gelu_tanh(x: torch.Tensor) -> torch.Tensor:
+    """GELU with the tanh approximation (HF ``gelu_pytorch_tanh``), in fp32, one rounding.
+
+    Example:
+        >>> y = gelu_tanh(torch.zeros(2, dtype=torch.bfloat16))
+    """
+    xf = x.to(torch.float32)
+    inner = 0.7978845608028654 * (xf + 0.044715 * xf * xf * xf)
+    return (0.5 * xf * (1.0 + torch.tanh(inner))).to(x.dtype)
+
+
+def vision_act(hidden_act: str | None, hf_numerics: bool = False):
+    """The block MLP activation.
+
+    Default: the erf GELU in the activation dtype. With ``hf_numerics``, the GELU of the HF ``hidden_act`` name in
+    fp32 with one rounding: tanh GELU for ``gelu_pytorch_tanh`` / ``gelu_new``, else the erf GELU.
+    """
+    if not hf_numerics:
+        return gelu
+    return gelu_tanh if hidden_act in ("gelu_pytorch_tanh", "gelu_new") else gelu_fp32
+
+
 # ---------------------------------------------------------------------------
 # MLP
 # ---------------------------------------------------------------------------
@@ -84,8 +114,11 @@ class Qwen3VLVisionMLP(nn.Module):
         hidden_size: int,
         intermediate_size: int,
         dtype: torch.dtype = torch.bfloat16,
+        hidden_act: str | None = None,
+        hf_numerics: bool = False,
     ) -> None:
         super().__init__()
+        self.act = vision_act(hidden_act, hf_numerics)
 
         # >>> PARALLELISM: Vision TP group setup <<<
         self.tp_group = get_neuron_encoder_tp_group()
@@ -149,7 +182,7 @@ class Qwen3VLVisionMLP(nn.Module):
             ``[..., hidden_size]`` — same leading dims as input.
         """
         output = hidden_states @ self.fc1_weight + self.fc1_bias
-        output = gelu(output)  # <-- MODEL-SPECIFIC: erf GELU for Neuron traceability
+        output = self.act(output)  # <-- MODEL-SPECIFIC: GELU of config.hidden_act
         output = output @ self.fc2_weight
 
         # >>> PARALLELISM: All-reduce across vision TP ranks <<<
@@ -200,6 +233,7 @@ class Qwen3VLVisionAttention(nn.Module):
         head_dim: int,
         hidden_size: int,
         dtype: torch.dtype = torch.bfloat16,
+        fp32_rope: bool = False,
     ) -> None:
         super().__init__()
         self.num_heads = num_heads
@@ -207,6 +241,7 @@ class Qwen3VLVisionAttention(nn.Module):
         self.hidden_size = hidden_size
         self.scale = head_dim**-0.5
         self.dtype = dtype
+        self.fp32_rope = fp32_rope
 
         # >>> PARALLELISM: Vision TP group setup <<<
         self.tp_group = get_neuron_encoder_tp_group()
@@ -284,6 +319,8 @@ class Qwen3VLVisionAttention(nn.Module):
         """
         num_blocks, block_size, _ = hidden_states.shape
         hidden_states = hidden_states.to(self.dtype)
+        if self.dtype == torch.float32:
+            return self._forward_fp32(hidden_states, cos, sin, bound_min, bound_max)
 
         # >>> PARALLELISM: Each rank computes only its sharded Q/K/V heads <<<
         # qkv: [num_blocks, block_size, 3 * heads_per_rank * head_dim]
@@ -306,12 +343,23 @@ class Qwen3VLVisionAttention(nn.Module):
 
         # <-- MODEL-SPECIFIC: 2D RoPE (interleaved rotate_half style)
         # cos/sin: [num_blocks, block_size, head_dim] → [num_blocks, block_size, 1, head_dim]
-        cos = cos.to(dtype=hidden_states.dtype)
-        sin = sin.to(dtype=hidden_states.dtype)
-        cos_sq = cos.unsqueeze(2)
-        sin_sq = sin.unsqueeze(2)
-        q = q * cos_sq + _rotate_half(q) * sin_sq
-        k = k * cos_sq + _rotate_half(k) * sin_sq
+        # fp32_rope: apply RoPE in fp32, then round to the activation dtype. This is the HF order
+        # (apply_rotary_pos_emb_vision). A bf16 RoPE adds error on the high-norm tokens of
+        # large images (Qwen3.5-122B-A10B 972-token image: cosine 0.9984).
+        if self.fp32_rope:
+            cos_sq = cos.to(torch.float32).unsqueeze(2)
+            sin_sq = sin.to(torch.float32).unsqueeze(2)
+            qf = q.to(torch.float32)
+            kf = k.to(torch.float32)
+            q = (qf * cos_sq + _rotate_half(qf) * sin_sq).to(hidden_states.dtype)
+            k = (kf * cos_sq + _rotate_half(kf) * sin_sq).to(hidden_states.dtype)
+        else:
+            cos = cos.to(dtype=hidden_states.dtype)
+            sin = sin.to(dtype=hidden_states.dtype)
+            cos_sq = cos.unsqueeze(2)
+            sin_sq = sin.unsqueeze(2)
+            q = q * cos_sq + _rotate_half(q) * sin_sq
+            k = k * cos_sq + _rotate_half(k) * sin_sq
 
         # [num_blocks, block_size, heads_per_rank, head_dim]
         # → [num_blocks * heads_per_rank, block_size, head_dim]
@@ -365,6 +413,42 @@ class Qwen3VLVisionAttention(nn.Module):
 # ---------------------------------------------------------------------------
 
 
+def _vision_attention_fp32(self, hidden_states, cos, sin, bound_min, bound_max):
+    """fp32 attention with torch ops (the NKI QKV / flash-attention / o-proj kernels are bf16): QKV + bias, RoPE,
+    softmax(QK^T * scale) over the block bounds [bound_min, bound_max), output projection + bias.
+
+    Example:
+        Used when the vision tower is built with dtype=torch.float32 (Qwen3.5 MoE VISION_FP32).
+    """
+    num_blocks, block_size, _ = hidden_states.shape
+    nh, hd = self.num_heads_per_rank, self.head_dim
+    qkv = hidden_states @ self.qkv_weight + self.qkv_bias
+    d = nh * hd
+    q = qkv[:, :, :d].reshape(num_blocks, block_size, nh, hd)
+    k = qkv[:, :, d:2 * d].reshape(num_blocks, block_size, nh, hd)
+    v = qkv[:, :, 2 * d:].reshape(num_blocks, block_size, nh, hd)
+    c = cos.to(torch.float32).unsqueeze(2)
+    s_ = sin.to(torch.float32).unsqueeze(2)
+    q = q * c + _rotate_half(q) * s_
+    k = k * c + _rotate_half(k) * s_
+    q = q.permute(0, 2, 1, 3)  # [nb, nh, S, hd]
+    k = k.permute(0, 2, 1, 3)
+    v = v.permute(0, 2, 1, 3)
+    scores = torch.matmul(q, k.transpose(-1, -2)) * self.scale  # [nb, nh, S, S]
+    kpos = torch.arange(block_size, device=hidden_states.device, dtype=bound_min.dtype).view(1, 1, block_size)
+    allowed = (kpos >= bound_min) & (kpos < bound_max)  # [nb, S, S]
+    scores = scores.masked_fill(~allowed.unsqueeze(1), torch.finfo(torch.float32).min)
+    probs = torch.softmax(scores, dim=-1)
+    out = torch.matmul(probs, v).permute(0, 2, 1, 3).reshape(num_blocks, block_size, nh * hd)
+    out = out @ self.proj_weight
+    if self.world_size > 1:
+        self.tp_group.all_reduce(out)
+    return out + self.proj_bias
+
+
+Qwen3VLVisionAttention._forward_fp32 = _vision_attention_fp32
+
+
 class Qwen3VLVisionBlock(nn.Module):
     """Single vision transformer block: norm1 → attention → norm2 → MLP.
 
@@ -385,12 +469,14 @@ class Qwen3VLVisionBlock(nn.Module):
         hidden_size: int,
         intermediate_size: int,
         dtype: torch.dtype = torch.bfloat16,
+        hidden_act: str | None = None,
+        hf_numerics: bool = False,
     ) -> None:
         super().__init__()
         self.norm1 = nn.LayerNorm(hidden_size, eps=1e-6, dtype=dtype)
         self.norm2 = nn.LayerNorm(hidden_size, eps=1e-6, dtype=dtype)
-        self.attn = Qwen3VLVisionAttention(num_heads, head_dim, hidden_size, dtype)
-        self.mlp = Qwen3VLVisionMLP(hidden_size, intermediate_size, dtype)
+        self.attn = Qwen3VLVisionAttention(num_heads, head_dim, hidden_size, dtype, fp32_rope=hf_numerics)
+        self.mlp = Qwen3VLVisionMLP(hidden_size, intermediate_size, dtype, hidden_act, hf_numerics=hf_numerics)
 
     def forward(
         self,
@@ -694,7 +780,9 @@ class Qwen3VLVisionModel(nn.Module):
         dtype: Weight dtype. Default: torch.bfloat16.
     """
 
-    def __init__(self, config, dtype: torch.dtype = torch.bfloat16) -> None:
+    def __init__(self, config, dtype: torch.dtype = torch.bfloat16, hf_numerics: bool = False) -> None:
+        """``hf_numerics``: GELU of ``config.hidden_act`` and RoPE in fp32 (HF order); default the bf16 erf GELU
+        and bf16 RoPE."""
         super().__init__()
         self.config = config
         self.deepstack_visual_indexes = (
@@ -728,6 +816,8 @@ class Qwen3VLVisionModel(nn.Module):
                     hidden_size=config.hidden_size,
                     intermediate_size=config.intermediate_size,
                     dtype=dtype,
+                    hidden_act=getattr(config, "hidden_act", None),
+                    hf_numerics=hf_numerics,
                 )
                 for _ in range(config.depth)
             ]
@@ -797,11 +887,11 @@ class Qwen3VLVisionModel(nn.Module):
         """
         # >>> PARALLELISM: DP scatter — each rank takes its slice of blocks <<<
         if self.dp_size > 1:
-            assert pixel_values.shape[0] % self.dp_size == 0, (
+            assert cos.shape[0] % self.dp_size == 0, (
                 f"num_blocks ({pixel_values.shape[0]}) must be divisible by "
                 f"dp_size ({self.dp_size})"
             )
-            blocks_per_rank = pixel_values.shape[0] // self.dp_size
+            blocks_per_rank = cos.shape[0] // self.dp_size
             dp_offset = (
                 self.dp_group.rank_in_group_tensor.to(torch.int64) * blocks_per_rank
             )
@@ -811,7 +901,7 @@ class Qwen3VLVisionModel(nn.Module):
                 )
                 + dp_offset
             )
-            pixel_values = pixel_values.index_select(0, dp_indices)
+            pixel_values = pixel_values if pixel_values.shape[0] == blocks_per_rank else pixel_values.index_select(0, dp_indices)
             pos_emb_idx = pos_emb_idx.index_select(1, dp_indices)
             pos_emb_weight = pos_emb_weight.index_select(1, dp_indices)
             cos = cos.index_select(0, dp_indices)
@@ -866,6 +956,9 @@ class Qwen3VLVisionModel(nn.Module):
         if seq_pad > 0:
             main_merged = main_merged[:, :real_merged]
             deepstack_features = [ds[:, :real_merged] for ds in deepstack_features]
+        # Round to the cache dtype before the gather (an fp32 tower writes a bf16 cache).
+        main_merged = main_merged.to(encoder_cache_buffer.dtype)
+        deepstack_features = [ds.to(encoder_cache_buffer.dtype) for ds in deepstack_features]
         # >>> PARALLELISM: DP gather — combine blocks from all DP ranks <<<
         if self.dp_size > 1:
             main_merged = self.dp_group.all_gather(main_merged, dim=0)
