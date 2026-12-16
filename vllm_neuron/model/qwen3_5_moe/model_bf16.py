@@ -45,8 +45,8 @@ from vllm_neuron.utils.weight_loader import (
 from transformers import PretrainedConfig
 from vllm_neuron.model.neuron_config import NeuronConfig, EncoderNeuronConfig
 from vllm_neuron.model.qwen3_vl.vision_encoder_bf16 import Qwen3VLVisionModel
-from vllm_neuron.model.qwen3_vl.model_common import Qwen3VLGenerationMixin, _vision_pack_reserve_blocks
-from vllm_neuron.model.qwen3_vl.utils.vision_block_packing import BlockPackBuffer
+from vllm_neuron.model.qwen3_vl.model_common import Qwen3VLGenerationMixin, _vision_pack_buffers
+# The Qwen3-VL vision helpers above build the packed encoder inputs.
 
 from nkilib.core.utils.common_types import (
     ActFnType,
@@ -4573,7 +4573,7 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
     into the image token rows (Qwen3_5MoeModel.forward). The M-RoPE positions come from the runner as
     rotary_position_ids [3, T] in prefill and in decode."""
 
-    # Shared with Qwen3-VL: these read self.config.vision_config, self.visual and self._vision_pack_buffer.
+    # Shared with Qwen3-VL: these read self.config.vision_config, self.visual and self._vision_pack_buffers.
     def embed_multimodal(self, pixel_values=None, image_grid_thw=None, encoder_cache=None, mm_hashes=None, **kwargs):
         """Qwen3VLGenerationMixin.embed_multimodal (the vision tower writes the encoder cache). With
         VLLM_NEURON_BACKEND_QWEN35_VISION_DUMP_DIR, TP rank 0 also writes each image's cache rows to a file."""
@@ -4599,8 +4599,8 @@ class Qwen3_5MoeForConditionalGeneration(Qwen3_5MoeForCausalLM, SupportsEncoderW
         self.vision_dtype = torch.float32 if envs.VLLM_NEURON_BACKEND_QWEN35_VISION_FP32 else torch.bfloat16
         self.visual = Qwen3VLVisionModel(vision_config, dtype=self.vision_dtype, hf_numerics=True)
         self.vision_pos_weight_dtype = self.vision_dtype  # read by the shared Qwen3-VL vision input builders
-        self._vision_pack_buffer = BlockPackBuffer(
-            reserve_blocks=_vision_pack_reserve_blocks(vision_config.neuron_config))
+        # Reused CPU pack buffers of the shared Qwen3-VL input builder, one set for each attention block size.
+        self._vision_pack_buffers = _vision_pack_buffers(vision_config.neuron_config)
 
     @torch.no_grad()
     def forward(

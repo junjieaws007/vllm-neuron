@@ -105,3 +105,4 @@ def packed_grid_tables(grid_key, assignment, tokens_per_image, cos, sin, pos_emb
 model_common.compute_rotary_pos_emb = compute_rotary_pos_emb
 model_common.compute_position_indices_and_weights = compute_position_indices_and_weights
 vbp.packed_grid_tables = packed_grid_tables
+model_common.packed_grid_tables = packed_grid_tables  # model_common imports the name

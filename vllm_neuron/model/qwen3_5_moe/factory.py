@@ -10,6 +10,7 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm_neuron.model.interfaces import (
     SupportsDisaggEncoder,
     SupportsEncoderBudget,
+    SupportsEncoderCacheLayout,
     SupportsMaxPixels,
     SupportsSpatialMerge,
 )
@@ -59,7 +60,8 @@ class Qwen3_5MoeForCausalLM(nn.Module):
     dummy_inputs=Qwen3VLDummyInputsBuilder,
 )
 class Qwen3_5MoeForConditionalGeneration(
-    nn.Module, SupportsSpatialMerge, SupportsMaxPixels, SupportsDisaggEncoder, SupportsEncoderBudget
+    nn.Module, SupportsSpatialMerge, SupportsMaxPixels, SupportsDisaggEncoder, SupportsEncoderBudget,
+    SupportsEncoderCacheLayout,
 ):
     """Factory for multimodal Qwen3.5 MoE (vision + text).
 
@@ -70,7 +72,8 @@ class Qwen3_5MoeForConditionalGeneration(
 
     get_vision_token_merge_factor = classmethod(_Qwen3VLFactory.get_vision_token_merge_factor.__func__)
     get_max_encoder_embed_budget = classmethod(_Qwen3VLFactory.get_max_encoder_embed_budget.__func__)
-    get_max_encoder_blocks_per_request = classmethod(_Qwen3VLFactory.get_max_encoder_blocks_per_request.__func__)
+    get_encoder_cache_block_size = classmethod(_Qwen3VLFactory.get_encoder_cache_block_size.__func__)
+    get_encoder_cache_blocks_needed = classmethod(_Qwen3VLFactory.get_encoder_cache_blocks_needed.__func__)
     get_max_pixels_token_count = classmethod(_Qwen3VLFactory.get_max_pixels_token_count.__func__)
     get_epd_kwargs = classmethod(_Qwen3VLFactory.get_epd_kwargs.__func__)
     get_placeholder_is_embed = classmethod(_Qwen3VLFactory.get_placeholder_is_embed.__func__)

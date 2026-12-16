@@ -89,8 +89,8 @@ def pack_into_blocks(
 ) -> torch.Tensor:
     """Copy packing sources into ``out`` and zero only the padding.
 
-    The result equals ``scatter_to_blocks`` on the concatenated sources, also
-    when ``out`` holds old data. With ``blocks``, only those blocks are written
+    Each block holds its sources in index order, then zeros, also when ``out``
+    holds old data. With ``blocks``, only those blocks are written
     (the other blocks keep old data): an encoder-DP rank reads only its own
     blocks (see ``rank_block_range``).
 
@@ -618,6 +618,12 @@ _PACKED_TABLES: dict = {}
 _PACKED_TABLES_MAX = 32
 
 
+def _scatter(flat: torch.Tensor, tokens_per_image: list[int], assignment: BlockAssignment) -> torch.Tensor:
+    """``flat`` [tokens, ...] (sources concatenated in index order) in a new zero-padded block layout."""
+    out = flat.new_empty((assignment.num_blocks, assignment.block_size, *flat.shape[1:]))
+    return pack_into_blocks(list(flat.split(tokens_per_image)), assignment, out)
+
+
 def packed_grid_tables(
     grid_key: tuple,
     assignment: BlockAssignment,
@@ -628,7 +634,7 @@ def packed_grid_tables(
     pos_emb_weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(cos, sin, pos_emb_idx, pos_emb_weight) in block layout, as
-    ``scatter_to_blocks`` gives them (idx and weight as ``[4, blocks, block_size]``).
+    a zero-padded scatter gives them (idx and weight as ``[4, blocks, block_size]``).
 
     The result is cached by ``grid_key`` and the assignment. The caller must
     not change the returned tensors (the vision encoder copies them to the
@@ -645,10 +651,10 @@ def packed_grid_tables(
     if hit is not None:
         return hit
     packed = (
-        scatter_to_blocks(cos, tokens_per_image, assignment),
-        scatter_to_blocks(sin, tokens_per_image, assignment),
-        scatter_to_blocks(pos_emb_idx.T, tokens_per_image, assignment).permute(2, 0, 1).contiguous(),
-        scatter_to_blocks(pos_emb_weight.T, tokens_per_image, assignment).permute(2, 0, 1).contiguous(),
+        _scatter(cos, tokens_per_image, assignment),
+        _scatter(sin, tokens_per_image, assignment),
+        _scatter(pos_emb_idx.T, tokens_per_image, assignment).permute(2, 0, 1).contiguous(),
+        _scatter(pos_emb_weight.T, tokens_per_image, assignment).permute(2, 0, 1).contiguous(),
     )
     if len(_PACKED_TABLES) >= _PACKED_TABLES_MAX:
         _PACKED_TABLES.pop(next(iter(_PACKED_TABLES)))

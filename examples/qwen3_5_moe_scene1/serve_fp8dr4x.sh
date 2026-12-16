@@ -14,6 +14,9 @@
 #
 # Env: MODEL (converted checkpoint), CACHE_ROOT (compile cache; use a new directory after a code or kernel edit),
 #      NKI_OVERLAY (build_nki_overlay.sh output), LOG_DIR, API_SERVERS (24), MAXLEN (16384), EXTRA_ENV ("K=V ...").
+#      ENC_CACHE_BLOCKS (65537: the on-device encoder cache in merged tokens, + 1 scratch block).
+#      VLLM_EXTRA_ARGS (more vllm serve arguments, e.g. --enable-log-requests).
+#      Smoke tests: HF_OVERRIDES (JSON, e.g. 4 layers), TPAD (prefill buckets), ENC_BUCKET (vision buckets).
 set -euo pipefail
 I=${1:-0}
 MODEL=${MODEL:?set MODEL to the converted checkpoint (convert_fp8.py --mode neuron-channel)}
@@ -21,7 +24,7 @@ CACHE_ROOT=${CACHE_ROOT:-$HOME/scene1/cache_fp8dr4x}
 NKI_OVERLAY=${NKI_OVERLAY:-$HOME/scene1/nki_overlay}
 LOG_DIR=${LOG_DIR:-$HOME/scene1/logs}
 TP=64; NS=128; MAXLEN=${MAXLEN:-16384}
-TPAD=2048,3072,4096,6144,8192,10240,16384
+TPAD=${TPAD:-2048,3072,4096,6144,8192,10240,16384}; ENC_BUCKET=${ENC_BUCKET:-8192, 16384, 24576, 40960}
 mkdir -p "$LOG_DIR" "$CACHE_ROOT"
 
 # Runtime and platform.
@@ -53,18 +56,18 @@ CFG=$(cat <<JSON
 {"neuron_config": {"quantization": "bf16", "num_batched_tokens_buckets": [$TPAD], "num_seqs_buckets": [$NS],
                    "ep_degree": $TP, "max_prefills_per_batch": 1, "max_logprobs": 0,
                    "on_device_sampling_config": {"all_greedy": true}},
- "encoder_neuron_config": {"num_encoder_input_buckets": [8192, 16384, 24576, 40960], "encoder_attention_block_size": 512,
-                           "tp_size": 8, "dp_size": 8, "encoder_cache_num_blocks": 512}}
+ "encoder_neuron_config": {"num_encoder_input_buckets": [$ENC_BUCKET], "encoder_attention_block_size": 512,
+                           "tp_size": 8, "dp_size": 8, "encoder_cache_num_blocks": ${ENC_CACHE_BLOCKS:-65537}}}
 JSON
 )
 C0=$((TP * I)); C1=$((TP * I + TP - 1)); PORT=$((8000 + I)); LOG=$LOG_DIR/serve_fp8dr4x_$I.log
 env | grep -E '^(VLLM|NEURON_|NKI|NKILIB|QWEN|PYTHONPATH)' | sort > "$LOG.env"
 NEURON_VISIBLE_DEVICES=$C0-$C1 setsid nohup vllm serve "$MODEL" --served-model-name Qwen/Qwen3.5-122B-A10B --port $PORT \
   --tensor-parallel-size $TP --enable-expert-parallel --max-model-len $MAXLEN \
-  --max-num-seqs $NS --max-num-batched-tokens 16384 --block-size 128 --kv-cache-dtype auto \
+  --max-num-seqs $NS --max-num-batched-tokens $(echo $TPAD | tr ',' '\n' | sort -n | tail -1) --block-size 128 --kv-cache-dtype auto \
   --no-enable-chunked-prefill --no-enable-prefix-caching \
   --default-chat-template-kwargs '{"enable_thinking": false}' --trust-request-mm-kwargs \
   --limit-mm-per-prompt '{"image": 0, "video": 1}' --media-io-kwargs '{"video": {"fps": 4}}' \
   --mm-processor-kwargs '{"fps": 4, "max_frames": 160}' --api-server-count ${API_SERVERS:-24} \
-  --additional-config "$CFG" > "$LOG" 2>&1 < /dev/null &
+  ${HF_OVERRIDES:+--hf-overrides "$HF_OVERRIDES"} ${VLLM_EXTRA_ARGS:-} --additional-config "$CFG" > "$LOG" 2>&1 < /dev/null &
 echo "replica $I: TP$TP cores $C0-$C1 port $PORT pid $! log $LOG"
